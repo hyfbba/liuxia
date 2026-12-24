@@ -1,16 +1,15 @@
 import { useEffect, useState } from 'react';
 import { api, type ReleaseInfo } from './api/client';
 import { Navbar, type RoutePath } from './components/Navbar';
+import { EditorialFooter } from './components/EditorialFooter';
 import { WeChatGuideOverlay } from './components/WeChatGuideOverlay';
 import { detectCurrentInAppBrowser } from './protocol/ua';
 import { HomePage } from './pages/HomePage';
 import { TransferPage } from './pages/TransferPage';
-import { ChangelogPage } from './pages/ChangelogPage';
 import { AdminLayout } from './pages/admin/AdminLayout';
 
 function normalizeRoute(pathname: string): RoutePath {
   if (pathname.startsWith('/transfer')) return '/transfer';
-  if (pathname.startsWith('/changelog')) return '/changelog';
   if (pathname.startsWith('/admin')) return '/admin';
   return '/';
 }
@@ -18,7 +17,6 @@ function normalizeRoute(pathname: string): RoutePath {
 export function App() {
   const [route, setRoute] = useState<RoutePath>(() => normalizeRoute(window.location.pathname));
   const [latestRelease, setLatestRelease] = useState<ReleaseInfo | null>(null);
-  const [releases, setReleases] = useState<ReleaseInfo[]>([]);
   const [wechatGuideUrl, setWechatGuideUrl] = useState<string | null>(null);
   const inAppKind = detectCurrentInAppBrowser();
 
@@ -29,18 +27,36 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (route === '/admin') return;
     api.getLatestRelease('arm64-v8a').then(setLatestRelease).catch(() => setLatestRelease(null));
-    api
-      .getPublicReleases()
-      .then((res) => setReleases(res.releases || []))
-      .catch(() => setReleases([]));
   }, [route]);
 
-  const navigate = (next: RoutePath) => {
+  useEffect(() => {
+    if (!window.location.hash) {
+      window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
+    }
+  }, [route]);
+
+  const navigate = (next: RoutePath, hash?: string) => {
+    const targetUrl = hash ? `${next}#${hash}` : next;
     if (next !== route) {
-      window.history.pushState({}, '', next);
+      window.history.pushState({}, '', targetUrl);
       setRoute(next);
-      window.scrollTo({ top: 0, behavior: 'auto' });
+      if (hash) {
+        window.setTimeout(() => {
+          document.getElementById(hash)?.scrollIntoView({ behavior: 'smooth' });
+        }, 60);
+      } else {
+        window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
+      }
+      return;
+    }
+
+    if (hash) {
+      window.history.replaceState({}, '', targetUrl);
+      document.getElementById(hash)?.scrollIntoView({ behavior: 'smooth' });
+    } else {
+      window.scrollTo({ top: 0, left: 0, behavior: 'smooth' });
     }
   };
 
@@ -66,47 +82,11 @@ export function App() {
           />
         )}
         {route === '/transfer' && <TransferPage />}
-        {route === '/changelog' && (
-          <ChangelogPage releases={releases} onDownloadRelease={triggerDownload} />
-        )}
         {route === '/admin' && <AdminLayout />}
       </div>
 
       {route !== '/admin' && (
-        <footer className="site-footer">
-          <div className="container footer-inner">
-            <div>流匣 · 开源跨端文件深度处理与零落盘高速互传工作站</div>
-            <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }}>
-              <a
-                href="/transfer"
-                onClick={(e) => {
-                  e.preventDefault();
-                  navigate('/transfer');
-                }}
-              >
-                网页互传
-              </a>
-              <a
-                href="/changelog"
-                onClick={(e) => {
-                  e.preventDefault();
-                  navigate('/changelog');
-                }}
-              >
-                版本校验
-              </a>
-              <a
-                href="/admin"
-                onClick={(e) => {
-                  e.preventDefault();
-                  navigate('/admin');
-                }}
-              >
-                管理后台
-              </a>
-            </div>
-          </div>
-        </footer>
+        <EditorialFooter onNavigate={navigate} onTriggerDownload={triggerDownload} />
       )}
 
       <WeChatGuideOverlay

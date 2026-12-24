@@ -203,21 +203,24 @@ export function TransferPage() {
       : '浏览器默认下载目录';
 
   return (
-    <main className="band" style={{ paddingBlock: '36px 72px' }}>
+    <main className="band" style={{ paddingBlock: '36px 80px' }}>
       <div className="container">
         <div
+          className="hero-enter"
           style={{
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'flex-end',
             flexWrap: 'wrap',
             gap: 16,
-            marginBlockEnd: 24
+            marginBlockEnd: 28
           }}
         >
           <div>
-            <h1 style={{ fontSize: 'clamp(24px, 3vw, 34px)' }}>网页跨端互传工作台</h1>
-            <p style={{ margin: '6px 0 0', color: 'var(--ink-secondary)', fontSize: 15 }}>
+            <h1 style={{ fontSize: 'clamp(26px, 3.2vw, 36px)', fontWeight: 400 }}>
+              网页跨端互传工作台
+            </h1>
+            <p style={{ margin: '8px 0 0', color: 'var(--ink-secondary)', fontSize: 15 }}>
               打开流匣安卓端扫码或点击同局域网设备，即可免安装双向互传文件、相册、应用安装包与文字。
             </p>
           </div>
@@ -228,7 +231,7 @@ export function TransferPage() {
               <span>离线加解密（.lxvault）</span>
             </button>
             <span className={`badge ${channelLabel.tone}`} style={{ padding: '7px 14px' }}>
-              <span className="status-dot" />
+              <span className="status-dot status-dot-pulse" />
               <span>{channelLabel.text}</span>
             </span>
           </div>
@@ -295,7 +298,7 @@ export function TransferPage() {
           </div>
         )}
 
-        <div className="workbench-layout">
+        <div className="workbench-layout hero-enter hero-enter-delay-1">
           {/* Left Panel: LAN Discovery + Pairing Code + QR */}
           <aside style={{ display: 'grid', gap: 18 }}>
             <section className="panel" aria-labelledby="pair-code-heading">
@@ -677,6 +680,30 @@ export function TransferPage() {
                 </div>
               </section>
             )}
+            {/* Security & Usage Safeguards Card (Balances Desktop Layout Cleanly) */}
+            <section className="panel" aria-labelledby="safeguards-heading" style={{ background: 'var(--surface-page)' }}>
+              <h2 id="safeguards-heading" style={{ fontSize: 16, marginBlockEnd: 12 }}>
+                跨端传输隐私与安全保障
+              </h2>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}>
+                <div className="switch-row" style={{ background: '#ffffff', alignItems: 'flex-start' }}>
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 13.5 }}>同网直连 · 跨网零落盘</div>
+                    <div style={{ fontSize: 12, color: 'var(--ink-tertiary)', marginBlockStart: 3 }}>
+                      同一 Wi-Fi 下走 WebRTC 端到端直连；跨网中继仅用有界内存流式加密转发。
+                    </div>
+                  </div>
+                </div>
+                <div className="switch-row" style={{ background: '#ffffff', alignItems: 'flex-start' }}>
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 13.5 }}>先确认后保存 · 逐块校验</div>
+                    <div style={{ fontSize: 12, color: 'var(--ink-tertiary)', marginBlockStart: 3 }}>
+                      接收前必弹原生确认窗并支持自选目录，写盘后自动比对完整 SHA-256 摘要。
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
           </div>
         </div>
       </div>
