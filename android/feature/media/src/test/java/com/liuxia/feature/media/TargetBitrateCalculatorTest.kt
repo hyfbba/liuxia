@@ -53,5 +53,25 @@ class TargetBitrateCalculatorTest {
 
         assertEquals(720, plan.targetHeight)
         assertEquals("video/avc", plan.preferredVideoMimeType)
+
+        // When HEVC is requested and NOT disabled by cloud config, honor video/hevc
+        val hevcPlan = TargetBitrateCalculator.compute(
+            durationMs = 30_000L,
+            targetBytes = 15L * 1024L * 1024L,
+            sourceHeight = 2160,
+            preferHevc = true,
+            cloudConfig = CloudConfigDto(matchedRules = emptyList(), disableHevcHardware = false, maxVideoHeight = null)
+        ).getOrThrow()
+        assertEquals("video/hevc", hevcPlan.preferredVideoMimeType)
+    }
+
+    @Test
+    fun gifLzwCompressesUniformAndStripedFramesSubstantiallyBelowRawSize() {
+        val pixels = ByteArray(120 * 120) { i -> ((i / 120) % 4).toByte() }
+        val compressed = GifEncoder.encodeLzwBytes(pixels, minCodeSize = 8)
+        assertTrue(
+            "real LZW must compress striped 14400B frame well below 25% raw size, got ${compressed.size} bytes",
+            compressed.size < pixels.size / 4
+        )
     }
 }

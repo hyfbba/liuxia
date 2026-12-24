@@ -11,13 +11,17 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/liuxia/server/internal/store"
 )
 
-var ErrNotFound = errors.New("release not found")
+var (
+	ErrNotFound     = errors.New("release not found")
+	safeTokenRegexp = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,32}$`)
+)
 
 type Service struct {
 	db      *store.DB
@@ -59,6 +63,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput, fileReader io.Read
 	if channel == "" {
 		channel = "stable"
 	}
+	if !safeTokenRegexp.MatchString(channel) || !safeTokenRegexp.MatchString(abi) {
+		return Release{}, errors.New("发布通道或架构标识包含非法字符")
+	}
 	if in.MinOSSDK <= 0 {
 		in.MinOSSDK = 26
 	}
@@ -73,8 +80,13 @@ func (s *Service) Create(ctx context.Context, in CreateInput, fileReader io.Read
 		status = "published"
 	}
 
-	safeName := fmt.Sprintf("liuxia-%d-%s-%s.apk", in.VersionCode, abi, channel)
+	safeName := filepath.Base(fmt.Sprintf("liuxia-%d-%s-%s.apk", in.VersionCode, abi, channel))
 	destPath := filepath.Join(s.baseDir, safeName)
+	absBase, _ := filepath.Abs(s.baseDir)
+	absDest, _ := filepath.Abs(destPath)
+	if !strings.HasPrefix(absDest, absBase+string(os.PathSeparator)) {
+		return Release{}, errors.New("安装包目标路径非法")
+	}
 	tmpPath := destPath + ".uploading"
 
 	outFile, err := os.Create(tmpPath)
@@ -208,7 +220,7 @@ func (s *Service) LatestPublic(ctx context.Context, abi string) (Release, error)
 		}
 	}
 	for _, r := range all {
-		if r.Channel == "stable" {
+		if r.Channel == "stable" && r.RolloutPercent > 0 {
 			r.DownloadURL = "/dl/latest?abi=" + r.ABI
 			return r, nil
 		}

@@ -18,13 +18,13 @@
   - **Media3 硬件音视频工坊**：按目标体积反推码率压缩、帧级时间轴裁剪、提取纯音频、消除原声、纯 Kotlin LZW 视频转 GIF，支持后台机型云控降级；
   - **跨端加密保险箱（`.lxvault`）**：PBKDF2-HMAC-SHA256 + 64KB 分块 AES-256-GCM，手机与网页端 100% 离线互通（共享黄金测试向量验证），并内置防 Zip Slip 安全压缩解压、哈希校验与离线二维码。
 - **生产级服务端与大厂风双端官网 + 独立管理后台**：
-  - Go 1.27 单二进制 + 纯 Go SQLite（WAL 模式，无 CGO），1C1G 服务器轻松部署；
+  - Go 1.26+ 单二进制 + 纯 Go SQLite（WAL 模式，无 CGO），1C1G 服务器轻松部署；
   - 电脑端 + 移动端双适配纯中文极简官网（无 AI 发光风、无装饰性英文小字，含微信/QQ 内置浏览器下载引导）；
   - `/admin` 独立管理后台：按 ABI 灰度发布与强制更新、APK SHA-256 自动校验、按需资源包下发、机型云控降级、零落盘流控热更新与脱敏诊断审计。
 
 ## 仓库结构
 
-- `server/` — Go 1.27 零落盘服务端与全部公开/客户端/后台 API
+- `server/` — Go 1.26+ 零落盘服务端与全部公开/客户端/后台 API
 - `web/` — TypeScript + React + Vite 双端官网、网页互传工作台、离线 `.lxvault` 与 `/admin` 后台
 - `android/` — 多模块 Gradle Kotlin DSL 原生安卓工程（`:app`, `:core:*`, `:feature:*`）
 - `deploy/` — Docker Compose + Caddy 自动 HTTPS、单二进制 + systemd + Nginx 自部署套件与中文指南

@@ -2,6 +2,8 @@ package com.liuxia.feature.docscan.pdf
 
 import android.graphics.Bitmap
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.cos.COSArray
+import com.tom_roush.pdfbox.cos.COSBase
 import com.tom_roush.pdfbox.cos.COSDictionary
 import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.multipdf.PDFMergerUtility
@@ -114,7 +116,9 @@ object PdfEngine {
     }
 
     /**
-     * Writes an invisible selectable/searchable text layer onto specified PDF pages (Dual-layer PDF).
+     * Appends an invisible selectable/searchable text layer onto specified PDF pages (Dual-layer PDF)
+     * without overwriting existing image content streams, preserving full CJK/Unicode text via PDF
+     * `/ActualText` UTF-16BE marked-content spans alongside standard invisible text operators.
      */
     fun appendSearchableTextLayer(
         sourcePdf: File,
@@ -126,46 +130,69 @@ object PdfEngine {
             for ((pageIdx, text) in pageTexts) {
                 if (pageIdx !in 0 until doc.numberOfPages || text.isBlank()) continue
                 val page = doc.getPage(pageIdx)
-                val safeAscii = text.map { if (it.code in 32..126) it else ' ' }.joinToString("")
-                if (PDFBoxResourceLoader.isReady()) {
-                    PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true, true).use { cs ->
-                        cs.beginText()
-                        cs.setRenderingMode(RenderingMode.NEITHER)
-                        cs.setFont(PDType1Font.HELVETICA, 10f)
-                        cs.newLineAtOffset(24f, 24f)
-                        safeAscii.chunked(96).forEach { line ->
-                            cs.showText(line)
-                            cs.newLineAtOffset(0f, -12f)
-                        }
-                        cs.endText()
-                    }
-                } else {
-                    // Asset-free standard PDF Type1 Helvetica text layer (PDF 1.4 spec built-in font)
-                    val resources = page.resources ?: PDResources().also { page.resources = it }
-                    val fontDict = COSDictionary().apply {
-                        setItem(COSName.TYPE, COSName.FONT)
-                        setItem(COSName.SUBTYPE, COSName.TYPE1)
-                        setItem(COSName.BASE_FONT, COSName.getPDFName("Helvetica"))
-                    }
-                    val fonts = resources.cosObject.getCOSDictionary(COSName.FONT)
-                        ?: COSDictionary().also { resources.cosObject.setItem(COSName.FONT, it) }
-                    fonts.setItem(COSName.getPDFName("F1"), fontDict)
 
-                    val escaped = safeAscii.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-                    val ops = buildString {
-                        append("BT\n/F1 10 Tf\n3 Tr\n24 24 Td\n")
-                        escaped.chunked(96).forEach { line ->
-                            append("(").append(line).append(") Tj\n0 -12 Td\n")
-                        }
-                        append("ET\n")
-                    }
-                    val stream = PDStream(doc, ByteArrayInputStream(ops.toByteArray(Charsets.ISO_8859_1)))
-                    page.setContents(stream)
+                val resources = page.resources ?: PDResources().also { page.resources = it }
+                val fontDict = COSDictionary().apply {
+                    setItem(COSName.TYPE, COSName.FONT)
+                    setItem(COSName.SUBTYPE, COSName.TYPE1)
+                    setItem(COSName.BASE_FONT, COSName.getPDFName("Helvetica"))
                 }
+                val fonts = resources.cosObject.getCOSDictionary(COSName.FONT)
+                    ?: COSDictionary().also { resources.cosObject.setItem(COSName.FONT, it) }
+                val fontKey = if (fonts.containsKey(COSName.getPDFName("LXF1"))) "LXF1" else "LXF1"
+                fonts.setItem(COSName.getPDFName(fontKey), fontDict)
+
+                val lines = text.lines().flatMap { line ->
+                    if (line.length <= 64) listOf(line) else line.chunked(64)
+                }.filter { it.isNotEmpty() }
+
+                val ops = buildString {
+                    append("\nq\nBT\n/$fontKey 10 Tf\n3 Tr\n24 24 Td\n")
+                    lines.forEach { line ->
+                        val utf16Hex = toPdfUtf16BeHex(line)
+                        val asciiFallback = line.map { if (it.code in 32..126) it else ' ' }
+                            .joinToString("")
+                            .replace("\\", "\\\\")
+                            .replace("(", "\\(")
+                            .replace(")", "\\)")
+                            .ifBlank { " " }
+                        append("/Span << /ActualText <").append(utf16Hex).append("> >> BDC\n")
+                        append("(").append(asciiFallback).append(") Tj\n")
+                        append("EMC\n0 -12 Td\n")
+                    }
+                    append("ET\nQ\n")
+                }
+
+                val newStream = PDStream(doc, ByteArrayInputStream(ops.toByteArray(Charsets.ISO_8859_1)))
+                appendContentStreamPreservingExisting(page, newStream)
             }
             doc.save(output)
         }
         return output
+    }
+
+    private fun appendContentStreamPreservingExisting(page: PDPage, newStream: PDStream) {
+        val existing: COSBase? = page.cosObject.getDictionaryObject(COSName.CONTENTS)
+        when (existing) {
+            null -> page.setContents(newStream)
+            is COSArray -> existing.add(newStream.cosObject)
+            else -> {
+                val arr = COSArray()
+                arr.add(existing)
+                arr.add(newStream.cosObject)
+                page.cosObject.setItem(COSName.CONTENTS, arr)
+            }
+        }
+    }
+
+    private fun toPdfUtf16BeHex(text: String): String {
+        val bytes = text.toByteArray(Charsets.UTF_16BE)
+        val sb = StringBuilder(4 + bytes.size * 2)
+        sb.append("FEFF")
+        for (b in bytes) {
+            sb.append("%02X".format(b.toInt() and 0xFF))
+        }
+        return sb.toString()
     }
 
     fun encryptPdf(

@@ -4,6 +4,7 @@ import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
@@ -153,6 +154,44 @@ object LxVaultCrypto {
         }
         output.flush()
         return meta
+    }
+
+    fun encryptFile(
+        source: File,
+        dest: File,
+        meta: LxVaultMeta,
+        password: String
+    ): File {
+        dest.parentFile?.mkdirs()
+        try {
+            source.inputStream().buffered().use { input ->
+                dest.outputStream().buffered().use { output ->
+                    encrypt(input, output, meta, password)
+                }
+            }
+            return dest
+        } catch (t: Throwable) {
+            dest.delete()
+            throw t
+        }
+    }
+
+    fun decryptFile(
+        source: File,
+        dest: File,
+        password: String
+    ): LxVaultMeta {
+        dest.parentFile?.mkdirs()
+        try {
+            return source.inputStream().buffered().use { input ->
+                dest.outputStream().buffered().use { output ->
+                    decrypt(input, output, password)
+                }
+            }
+        } catch (t: Throwable) {
+            dest.delete()
+            throw t
+        }
     }
 
     private fun readIntOrThrow(dis: DataInputStream): Int {

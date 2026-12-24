@@ -57,6 +57,8 @@ export function TransferPage() {
 
   const clientRef = useRef<TransferClient | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const autoCleanTempRef = useRef(autoCleanTemp);
+  autoCleanTempRef.current = autoCleanTemp;
   const canPickDirectory = typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function';
 
   useEffect(() => {
@@ -79,7 +81,14 @@ export function TransferPage() {
         setProgressMap((prev) => ({ ...prev, [key]: p }));
       },
       onFileReceived: (rec) => {
-        setReceivedList((prev) => [rec, ...prev]);
+        if (autoCleanTempRef.current && rec.blobUrl) {
+          // Release temporary Blob memory shortly after browser save trigger when auto-clean is on
+          const urlToFree = rec.blobUrl;
+          window.setTimeout(() => URL.revokeObjectURL(urlToFree), 4000);
+          setReceivedList((prev) => [{ ...rec, blobUrl: undefined }, ...prev]);
+        } else {
+          setReceivedList((prev) => [rec, ...prev]);
+        }
       },
       onTextMessage: (msg) => {
         setMessages((prev) => [...prev, msg]);
@@ -94,6 +103,17 @@ export function TransferPage() {
       clientRef.current = null;
     };
   }, [deviceName, isMobile]);
+
+  useEffect(() => {
+    if (autoCleanTemp) {
+      setReceivedList((prev) =>
+        prev.map((rec) => {
+          if (rec.blobUrl) URL.revokeObjectURL(rec.blobUrl);
+          return rec.blobUrl ? { ...rec, blobUrl: undefined } : rec;
+        })
+      );
+    }
+  }, [autoCleanTemp]);
 
   useEffect(() => {
     if (!pairCode) return;
@@ -607,15 +627,22 @@ export function TransferPage() {
                           {rec.savedToDirectory ? '已直写指定目录' : '已触发浏览器保存'}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        aria-label={`移除 ${rec.name}`}
-                        onClick={() => handleRemoveReceived(rec)}
-                      >
-                        <IconTrash size={15} />
-                        <span>移除</span>
-                      </button>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        {rec.blobUrl && (
+                          <a href={rec.blobUrl} download={rec.name} className="btn btn-secondary btn-sm">
+                            再次下载
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          aria-label={`移除 ${rec.name}`}
+                          onClick={() => handleRemoveReceived(rec)}
+                        >
+                          <IconTrash size={15} />
+                          <span>移除</span>
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>

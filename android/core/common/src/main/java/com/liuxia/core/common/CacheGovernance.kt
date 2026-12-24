@@ -21,6 +21,9 @@ class CacheGovernance(
     private val transferTempDir: File,
     private val ocrPacksDir: File
 ) {
+    val tempWorkDir: File get() = processingTempDir
+    val transferCacheDir: File get() = transferTempDir
+
     init {
         processingTempDir.mkdirs()
         transferTempDir.mkdirs()

@@ -23,6 +23,9 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -59,6 +62,23 @@ fun LiuxiaAppShell(
     val backdrop = rememberLiuxiaBackdrop()
     val coordinator = remember(context) {
         TransferCoordinator(context.applicationContext, endpointStore, cacheGovernance)
+    }
+    val transferState by coordinator.uiState.collectAsState()
+
+    DisposableEffect(coordinator) {
+        onDispose { coordinator.close() }
+    }
+
+    LaunchedEffect(Unit) {
+        if (endpointStore.isAutoCheckUpdateEnabled()) {
+            runCatching {
+                apiClient.fetchCloudConfig(
+                    brand = android.os.Build.BRAND,
+                    model = android.os.Build.MODEL,
+                    sdk = android.os.Build.VERSION.SDK_INT
+                )
+            }
+        }
     }
 
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -162,7 +182,7 @@ fun LiuxiaAppShell(
                     endpointStore = endpointStore,
                     cacheGovernance = cacheGovernance,
                     apiClient = apiClient,
-                    offlineLanUrl = coordinator.uiState.value.offlineLanUrl,
+                    offlineLanUrl = transferState.offlineLanUrl,
                     lowPowerGlass = lowPowerGlass,
                     onToggleLowPowerGlass = { enabled ->
                         lowPowerGlass = enabled

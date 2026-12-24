@@ -31,38 +31,66 @@ object SafeZipManager {
     }
 
     /**
-     * Extracts ZIP entries with strict canonical-path prefix verification to block Zip Slip attacks.
+     * Extracts ZIP entries with strict canonical-path prefix verification (Zip Slip guard),
+     * entry-count & total-uncompressed-size limits (zip-bomb guard), and atomic rollback on any error.
      */
-    fun unzipSafely(zipInput: InputStream, targetDir: File, maxEntries: Int = 2000): List<File> {
+    fun unzipSafely(
+        zipInput: InputStream,
+        targetDir: File,
+        maxEntries: Int = 2000,
+        maxTotalBytes: Long = 512L * 1024L * 1024L
+    ): List<File> {
         targetDir.mkdirs()
         val canonicalRoot = targetDir.canonicalFile
         val canonicalPrefix = canonicalRoot.path + File.separator
         val extracted = mutableListOf<File>()
+        val createdDirs = mutableListOf<File>()
+        var totalWritten = 0L
 
-        ZipInputStream(zipInput.buffered()).use { zis ->
-            var entryCount = 0
-            while (true) {
-                val entry = zis.nextEntry ?: break
-                entryCount++
-                if (entryCount > maxEntries) {
-                    throw SecurityException("压缩包条目数量超出安全上限")
-                }
-                val dest = File(canonicalRoot, entry.name).canonicalFile
-                if (dest.path != canonicalRoot.path && !dest.path.startsWith(canonicalPrefix)) {
-                    throw SecurityException("检测到非法路径穿越条目（Zip Slip）：${entry.name}")
-                }
-                if (entry.isDirectory) {
-                    dest.mkdirs()
-                } else {
-                    dest.parentFile?.mkdirs()
-                    dest.outputStream().buffered().use { out ->
-                        zis.copyTo(out, 64 * 1024)
+        try {
+            ZipInputStream(zipInput.buffered()).use { zis ->
+                var entryCount = 0
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    entryCount++
+                    if (entryCount > maxEntries) {
+                        throw SecurityException("压缩包条目数量超出安全上限")
                     }
-                    extracted.add(dest)
+                    val dest = File(canonicalRoot, entry.name).canonicalFile
+                    if (dest.path != canonicalRoot.path && !dest.path.startsWith(canonicalPrefix)) {
+                        throw SecurityException("检测到非法路径穿越条目（Zip Slip）：${entry.name}")
+                    }
+                    if (entry.isDirectory) {
+                        if (!dest.exists() && dest.mkdirs()) {
+                            createdDirs.add(dest)
+                        }
+                    } else {
+                        dest.parentFile?.let { parent ->
+                            if (!parent.exists() && parent.mkdirs()) createdDirs.add(parent)
+                        }
+                        extracted.add(dest)
+                        dest.outputStream().buffered().use { out ->
+                            while (true) {
+                                val n = zis.read(buf)
+                                if (n <= 0) break
+                                totalWritten += n
+                                if (totalWritten > maxTotalBytes) {
+                                    throw SecurityException("压缩包解压总大小超出安全上限（防 ZIP 炸弹）")
+                                }
+                                out.write(buf, 0, n)
+                            }
+                        }
+                    }
+                    zis.closeEntry()
                 }
-                zis.closeEntry()
             }
+            return extracted
+        } catch (t: Throwable) {
+            // Roll back every file extracted so far so partial or malicious archives leave zero footprint
+            extracted.asReversed().forEach { runCatching { it.delete() } }
+            createdDirs.asReversed().forEach { runCatching { it.delete() } }
+            throw t
         }
-        return extracted
     }
 }

@@ -49,7 +49,7 @@ fun ProfileScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val updater = remember(context) { AppUpdater(context, apiClient) }
+    val updater = remember(context, cacheGovernance) { AppUpdater(context, apiClient, cacheGovernance) }
 
     var showShareDialog by remember { mutableStateOf(false) }
     var breakdown by remember { mutableStateOf(cacheGovernance.inspectBreakdown()) }
@@ -289,6 +289,7 @@ fun ProfileScreen(
         ShareAppDialog(
             officialOrigin = endpointStore.trustBoundary.resolveUpdateOrigin(),
             offlineLanUrl = offlineLanUrl,
+            cacheGovernance = cacheGovernance,
             onDismiss = { showShareDialog = false }
         )
     }

@@ -7,7 +7,7 @@ COPY web/ ./
 RUN npm run build
 
 # 阶段 2：静态编译零 CGO Go 服务端单二进制
-FROM golang:1.24-alpine AS server-builder
+FROM golang:1.26-alpine AS server-builder
 WORKDIR /src/server
 COPY server/go.mod server/go.sum ./
 RUN go mod download

@@ -1,5 +1,7 @@
 package com.liuxia.feature.transfer
 
+import com.liuxia.feature.transfer.engine.OfflineLanHttpServer
+import com.liuxia.feature.transfer.engine.RelayE2eeCrypto
 import com.liuxia.feature.transfer.protocol.TransferChannelState
 import com.liuxia.feature.transfer.protocol.TransferFrameCodec
 import com.liuxia.feature.transfer.protocol.TransferProtocol
@@ -50,5 +52,62 @@ class TransferProtocolTest {
         sm.onPairingStarted(nowMs = 1000L)
         assertFalse(sm.shouldFallbackToRelay(nowMs = 5999L))
         assertTrue(sm.shouldFallbackToRelay(nowMs = 6000L))
+    }
+
+    @Test
+    fun relayE2eeCryptoMatchesWebWireFormatAndRejectsPlaintextOrTampering() {
+        val alice = RelayE2eeCrypto()
+        val bob = RelayE2eeCrypto()
+        alice.deriveSharedKey(bob.exportPublicJwk())
+        bob.deriveSharedKey(alice.exportPublicJwk())
+        assertTrue(alice.isReady && bob.isReady)
+
+        val plainControl = TransferProtocol.encodeFileAck("tx_99", 2, true)
+        val parsedAck = TransferProtocol.parseControl(plainControl)
+        assertTrue(parsedAck is TransferProtocol.Control.FileAck)
+        assertEquals(true, (parsedAck as TransferProtocol.Control.FileAck).verified)
+
+        val encText = alice.encryptText(plainControl)
+        assertTrue(encText.contains("\"_enc\":1"))
+        assertEquals(plainControl, bob.decryptText(encText))
+
+        // Must reject unencrypted plaintext on relay channel
+        var rejectedPlainText = false
+        try {
+            bob.decryptText(plainControl)
+        } catch (_: Throwable) {
+            rejectedPlainText = true
+        }
+        assertTrue("relay must reject plaintext control JSON", rejectedPlainText)
+
+        val rawBin = byteArrayOf(10, 20, 30, 40, 50)
+        val encBin = alice.encryptBinary(rawBin)
+        assertEquals(0xee.toByte(), encBin[0])
+        assertArrayEquals(rawBin, bob.decryptBinary(encBin))
+
+        var rejectedPlainBin = false
+        try {
+            bob.decryptBinary(rawBin)
+        } catch (_: Throwable) {
+            rejectedPlainBin = true
+        }
+        assertTrue("relay must reject plaintext binary frame", rejectedPlainBin)
+    }
+
+    @Test
+    fun offlineLanServerChecksExactPinParamAndEscapesHtmlAndHeaders() {
+        assertTrue(OfflineLanHttpServer.verifyPinQuery("/?pin=654321", "654321"))
+        assertTrue(OfflineLanHttpServer.verifyPinQuery("/download?foo=1&pin=654321&bar=2", "654321"))
+        assertFalse(OfflineLanHttpServer.verifyPinQuery("/?evil=pin=654321", "654321"))
+        assertFalse(OfflineLanHttpServer.verifyPinQuery("/?pin=000000", "654321"))
+
+        val escaped = OfflineLanHttpServer.escapeHtml("<script>alert(1)</script>\"&'")
+        assertFalse(escaped.contains("<script>"))
+        assertTrue(escaped.contains("&lt;script&gt;"))
+
+        val safeHeaderName = OfflineLanHttpServer.sanitizeHeaderFileName("a\"\r\nX-Injected: 1.pdf")
+        assertFalse(safeHeaderName.contains("\r"))
+        assertFalse(safeHeaderName.contains("\n"))
+        assertFalse(safeHeaderName.contains("\""))
     }
 }

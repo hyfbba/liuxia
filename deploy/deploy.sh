@@ -21,12 +21,13 @@ LIUXIA_ADDR=127.0.0.1:8080
 LIUXIA_DATA_DIR=/opt/liuxia/data
 LIUXIA_WEB_DIR=/opt/liuxia/web
 LIUXIA_ADMIN_USER=admin
-LIUXIA_ADMIN_PASSWORD=请替换为高强度管理员密码
+# 留空时首次启动将自动生成 24 位随机强密码并输出至 systemd 日志（journalctl -u liuxia）
+LIUXIA_ADMIN_PASSWORD=
 LIUXIA_TRUST_PROXY=true
 LIUXIA_PUBLIC_ORIGIN=https://你的域名
 EOF
   sudo chmod 600 "$INSTALL_DIR/.env"
-  echo "已生成 $INSTALL_DIR/.env，请先编辑填入域名和管理员密码。"
+  echo "已生成 $INSTALL_DIR/.env（首次启动将自动生成随机高强度管理员密码，可通过 journalctl -u liuxia 查看）。"
 fi
 
 sudo chown -R liuxia:liuxia "$INSTALL_DIR"

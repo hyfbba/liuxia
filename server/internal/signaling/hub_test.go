@@ -149,3 +149,67 @@ func TestLanDiscoveryGroupingAndPairingFlow(t *testing.T) {
 		t.Fatalf("expected error on reused pairCode")
 	}
 }
+
+func TestSignalOriginSpoofIPPendingPairAndRateLimit(t *testing.T) {
+	hub := signaling.NewHub([]byte("signal-salt-security-32-bytes-0123"), true)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/ws/signal", hub.ServeWS)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. Cross-origin browser WebSocket must be rejected
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ws/signal?name=evil"
+	evilHdr := http.Header{}
+	evilHdr.Set("Origin", "https://evil.attacker.invalid")
+	_, resp, err := websocket.DefaultDialer.Dial(wsURL, evilHdr)
+	if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected cross-origin dial to fail with 403, err=%v resp=%v", err, resp)
+	}
+
+	// 2. Spoofed leftmost X-Forwarded-For must NOT join victim LAN room
+	victim := dialSignal(t, srv.URL, "198.51.100.42", "受害者", "desktop")
+	wVictim := readUntilType(t, victim, "WELCOME")
+	_ = readUntilType(t, victim, "PEERS")
+
+	spoofHdr := http.Header{}
+	spoofHdr.Set("X-Forwarded-For", "198.51.100.42, 203.0.113.77")
+	spoofConn, _, err := websocket.DefaultDialer.Dial(wsURL, spoofHdr)
+	if err != nil {
+		t.Fatalf("dial spoofConn: %v", err)
+	}
+	defer spoofConn.Close()
+	_ = readUntilType(t, spoofConn, "WELCOME")
+	spoofPeers := readUntilType(t, spoofConn, "PEERS")
+	if len(spoofPeers.Peers) != 0 {
+		t.Fatalf("spoofed leftmost XFF must not see victim LAN room, got %+v", spoofPeers.Peers)
+	}
+
+	// 3. Unsolicited PAIR_ACCEPT without pending PAIR_REQUEST must be rejected
+	if err := spoofConn.WriteJSON(signaling.Message{
+		Type:       "PAIR_ACCEPT",
+		TargetPeer: wVictim.PeerID,
+	}); err != nil {
+		t.Fatalf("write unsolicited PAIR_ACCEPT: %v", err)
+	}
+	unsolicitedErr := readUntilType(t, spoofConn, "ERROR")
+	if unsolicitedErr.Message == "" {
+		t.Fatalf("expected ERROR on unsolicited PAIR_ACCEPT")
+	}
+
+	// 4. Rapid brute-force PAIR_REQUESTs must trigger rate limit
+	rateLimited := false
+	for i := 0; i < 15; i++ {
+		_ = spoofConn.WriteJSON(signaling.Message{
+			Type:     "PAIR_REQUEST",
+			PairCode: "000000",
+		})
+		m := readUntilType(t, spoofConn, "ERROR")
+		if strings.Contains(m.Message, "频繁") {
+			rateLimited = true
+			break
+		}
+	}
+	if !rateLimited {
+		t.Fatalf("expected PAIR_REQUEST brute-force attempts to be rate limited")
+	}
+}

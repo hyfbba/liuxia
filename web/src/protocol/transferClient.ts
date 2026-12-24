@@ -3,10 +3,18 @@ import {
   decodeChunkFrame,
   encodeChunkFrame,
   hashTransferId,
-  sha256Hex,
   toArrayBuffer
 } from './frame';
-import { sanitizeFileName } from './filename';
+import { resolveUniqueFileName, sanitizeFileName } from './filename';
+import {
+  decryptRelayBinary,
+  decryptRelayText,
+  deriveRelayAesKey,
+  encryptRelayBinary,
+  encryptRelayText,
+  generateRelayKeyPair
+} from './relayCrypto';
+import { StreamingSha256 } from './sha256';
 
 export type ChannelMode = 'idle' | 'connecting' | 'lan_webrtc' | 'relay_encrypted';
 
@@ -94,6 +102,8 @@ interface PendingReceiveState {
   transferHash: number;
   items: Map<number, FileOfferItem>;
   writers: Map<number, FileSystemWritableFileStream | null>;
+  finalNames: Map<number, string>;
+  hashers: Map<number, StreamingSha256>;
   chunks: Map<number, Uint8Array[]>;
   receivedBytes: Map<number, number>;
   startedAt: Map<number, number>;
@@ -123,8 +133,11 @@ export class TransferClient {
 
   // End-to-end encryption for zero-disk server relay fallback (ECDH P-256 + AES-256-GCM)
   private ecdhKeyPair: CryptoKeyPair | null = null;
+  private pendingRemoteJwk: JsonWebKey | null = null;
   private relayAesKey: CryptoKey | null = null;
+  private relayOpen = false;
   private relayEncCounter = 1;
+  private rxQueue: Promise<void> = Promise.resolve();
 
   private pendingSendOffers = new Map<
     string,
@@ -262,6 +275,8 @@ export class TransferClient {
       transferHash: hashTransferId(offer.transferId),
       items,
       writers: new Map(),
+      finalNames: new Map(),
+      hashers: new Map(),
       chunks: new Map(),
       receivedBytes: new Map(),
       startedAt: new Map(),
@@ -339,6 +354,17 @@ export class TransferClient {
     this.relayWs = null;
     this.relayAesKey = null;
     this.ecdhKeyPair = null;
+    this.pendingRemoteJwk = null;
+    this.relayOpen = false;
+    this.rxQueue = Promise.resolve();
+    if (this.activeReceive) {
+      for (const writer of this.activeReceive.writers.values()) {
+        if (writer) {
+          void writer.abort().catch(() => {});
+        }
+      }
+      this.activeReceive = null;
+    }
     this.sessionId = '';
     this.relayToken = '';
     this.channelMode = 'idle';
@@ -457,18 +483,19 @@ export class TransferClient {
     // Generate ECDH keypair upfront so relay fallback is end-to-end encrypted immediately
     if (typeof crypto !== 'undefined' && crypto.subtle) {
       try {
-        this.ecdhKeyPair = await crypto.subtle.generateKey(
-          { name: 'ECDH', namedCurve: 'P-256' },
-          true,
-          ['deriveKey']
-        );
-        const pubJwk = await crypto.subtle.exportKey('jwk', this.ecdhKeyPair.publicKey);
+        const { keyPair, publicJwk } = await generateRelayKeyPair();
+        this.ecdhKeyPair = keyPair;
         this.sendSignal({
           type: 'ECDH_PUBKEY',
           sessionId,
           targetPeer: remotePeerId,
-          payload: pubJwk
+          payload: publicJwk
         });
+        if (this.pendingRemoteJwk) {
+          const jwk = this.pendingRemoteJwk;
+          this.pendingRemoteJwk = null;
+          await this.onRemoteEcdhKey(jwk);
+        }
       } catch {
         this.ecdhKeyPair = null;
       }
@@ -539,25 +566,48 @@ export class TransferClient {
   }
 
   private async onRemoteEcdhKey(remoteJwk: JsonWebKey): Promise<void> {
-    if (!this.ecdhKeyPair || !remoteJwk) return;
+    if (!remoteJwk) return;
+    if (!this.ecdhKeyPair) {
+      this.pendingRemoteJwk = remoteJwk;
+      return;
+    }
     try {
-      const remotePub = await crypto.subtle.importKey(
-        'jwk',
-        remoteJwk,
-        { name: 'ECDH', namedCurve: 'P-256' },
-        false,
-        []
-      );
-      this.relayAesKey = await crypto.subtle.deriveKey(
-        { name: 'ECDH', public: remotePub },
-        this.ecdhKeyPair.privateKey,
-        { name: 'AES-GCM', length: 256 },
-        false,
-        ['encrypt', 'decrypt']
-      );
+      this.relayAesKey = await deriveRelayAesKey(this.ecdhKeyPair.privateKey, remoteJwk);
+      this.tryMarkRelayEncryptedReady();
     } catch {
       this.relayAesKey = null;
+      this.callbacks.onError?.('端到端加密密钥协商失败，已阻止明文转发');
     }
+  }
+
+  private tryMarkRelayEncryptedReady(): void {
+    if (this.relayOpen && this.relayAesKey && this.channelMode !== 'relay_encrypted') {
+      this.channelMode = 'relay_encrypted';
+      this.callbacks.onSessionState?.({
+        connected: true,
+        peerName: this.remotePeerName,
+        channelMode: 'relay_encrypted',
+        sessionId: this.sessionId
+      });
+    }
+  }
+
+  private enqueueIncomingControl(msg: Record<string, unknown>): Promise<void> {
+    this.rxQueue = this.rxQueue
+      .then(() => this.handleAppControl(msg))
+      .catch((err) => {
+        this.callbacks.onError?.(err instanceof Error ? err.message : '处理控制消息失败');
+      });
+    return this.rxQueue;
+  }
+
+  private enqueueIncomingBinary(raw: Uint8Array): Promise<void> {
+    this.rxQueue = this.rxQueue
+      .then(() => this.handleBinaryChunk(raw))
+      .catch((err) => {
+        this.callbacks.onError?.(err instanceof Error ? err.message : '接收文件分片失败');
+      });
+    return this.rxQueue;
   }
 
   private bindDataChannel(dc: RTCDataChannel): void {
@@ -581,15 +631,19 @@ export class TransferClient {
 
     dc.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
-        void this.handleAppControl(JSON.parse(ev.data));
+        try {
+          void this.enqueueIncomingControl(JSON.parse(ev.data));
+        } catch {
+          // ignore malformed control json
+        }
       } else if (ev.data instanceof ArrayBuffer) {
-        void this.handleBinaryChunk(new Uint8Array(ev.data));
+        void this.enqueueIncomingBinary(new Uint8Array(ev.data));
       }
     };
   }
 
   private async activateRelayFallback(notifyPeer: boolean): Promise<void> {
-    if (this.channelMode === 'relay_encrypted' || !this.sessionId || !this.relayToken) {
+    if (this.channelMode === 'relay_encrypted' || this.relayWs || !this.sessionId || !this.relayToken) {
       return;
     }
     if (this.iceTimer !== null) {
@@ -619,27 +673,40 @@ export class TransferClient {
     this.relayWs = rws;
 
     rws.onopen = () => {
-      this.channelMode = 'relay_encrypted';
-      this.callbacks.onSessionState?.({
-        connected: true,
-        peerName: this.remotePeerName,
-        channelMode: 'relay_encrypted',
-        sessionId: this.sessionId
-      });
+      this.relayOpen = true;
+      this.tryMarkRelayEncryptedReady();
     };
 
-    rws.onmessage = async (ev) => {
+    rws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
-        const plainText = await this.maybeDecryptText(ev.data);
-        await this.handleAppControl(JSON.parse(plainText));
+        const rawText = ev.data;
+        this.rxQueue = this.rxQueue
+          .then(async () => {
+            if (!this.relayAesKey) throw new Error('加密密钥尚未就绪，拒绝明文消息');
+            const plainText = await decryptRelayText(this.relayAesKey, rawText);
+            await this.handleAppControl(JSON.parse(plainText));
+          })
+          .catch((err) => {
+            this.callbacks.onError?.(err instanceof Error ? err.message : '转发加密消息校验失败');
+          });
       } else if (ev.data instanceof ArrayBuffer) {
-        const plainBin = await this.maybeDecryptBinary(new Uint8Array(ev.data));
-        await this.handleBinaryChunk(plainBin);
+        const rawBuf = new Uint8Array(ev.data);
+        this.rxQueue = this.rxQueue
+          .then(async () => {
+            if (!this.relayAesKey) throw new Error('加密密钥尚未就绪，拒绝明文分片');
+            const plainBin = await decryptRelayBinary(this.relayAesKey, rawBuf);
+            await this.handleBinaryChunk(plainBin);
+          })
+          .catch((err) => {
+            this.callbacks.onError?.(err instanceof Error ? err.message : '转发加密分片校验失败');
+          });
       }
     };
 
     rws.onclose = () => {
       if (this.relayWs === rws) {
+        this.relayWs = null;
+        this.relayOpen = false;
         this.channelMode = 'idle';
         this.callbacks.onSessionState?.({
           connected: false,
@@ -658,7 +725,10 @@ export class TransferClient {
       return;
     }
     if (this.channelMode === 'relay_encrypted' && this.relayWs && this.relayWs.readyState === WebSocket.OPEN) {
-      this.relayWs.send(await this.maybeEncryptText(raw));
+      if (!this.relayAesKey) {
+        throw new Error('端到端加密尚未完成握手，拒绝明文发送');
+      }
+      this.relayWs.send(await encryptRelayText(this.relayAesKey, raw));
     }
   }
 
@@ -667,25 +737,27 @@ export class TransferClient {
       if (this.dc.bufferedAmount > HIGH_WATER_BYTES) {
         await new Promise<void>((resolve) => {
           const dc = this.dc!;
-          const onLow = () => {
-            dc.removeEventListener('bufferedamountlow', onLow);
+          let timerId = 0;
+          const finish = () => {
+            dc.removeEventListener('bufferedamountlow', finish);
+            window.clearTimeout(timerId);
             resolve();
           };
-          dc.addEventListener('bufferedamountlow', onLow);
-          window.setTimeout(() => {
-            dc.removeEventListener('bufferedamountlow', onLow);
-            resolve();
-          }, 50);
+          dc.addEventListener('bufferedamountlow', finish);
+          timerId = window.setTimeout(finish, 50);
         });
       }
       this.dc.send(toArrayBuffer(frame));
       return;
     }
     if (this.channelMode === 'relay_encrypted' && this.relayWs && this.relayWs.readyState === WebSocket.OPEN) {
+      if (!this.relayAesKey) {
+        throw new Error('端到端加密尚未完成握手，拒绝明文转发');
+      }
       while (this.relayWs.bufferedAmount > HIGH_WATER_BYTES) {
         await new Promise((r) => window.setTimeout(r, 15));
       }
-      const enc = await this.maybeEncryptBinary(frame);
+      const enc = await encryptRelayBinary(this.relayAesKey, frame, this.relayEncCounter++);
       this.relayWs.send(toArrayBuffer(enc));
     }
   }
@@ -753,14 +825,15 @@ export class TransferClient {
     for (const [fileId, file] of entry.files.entries()) {
       if (!acceptedIds.has(fileId) || entry.cancelled) continue;
       const startTime = performance.now();
-      const sha = await sha256Hex(file);
+      const hasher = new StreamingSha256();
       let offset = 0;
       let chunkIndex = 0;
 
       while (offset < file.size && !entry.cancelled) {
         const end = Math.min(offset + DEFAULT_CHUNK_SIZE, file.size);
-        const sliceBuf = await file.slice(offset, end).arrayBuffer();
-        const frame = encodeChunkFrame(tHash, fileId, chunkIndex, new Uint8Array(sliceBuf));
+        const sliceBytes = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+        hasher.update(sliceBytes);
+        const frame = encodeChunkFrame(tHash, fileId, chunkIndex, sliceBytes);
         await this.sendBinaryPayload(frame);
         offset = end;
         chunkIndex++;
@@ -792,6 +865,7 @@ export class TransferClient {
         break;
       }
 
+      const sha = hasher.hex();
       await this.sendAppControl({
         type: 'FILE_DONE',
         transferId,
@@ -816,6 +890,27 @@ export class TransferClient {
     this.pendingSendOffers.delete(transferId);
   }
 
+  private async pickUniqueTargetName(
+    dir: FileSystemDirectoryHandle,
+    rawName: string,
+    usedNames: Set<string>
+  ): Promise<string> {
+    const existing = new Set<string>(usedNames);
+    let candidate = resolveUniqueFileName(rawName, existing);
+    for (let attempt = 0; attempt < 1000; attempt++) {
+      try {
+        await dir.getFileHandle(candidate, { create: false });
+        existing.add(candidate);
+        candidate = resolveUniqueFileName(rawName, existing);
+      } catch {
+        usedNames.add(candidate);
+        return candidate;
+      }
+    }
+    usedNames.add(candidate);
+    return candidate;
+  }
+
   private async handleBinaryChunk(raw: Uint8Array): Promise<void> {
     const rx = this.activeReceive;
     if (!rx) return;
@@ -827,36 +922,46 @@ export class TransferClient {
 
     if (!rx.startedAt.has(frame.fileId)) {
       rx.startedAt.set(frame.fileId, performance.now());
+      rx.hashers.set(frame.fileId, new StreamingSha256());
       if (rx.targetDir) {
         try {
-          const safeName = sanitizeFileName(item.name);
-          const fh = await rx.targetDir.getFileHandle(safeName, { create: true });
+          const finalName = await this.pickUniqueTargetName(rx.targetDir, item.name, rx.usedNames);
+          rx.finalNames.set(frame.fileId, finalName);
+          const fh = await rx.targetDir.getFileHandle(finalName, { create: true });
           const writer = await fh.createWritable();
           rx.writers.set(frame.fileId, writer);
         } catch {
           rx.writers.set(frame.fileId, null);
         }
+      } else {
+        const finalName = resolveUniqueFileName(item.name, rx.usedNames);
+        rx.usedNames.add(finalName);
+        rx.finalNames.set(frame.fileId, finalName);
       }
     }
 
     const writer = rx.writers.get(frame.fileId);
     const payloadCopy = new Uint8Array(frame.payload);
+    rx.hashers.get(frame.fileId)?.update(payloadCopy);
+
     if (writer) {
       await writer.write(toArrayBuffer(payloadCopy));
+    } else {
+      const list = rx.chunks.get(frame.fileId) || [];
+      list.push(payloadCopy);
+      rx.chunks.set(frame.fileId, list);
     }
-    const list = rx.chunks.get(frame.fileId) || [];
-    list.push(payloadCopy);
-    rx.chunks.set(frame.fileId, list);
 
     const prev = rx.receivedBytes.get(frame.fileId) || 0;
     const next = prev + payloadCopy.byteLength;
     rx.receivedBytes.set(frame.fileId, next);
 
+    const displayName = rx.finalNames.get(frame.fileId) || sanitizeFileName(item.name);
     const elapsedSec = Math.max(0.05, (performance.now() - (rx.startedAt.get(frame.fileId) || performance.now())) / 1000);
     this.callbacks.onProgress?.({
       transferId: rx.transferId,
       fileId: frame.fileId,
-      fileName: sanitizeFileName(item.name),
+      fileName: displayName,
       direction: 'receive',
       transferredBytes: next,
       totalBytes: item.size,
@@ -875,58 +980,87 @@ export class TransferClient {
     const item = rx.items.get(fileId);
     if (!item) return;
 
+    const finalName = rx.finalNames.get(fileId) || resolveUniqueFileName(item.name, rx.usedNames);
+    rx.usedNames.add(finalName);
+    const hasher = rx.hashers.get(fileId) || new StreamingSha256();
+    const actualSha = hasher.hex();
+    const verified = !expectedSha || actualSha.toLowerCase() === expectedSha.toLowerCase();
+
     const writer = rx.writers.get(fileId);
     let savedToDirectory = false;
     if (writer) {
-      await writer.close();
-      savedToDirectory = true;
+      if (verified) {
+        await writer.close();
+        savedToDirectory = true;
+      } else {
+        try {
+          await writer.abort();
+        } catch {
+          // ignore
+        }
+        if (rx.targetDir) {
+          try {
+            await rx.targetDir.removeEntry(finalName);
+          } catch {
+            // ignore
+          }
+        }
+      }
     }
 
-    const parts = rx.chunks.get(fileId) || [];
-    const blob = new Blob(
-      parts.map((p) => toArrayBuffer(p)),
-      { type: item.mime || 'application/octet-stream' }
-    );
-    const actualSha = await sha256Hex(blob);
-    const verified = !expectedSha || actualSha.toLowerCase() === expectedSha.toLowerCase();
-
-    const safeName = sanitizeFileName(item.name);
+    const totalReceived = rx.receivedBytes.get(fileId) || 0;
     let blobUrl: string | undefined;
-    if (!savedToDirectory) {
-      blobUrl = URL.createObjectURL(blob);
-      // Trigger native browser download after user explicitly confirmed saving
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = safeName;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
+    if (!savedToDirectory && verified) {
+      const parts = rx.chunks.get(fileId) || [];
+      const blob = new Blob(
+        parts.map((p) => toArrayBuffer(p)),
+        { type: item.mime || 'application/octet-stream' }
+      );
+      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof document !== 'undefined') {
+        blobUrl = URL.createObjectURL(blob);
+        // Trigger native browser download after user explicitly confirmed saving and SHA-256 passed
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = finalName;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      }
     }
 
     rx.chunks.delete(fileId);
     rx.writers.delete(fileId);
+    rx.hashers.delete(fileId);
+
+    // Notify sender of verified/failed receipt so Android sender can safely handle post-send cleanup
+    await this.sendAppControl({
+      type: 'FILE_ACK',
+      transferId,
+      fileId,
+      verified
+    });
 
     this.callbacks.onProgress?.({
       transferId,
       fileId,
-      fileName: safeName,
+      fileName: finalName,
       direction: 'receive',
-      transferredBytes: item.size,
+      transferredBytes: totalReceived,
       totalBytes: item.size,
       bytesPerSec: 0,
       status: verified ? 'done' : 'error',
       sha256: actualSha,
       verified,
-      error: verified ? undefined : 'SHA-256 完整性校验未通过'
+      error: verified ? undefined : 'SHA-256 完整性校验未通过，已自动丢弃损坏文件'
     });
 
     this.callbacks.onFileReceived?.({
       id: `${transferId}_${fileId}`,
       transferId,
       fileId,
-      name: safeName,
-      size: blob.size,
+      name: finalName,
+      size: totalReceived,
       mime: item.mime || 'application/octet-stream',
       sha256: actualSha,
       verified,
@@ -934,67 +1068,5 @@ export class TransferClient {
       blobUrl,
       receivedAt: Date.now()
     });
-  }
-
-  private async maybeEncryptText(plain: string): Promise<string> {
-    if (!this.relayAesKey) return plain;
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const ct = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: toArrayBuffer(iv) },
-      this.relayAesKey,
-      toArrayBuffer(new TextEncoder().encode(plain))
-    );
-    return JSON.stringify({
-      _enc: 1,
-      iv: btoa(String.fromCharCode(...iv)),
-      ct: btoa(String.fromCharCode(...new Uint8Array(ct)))
-    });
-  }
-
-  private async maybeDecryptText(raw: string): Promise<string> {
-    if (!this.relayAesKey) return raw;
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && parsed._enc === 1 && parsed.iv && parsed.ct) {
-        const iv = Uint8Array.from(atob(parsed.iv), (c) => c.charCodeAt(0));
-        const ct = Uint8Array.from(atob(parsed.ct), (c) => c.charCodeAt(0));
-        const pt = await crypto.subtle.decrypt(
-          { name: 'AES-GCM', iv: toArrayBuffer(iv) },
-          this.relayAesKey,
-          toArrayBuffer(ct)
-        );
-        return new TextDecoder().decode(pt);
-      }
-    } catch {
-      // fall through for plaintext control frames
-    }
-    return raw;
-  }
-
-  private async maybeEncryptBinary(plain: Uint8Array): Promise<Uint8Array> {
-    if (!this.relayAesKey) return plain;
-    const iv = new Uint8Array(12);
-    crypto.getRandomValues(iv.subarray(0, 8));
-    new DataView(iv.buffer).setUint32(8, this.relayEncCounter++ >>> 0, false);
-    const ct = new Uint8Array(
-      await crypto.subtle.encrypt({ name: 'AES-GCM', iv: toArrayBuffer(iv) }, this.relayAesKey, toArrayBuffer(plain))
-    );
-    const out = new Uint8Array(1 + 12 + ct.byteLength);
-    out[0] = 0xee;
-    out.set(iv, 1);
-    out.set(ct, 13);
-    return out;
-  }
-
-  private async maybeDecryptBinary(raw: Uint8Array): Promise<Uint8Array> {
-    if (!this.relayAesKey || raw.byteLength < 29 || raw[0] !== 0xee) return raw;
-    const iv = raw.subarray(1, 13);
-    const ct = raw.subarray(13);
-    const pt = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: toArrayBuffer(iv) },
-      this.relayAesKey,
-      toArrayBuffer(ct)
-    );
-    return new Uint8Array(pt);
   }
 }

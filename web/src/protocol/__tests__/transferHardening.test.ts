@@ -1,0 +1,182 @@
+import { describe, expect, it } from 'vitest';
+import { StreamingSha256 } from '../sha256';
+import {
+  decryptRelayBinary,
+  decryptRelayText,
+  deriveRelayAesKey,
+  encryptRelayBinary,
+  encryptRelayText,
+  generateRelayKeyPair
+} from '../relayCrypto';
+import { encodeChunkFrame, hashTransferId, sha256Hex } from '../frame';
+import { TransferClient, type ReceivedFileRecord } from '../transferClient';
+
+class FakeWritable {
+  public chunks: Uint8Array[] = [];
+  public closed = false;
+  public aborted = false;
+  constructor(private readonly onCommit: (data: Uint8Array) => void) {}
+  async write(data: ArrayBuffer | Uint8Array): Promise<void> {
+    // Deliberate async micro-delay to expose unserialized onmessage/FILE_DONE races
+    await new Promise((r) => setTimeout(r, 8));
+    const u8 = data instanceof Uint8Array ? new Uint8Array(data) : new Uint8Array(data);
+    this.chunks.push(u8);
+  }
+  async close(): Promise<void> {
+    this.closed = true;
+    const total = this.chunks.reduce((s, c) => s + c.byteLength, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of this.chunks) {
+      out.set(c, off);
+      off += c.byteLength;
+    }
+    this.onCommit(out);
+  }
+  async abort(): Promise<void> {
+    this.aborted = true;
+  }
+}
+
+class FakeDirHandle {
+  public files = new Map<string, Uint8Array>();
+  public name = '测试保存目录';
+  async getFileHandle(name: string, opts?: { create?: boolean }): Promise<FileSystemFileHandle> {
+    if (!opts?.create && !this.files.has(name)) {
+      throw new DOMException('Not found', 'NotFoundError');
+    }
+    if (opts?.create && !this.files.has(name)) {
+      this.files.set(name, new Uint8Array());
+    }
+    return {
+      name,
+      createWritable: async () => new FakeWritable((data) => this.files.set(name, data))
+    } as unknown as FileSystemFileHandle;
+  }
+  async removeEntry(name: string): Promise<void> {
+    this.files.delete(name);
+  }
+}
+
+describe('StreamingSha256 incremental digest', () => {
+  it('matches WebCrypto SHA-256 across empty, utf-8, and multi-chunk inputs', async () => {
+    const samples = [
+      new Uint8Array(0),
+      new TextEncoder().encode('流匣跨端零落盘加密传输校验测试'),
+      new Uint8Array(150_000).map((_, i) => (i * 73 + 11) & 0xff)
+    ];
+
+    for (const sample of samples) {
+      const expected = await sha256Hex(sample);
+      const hasher = new StreamingSha256();
+      for (let off = 0; off < sample.byteLength; off += 4099) {
+        hasher.update(sample.subarray(off, Math.min(off + 4099, sample.byteLength)));
+      }
+      expect(hasher.hex()).toBe(expected);
+    }
+  });
+});
+
+describe('Relay ECDH P-256 + AES-256-GCM E2EE without plaintext fallback', () => {
+  it('derives matching keys, handles >200KB text payloads, and rejects plaintext or tampered frames', async () => {
+    const alice = await generateRelayKeyPair();
+    const bob = await generateRelayKeyPair();
+    const aliceKey = await deriveRelayAesKey(alice.keyPair.privateKey, bob.publicJwk);
+    const bobKey = await deriveRelayAesKey(bob.keyPair.privateKey, alice.publicJwk);
+
+    // Large payload (>200KB) must NOT throw call-stack overflow on base64 encode
+    const hugeControl = JSON.stringify({ type: 'FILE_OFFER', pad: 'A'.repeat(210_000) });
+    const encText = await encryptRelayText(aliceKey, hugeControl);
+    expect(await decryptRelayText(bobKey, encText)).toBe(hugeControl);
+
+    // Must REJECT unencrypted plaintext JSON on relay (no silent downgrade)
+    await expect(decryptRelayText(bobKey, '{"type":"FILE_OFFER"}')).rejects.toThrow();
+
+    // Must REJECT tampered ciphertext
+    const parsed = JSON.parse(encText);
+    parsed.ct = 'AAAA' + parsed.ct.slice(4);
+    await expect(decryptRelayText(bobKey, JSON.stringify(parsed))).rejects.toThrow();
+
+    // Binary frames round-trip and reject plaintext/non-0xee frames
+    const rawChunk = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const encBin = await encryptRelayBinary(aliceKey, rawChunk, 1);
+    expect(encBin[0]).toBe(0xee);
+    expect(await decryptRelayBinary(bobKey, encBin)).toEqual(rawChunk);
+    await expect(decryptRelayBinary(bobKey, rawChunk)).rejects.toThrow();
+  });
+});
+
+describe('TransferClient receive safety: unique filename, serial queue, and corrupt cleanup', () => {
+  it('avoids overwriting existing files, serializes async chunks before FILE_DONE, and removes corrupt files', async () => {
+    const received: ReceivedFileRecord[] = [];
+    const sentControls: Record<string, unknown>[] = [];
+    const client = new TransferClient('测试网页', 'desktop', {
+      onFileReceived: (rec) => received.push(rec)
+    });
+
+    // Spy outgoing control frames (FILE_ACCEPT, FILE_ACK) via internal hook
+    const internal = client as unknown as {
+      sendAppControl: (obj: Record<string, unknown>) => Promise<void>;
+      enqueueIncomingBinary: (raw: Uint8Array) => Promise<void>;
+      enqueueIncomingControl: (msg: Record<string, unknown>) => Promise<void>;
+    };
+    internal.sendAppControl = async (obj) => {
+      sentControls.push(obj);
+    };
+
+    const dir = new FakeDirHandle();
+    const existingBytes = new TextEncoder().encode('原有重要文档内容');
+    dir.files.set('合同.pdf', existingBytes);
+
+    const payload1 = new TextEncoder().encode('新收到的合同内容-完整无损');
+    const sha1 = await sha256Hex(payload1);
+    const payload2 = new TextEncoder().encode('损坏测试内容');
+
+    await client.acceptOffer(
+      {
+        transferId: 'tx_safe_1',
+        senderName: '安卓手机',
+        totalSize: payload1.byteLength + payload2.byteLength,
+        items: [
+          { fileId: 1, name: '../合同.pdf', size: payload1.byteLength, mime: 'application/pdf' },
+          { fileId: 2, name: 'corrupt.bin', size: payload2.byteLength, mime: 'application/octet-stream' }
+        ]
+      },
+      dir as unknown as FileSystemDirectoryHandle
+    );
+
+    const tHash = hashTransferId('tx_safe_1');
+    // Fire chunk + FILE_DONE back-to-back without awaiting chunk first (simulating WebSocket/DataChannel events)
+    const p1 = internal.enqueueIncomingBinary(encodeChunkFrame(tHash, 1, 0, payload1));
+    const p2 = internal.enqueueIncomingControl({
+      type: 'FILE_DONE',
+      transferId: 'tx_safe_1',
+      fileId: 1,
+      sha256: sha1
+    });
+    const p3 = internal.enqueueIncomingBinary(encodeChunkFrame(tHash, 2, 0, payload2));
+    const p4 = internal.enqueueIncomingControl({
+      type: 'FILE_DONE',
+      transferId: 'tx_safe_1',
+      fileId: 2,
+      sha256: '0000000000000000000000000000000000000000000000000000000000000000'
+    });
+    await Promise.all([p1, p2, p3, p4]);
+
+    // Original file MUST NOT be overwritten
+    expect(Array.from(dir.files.get('合同.pdf')!)).toEqual(Array.from(existingBytes));
+    // New file MUST be saved under disambiguated name
+    expect(Array.from(dir.files.get('合同 (1).pdf')!)).toEqual(Array.from(payload1));
+    // Corrupt file MUST be removed from targetDir
+    expect(dir.files.has('corrupt.bin')).toBe(false);
+
+    // FILE_ACK sent for both files with accurate verified flag
+    const acks = sentControls.filter((c) => c.type === 'FILE_ACK');
+    expect(acks).toEqual([
+      { type: 'FILE_ACK', transferId: 'tx_safe_1', fileId: 1, verified: true },
+      { type: 'FILE_ACK', transferId: 'tx_safe_1', fileId: 2, verified: false }
+    ]);
+    expect(received.find((r) => r.fileId === 1)?.verified).toBe(true);
+    expect(received.find((r) => r.fileId === 1)?.name).toBe('合同 (1).pdf');
+  });
+});

@@ -19,14 +19,16 @@ func writeError(w http.ResponseWriter, status int, message string) {
 
 func extractClientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			parts := strings.Split(xff, ",")
-			if ip := strings.TrimSpace(parts[0]); ip != "" {
-				return ip
-			}
-		}
 		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
 			return xri
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if ip := strings.TrimSpace(parts[i]); ip != "" {
+					return ip
+				}
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

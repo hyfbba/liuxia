@@ -5,7 +5,9 @@ import {
   LXVAULT_MAGIC,
   LXVAULT_VERSION,
   decryptVaultBytes,
-  encryptVaultBytes
+  decryptVaultStream,
+  encryptVaultBytes,
+  encryptVaultStream
 } from '../lxvault';
 
 function hexToBytes(hex: string): Uint8Array {
@@ -76,5 +78,62 @@ describe('lxvault offline WebCrypto AES-256-GCM streaming format', () => {
     const decoded = await decryptVaultBytes(expectedCipher, golden.password);
     expect(decoded.meta).toEqual(golden.meta);
     expect(new TextDecoder().decode(decoded.plaintext)).toBe(golden.plaintextUtf8);
+  });
+
+  it('streams multi-chunk encrypt/decrypt via Blob slices and aborts writer on mid-stream tamper', async () => {
+    const raw = new Uint8Array(160 * 1024 + 29).map((_, i) => (i * 19 + 3) & 0xff);
+    const encParts: Uint8Array[] = [];
+    const encStream = new WritableStream<Uint8Array>({
+      write(chunk) {
+        encParts.push(new Uint8Array(chunk));
+      }
+    });
+    await encryptVaultStream(
+      new Blob([raw]),
+      { fileName: '流式大文件.bin', mimeType: 'application/octet-stream', originalSize: raw.byteLength },
+      'Stream#Pass99',
+      encStream.getWriter()
+    );
+
+    const encBlob = new Blob(encParts.map((p) => p.slice().buffer));
+    const decParts: Uint8Array[] = [];
+    let gotName = '';
+    const decStream = new WritableStream<Uint8Array>({
+      write(chunk) {
+        decParts.push(new Uint8Array(chunk));
+      }
+    });
+    await decryptVaultStream(encBlob, 'Stream#Pass99', async (meta) => {
+      gotName = meta.fileName;
+      return decStream.getWriter();
+    });
+    expect(gotName).toBe('流式大文件.bin');
+    const merged = new Uint8Array(decParts.reduce((s, c) => s + c.byteLength, 0));
+    let off = 0;
+    for (const p of decParts) {
+      merged.set(p, off);
+      off += p.byteLength;
+    }
+    expect(merged).toEqual(raw);
+
+    // Tamper mid-stream chunk -> writer MUST be aborted
+    const encBytes = new Uint8Array(encParts.reduce((s, c) => s + c.byteLength, 0));
+    let eOff = 0;
+    for (const p of encParts) {
+      encBytes.set(p, eOff);
+      eOff += p.byteLength;
+    }
+    encBytes[Math.floor(encBytes.byteLength / 2)] ^= 0xff;
+    let aborted = false;
+    const badStream = new WritableStream<Uint8Array>({
+      write() {},
+      abort() {
+        aborted = true;
+      }
+    });
+    await expect(
+      decryptVaultStream(new Blob([encBytes]), 'Stream#Pass99', async () => badStream.getWriter())
+    ).rejects.toThrow();
+    expect(aborted).toBe(true);
   });
 });

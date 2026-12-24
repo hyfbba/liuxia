@@ -1,7 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
-import { decryptVaultBytes, encryptVaultBytes } from '../crypto/lxvault';
+import {
+  decryptVaultBytes,
+  decryptVaultStream,
+  encryptVaultBytes,
+  encryptVaultStream
+} from '../crypto/lxvault';
 import { formatBytes, sanitizeFileName } from '../protocol/filename';
 import { IconLock } from './Icons';
+
+declare global {
+  interface Window {
+    showSaveFilePicker?: (options?: { suggestedName?: string }) => Promise<FileSystemFileHandle>;
+  }
+}
 
 interface VaultDrawerProps {
   open: boolean;
@@ -38,26 +49,57 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
     setMessage('');
     setProgress(0);
     try {
-      const raw = new Uint8Array(await file.arrayBuffer());
+      const canStreamSave = typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function';
       if (mode === 'decrypt') {
-        const res = await decryptVaultBytes(raw, password, setProgress);
-        const safeName = sanitizeFileName(res.meta.fileName || '解密文件');
-        const copy = new Uint8Array(res.plaintext.byteLength);
-        copy.set(res.plaintext);
-        triggerDownload(new Blob([copy.buffer], { type: res.meta.mimeType }), safeName);
-        setMessage(`解密完成并校验通过：${safeName}（${formatBytes(res.plaintext.byteLength)}）`);
+        if (canStreamSave && window.showSaveFilePicker) {
+          let chosenName = '解密文件';
+          const meta = await decryptVaultStream(
+            file,
+            password,
+            async (m) => {
+              chosenName = sanitizeFileName(m.fileName || '解密文件');
+              const handle = await window.showSaveFilePicker!({ suggestedName: chosenName });
+              const writable = await handle.createWritable();
+              return writable.getWriter() as unknown as WritableStreamDefaultWriter<Uint8Array>;
+            },
+            setProgress
+          );
+          setMessage(`流式解密完成并校验通过：${chosenName}（${formatBytes(meta.originalSize)}）`);
+        } else {
+          const raw = new Uint8Array(await file.arrayBuffer());
+          const res = await decryptVaultBytes(raw, password, setProgress);
+          const safeName = sanitizeFileName(res.meta.fileName || '解密文件');
+          const copy = new Uint8Array(res.plaintext.byteLength);
+          copy.set(res.plaintext);
+          triggerDownload(new Blob([copy.buffer], { type: res.meta.mimeType }), safeName);
+          setMessage(`解密完成并校验通过：${safeName}（${formatBytes(res.plaintext.byteLength)}）`);
+        }
       } else {
         const safeName = sanitizeFileName(file.name);
-        const out = await encryptVaultBytes(
-          raw,
-          { fileName: safeName, mimeType: file.type || 'application/octet-stream', originalSize: raw.byteLength },
-          password,
-          { onProgress: setProgress }
-        );
-        const copy = new Uint8Array(out.byteLength);
-        copy.set(out);
-        triggerDownload(new Blob([copy.buffer], { type: 'application/octet-stream' }), `${safeName}.lxvault`);
-        setMessage(`已生成端到端加密包：${safeName}.lxvault（全程本地离线完成）`);
+        if (canStreamSave && window.showSaveFilePicker) {
+          const handle = await window.showSaveFilePicker({ suggestedName: `${safeName}.lxvault` });
+          const writable = await handle.createWritable();
+          await encryptVaultStream(
+            file,
+            { fileName: safeName, mimeType: file.type || 'application/octet-stream', originalSize: file.size },
+            password,
+            writable.getWriter() as unknown as WritableStreamDefaultWriter<Uint8Array>,
+            { onProgress: setProgress }
+          );
+          setMessage(`已流式生成端到端加密包：${safeName}.lxvault（全程本地离线零落盘）`);
+        } else {
+          const raw = new Uint8Array(await file.arrayBuffer());
+          const out = await encryptVaultBytes(
+            raw,
+            { fileName: safeName, mimeType: file.type || 'application/octet-stream', originalSize: raw.byteLength },
+            password,
+            { onProgress: setProgress }
+          );
+          const copy = new Uint8Array(out.byteLength);
+          copy.set(out);
+          triggerDownload(new Blob([copy.buffer], { type: 'application/octet-stream' }), `${safeName}.lxvault`);
+          setMessage(`已生成端到端加密包：${safeName}.lxvault（全程本地离线完成）`);
+        }
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : '加解密失败，请核对口令与文件完整性');

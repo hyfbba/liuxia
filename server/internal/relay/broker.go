@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	// Bounded memory buffer per direction: 32 frames * <= 68KB (~2.1MB max per direction).
-	channelFrameCapacity = 32
+	// Strictly <= 2 MB bounded memory buffer per direction: 28 * 68KB = 1.904 MB max.
+	channelFrameCapacity = 28
 	maxRelayFrameBytes   = 68 * 1024
 	pairWaitTimeout      = 30 * time.Second
 )
@@ -106,11 +106,16 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Atomically check capacity (active + waiting) before upgrading unless joining an existing waiting slot.
 	cfg := b.getSettings()
-	if int(b.activeSessions.Load()) >= cfg.MaxConcurrentSessions {
+	b.mu.Lock()
+	_, joiningExisting := b.waiting[sessionID]
+	if !joiningExisting && int(b.activeSessions.Load())+len(b.waiting) >= cfg.MaxConcurrentSessions {
+		b.mu.Unlock()
 		http.Error(w, `{"error":"当前流式转发并发已达上限，请稍后重试"}`, http.StatusServiceUnavailable)
 		return
 	}
+	b.mu.Unlock()
 
 	conn, err := b.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -128,6 +133,14 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	cfg = b.getSettings()
+	if int(b.activeSessions.Load())+len(b.waiting) >= cfg.MaxConcurrentSessions {
+		b.mu.Unlock()
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "busy"), time.Now().Add(time.Second))
+		_ = conn.Close()
+		return
+	}
+
 	slot = &waitingSlot{
 		conn:   conn,
 		paired: make(chan *websocket.Conn, 1),
@@ -135,124 +148,165 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 	b.waiting[sessionID] = slot
 	b.mu.Unlock()
 
+	done := make(chan struct{})
+	var closeOnce sync.Once
+	var connBRef atomic.Pointer[websocket.Conn]
+	stop := func() {
+		closeOnce.Do(func() {
+			close(done)
+			_ = conn.Close()
+			if cb := connBRef.Load(); cb != nil {
+				_ = cb.Close()
+			}
+		})
+	}
+
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	touch := func() {
+		lastActivity.Store(time.Now().UnixNano())
+	}
+
+	chAB := make(chan wsFrame, channelFrameCapacity)
+	aExited := make(chan struct{})
+
+	readLoop := func(src *websocket.Conn, dstCh chan<- wsFrame) {
+		defer close(dstCh)
+		_ = src.SetReadDeadline(time.Time{})
+		for {
+			mt, data, err := src.ReadMessage()
+			if err != nil {
+				return
+			}
+			touch()
+			select {
+			case dstCh <- wsFrame{msgType: mt, data: data}:
+			case <-done:
+				return
+			}
+		}
+	}
+
+	// Start Reader A immediately so an early disconnect frees the waiting slot in <1ms without losing early frames.
+	go func() {
+		defer close(aExited)
+		readLoop(conn, chAB)
+	}()
+
+	waitTimer := time.NewTimer(pairWaitTimeout)
+	defer waitTimer.Stop()
+
 	var peerB *websocket.Conn
 	select {
 	case peerB = <-slot.paired:
-	case <-time.After(pairWaitTimeout):
-		b.mu.Lock()
-		if b.waiting[sessionID] == slot {
-			delete(b.waiting, sessionID)
-		}
-		b.mu.Unlock()
-		_ = conn.Close()
+	case <-aExited:
+		b.cleanupWaiting(sessionID, slot, conn)
+		stop()
+		return
+	case <-r.Context().Done():
+		b.cleanupWaiting(sessionID, slot, conn)
+		stop()
+		<-aExited
+		return
+	case <-waitTimer.C:
+		b.cleanupWaiting(sessionID, slot, conn)
+		stop()
+		<-aExited
 		return
 	}
 
-	b.pipeFullDuplex(conn, peerB)
+	connBRef.Store(peerB)
+	touch()
+	b.pipeFullDuplex(conn, peerB, chAB, aExited, done, stop, &lastActivity, readLoop)
 }
 
-func (b *Broker) pipeFullDuplex(connA, connB *websocket.Conn) {
+func (b *Broker) cleanupWaiting(sessionID string, slot *waitingSlot, conn *websocket.Conn) {
+	b.mu.Lock()
+	if b.waiting[sessionID] == slot {
+		delete(b.waiting, sessionID)
+	}
+	b.mu.Unlock()
+	select {
+	case peerB := <-slot.paired:
+		_ = peerB.Close()
+	default:
+	}
+	_ = conn.Close()
+}
+
+func (b *Broker) pipeFullDuplex(
+	connA, connB *websocket.Conn,
+	chAB <-chan wsFrame,
+	aExited <-chan struct{},
+	done <-chan struct{},
+	stop func(),
+	lastActivity *atomic.Int64,
+	readLoop func(src *websocket.Conn, dstCh chan<- wsFrame),
+) {
 	b.activeSessions.Add(1)
 	defer func() {
-		_ = connA.Close()
-		_ = connB.Close()
+		stop()
+		<-aExited
 		b.activeSessions.Add(-1)
 	}()
 
 	cfg := b.getSettings()
-	idleTimeout := time.Duration(cfg.IdleTimeoutSec) * time.Second
-	done := make(chan struct{})
-	var closeOnce sync.Once
-	stop := func() {
-		closeOnce.Do(func() {
-			close(done)
-			_ = connA.Close()
-			_ = connB.Close()
-		})
+	touch := func() {
+		lastActivity.Store(time.Now().UnixNano())
 	}
 
-	chAB := make(chan wsFrame, channelFrameCapacity)
 	chBA := make(chan wsFrame, channelFrameCapacity)
-
 	limiterAB := newByteLimiter(cfg.MaxBytesPerSec)
 	limiterBA := newByteLimiter(cfg.MaxBytesPerSec)
 
+	writeLoop := func(srcCh <-chan wsFrame, dst *websocket.Conn, lim *byteLimiter) {
+		for frame := range srcCh {
+			curCfg := b.getSettings()
+			lim.setRate(curCfg.MaxBytesPerSec)
+			if !lim.wait(len(frame.data), done) {
+				return
+			}
+			writeTimeout := time.Duration(curCfg.IdleTimeoutSec) * time.Second
+			if writeTimeout < 5*time.Second {
+				writeTimeout = 5 * time.Second
+			}
+			_ = dst.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if err := dst.WriteMessage(frame.msgType, frame.data); err != nil {
+				stop()
+				return
+			}
+			touch()
+			b.recordBytes(int64(len(frame.data)))
+		}
+		_ = dst.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(2*time.Second))
+		stop()
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(4)
-
-	// Reader A -> chAB (zero disk: pure in-memory bounded channel applies backpressure).
-	// On EOF/close from A, close chAB without killing connB so already-queued frames drain cleanly.
 	go func() {
 		defer wg.Done()
-		defer close(chAB)
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
 		for {
-			_ = connA.SetReadDeadline(time.Now().Add(idleTimeout))
-			mt, data, err := connA.ReadMessage()
-			if err != nil {
-				return
-			}
 			select {
-			case chAB <- wsFrame{msgType: mt, data: data}:
 			case <-done:
 				return
+			case <-ticker.C:
+				idleTimeout := time.Duration(b.getSettings().IdleTimeoutSec) * time.Second
+				if idleTimeout <= 0 {
+					idleTimeout = 60 * time.Second
+				}
+				if time.Since(time.Unix(0, lastActivity.Load())) >= idleTimeout {
+					stop()
+					return
+				}
 			}
 		}
 	}()
-
-	// Writer chAB -> B: drains all buffered frames from A before gracefully closing B.
-	go func() {
-		defer wg.Done()
-		for frame := range chAB {
-			if !limiterAB.wait(len(frame.data), done) {
-				return
-			}
-			_ = connB.SetWriteDeadline(time.Now().Add(idleTimeout))
-			if err := connB.WriteMessage(frame.msgType, frame.data); err != nil {
-				stop()
-				return
-			}
-			b.recordBytes(int64(len(frame.data)))
-		}
-		_ = connB.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(2*time.Second))
-		stop()
-	}()
-
-	// Reader B -> chBA
-	go func() {
-		defer wg.Done()
-		defer close(chBA)
-		for {
-			_ = connB.SetReadDeadline(time.Now().Add(idleTimeout))
-			mt, data, err := connB.ReadMessage()
-			if err != nil {
-				return
-			}
-			select {
-			case chBA <- wsFrame{msgType: mt, data: data}:
-			case <-done:
-				return
-			}
-		}
-	}()
-
-	// Writer chBA -> A
-	go func() {
-		defer wg.Done()
-		for frame := range chBA {
-			if !limiterBA.wait(len(frame.data), done) {
-				return
-			}
-			_ = connA.SetWriteDeadline(time.Now().Add(idleTimeout))
-			if err := connA.WriteMessage(frame.msgType, frame.data); err != nil {
-				stop()
-				return
-			}
-			b.recordBytes(int64(len(frame.data)))
-		}
-		_ = connA.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(2*time.Second))
-		stop()
-	}()
-
+	go func() { defer wg.Done(); writeLoop(chAB, connB, limiterAB) }()
+	go func() { defer wg.Done(); readLoop(connB, chBA) }()
+	go func() { defer wg.Done(); writeLoop(chBA, connA, limiterBA) }()
 	wg.Wait()
 }
 

@@ -23,6 +23,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -30,6 +32,7 @@ fun SignatureCanvas(
     strokes: List<List<Offset>>,
     onStrokeStart: (Offset) -> Unit,
     onStrokeMove: (Offset) -> Unit,
+    onCanvasSizeChanged: (IntSize) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Canvas(
@@ -39,6 +42,7 @@ fun SignatureCanvas(
             .clip(RoundedCornerShape(16.dp))
             .background(Color.White)
             .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp))
+            .onSizeChanged(onCanvasSizeChanged)
             .pointerInput(Unit) {
                 detectDragGestures(
                     onDragStart = { onStrokeStart(it) },
@@ -68,9 +72,17 @@ fun SignatureCanvas(
     }
 }
 
-fun renderSignatureBitmap(strokes: List<List<Offset>>, widthPx: Int = 600, heightPx: Int = 240): Bitmap {
+fun renderSignatureBitmap(
+    strokes: List<List<Offset>>,
+    sourceWidthPx: Int = 600,
+    sourceHeightPx: Int = 240,
+    widthPx: Int = 600,
+    heightPx: Int = 240
+): Bitmap {
     val bmp = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bmp)
+    val scaleX = widthPx.toFloat() / sourceWidthPx.coerceAtLeast(1)
+    val scaleY = heightPx.toFloat() / sourceHeightPx.coerceAtLeast(1)
     val paint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
         color = AndroidColor.rgb(29, 29, 31)
         style = AndroidPaint.Style.STROKE
@@ -81,8 +93,10 @@ fun renderSignatureBitmap(strokes: List<List<Offset>>, widthPx: Int = 600, heigh
     for (stroke in strokes) {
         if (stroke.size < 2) continue
         val path = AndroidPath().apply {
-            moveTo(stroke.first().x, stroke.first().y)
-            for (i in 1 until stroke.size) lineTo(stroke[i].x, stroke[i].y)
+            moveTo(stroke.first().x * scaleX, stroke.first().y * scaleY)
+            for (i in 1 until stroke.size) {
+                lineTo(stroke[i].x * scaleX, stroke[i].y * scaleY)
+            }
         }
         canvas.drawPath(path, paint)
     }

@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -17,9 +18,11 @@ import (
 )
 
 const (
-	pairCodeTTL   = 5 * time.Minute
-	sessionTTL    = 2 * time.Hour
-	maxSignalSize = 64 * 1024
+	pairCodeTTL      = 5 * time.Minute
+	pendingPairTTL   = 2 * time.Minute
+	sessionTTL       = 2 * time.Hour
+	maxSignalSize    = 64 * 1024
+	pairReqMaxPerMin = 10
 )
 
 type peerConn struct {
@@ -31,6 +34,7 @@ type peerConn struct {
 	pairExp    time.Time
 	ws         *websocket.Conn
 	writeMu    sync.Mutex
+	pairReqs   []time.Time
 }
 
 func (p *peerConn) send(m Message) error {
@@ -53,11 +57,12 @@ type Hub struct {
 	trustProxy bool
 	upgrader   websocket.Upgrader
 
-	mu         sync.RWMutex
-	peers      map[string]*peerConn
-	lanGroups  map[string]map[string]*peerConn
-	pairCodes  map[string]string // 6-digit code -> peerId
-	sessions   map[string]*sessionRecord
+	mu           sync.RWMutex
+	peers        map[string]*peerConn
+	lanGroups    map[string]map[string]*peerConn
+	pairCodes    map[string]string // 6-digit code -> peerId
+	pendingPairs map[string]time.Time
+	sessions     map[string]*sessionRecord
 }
 
 func NewHub(salt []byte, trustProxy bool) *Hub {
@@ -68,13 +73,23 @@ func NewHub(salt []byte, trustProxy bool) *Hub {
 			ReadBufferSize:  8192,
 			WriteBufferSize: 8192,
 			CheckOrigin: func(r *http.Request) bool {
-				return true
+				origin := strings.TrimSpace(r.Header.Get("Origin"))
+				// Native Android/CLI clients omit Origin; browser connections must match same host.
+				if origin == "" {
+					return true
+				}
+				u, err := url.Parse(origin)
+				if err != nil || u.Host == "" {
+					return false
+				}
+				return strings.EqualFold(u.Host, r.Host)
 			},
 		},
-		peers:     make(map[string]*peerConn),
-		lanGroups: make(map[string]map[string]*peerConn),
-		pairCodes: make(map[string]string),
-		sessions:  make(map[string]*sessionRecord),
+		peers:        make(map[string]*peerConn),
+		lanGroups:    make(map[string]map[string]*peerConn),
+		pairCodes:    make(map[string]string),
+		pendingPairs: make(map[string]time.Time),
+		sessions:     make(map[string]*sessionRecord),
 	}
 }
 
@@ -213,6 +228,10 @@ func (h *Hub) handleMessage(sender *peerConn, msg Message) {
 		})
 
 	case "PAIR_REQUEST":
+		if !h.allowPairRequest(sender) {
+			_ = sender.send(Message{Type: "ERROR", Message: "配对请求过于频繁，请稍后再试"})
+			return
+		}
 		target := h.resolveTargetPeer(sender, msg.TargetPeer, msg.PairCode)
 		if target == nil {
 			_ = sender.send(Message{Type: "ERROR", Message: "配对码无效、已过期或设备已离线"})
@@ -222,6 +241,9 @@ func (h *Hub) handleMessage(sender *peerConn, msg Message) {
 			_ = sender.send(Message{Type: "ERROR", Message: "不能与当前设备自身配对"})
 			return
 		}
+		h.mu.Lock()
+		h.pendingPairs[pendingPairKey(sender.id, target.id)] = time.Now().Add(pendingPairTTL)
+		h.mu.Unlock()
 		_ = target.send(Message{
 			Type:           "PAIR_REQUEST",
 			FromPeerID:     sender.id,
@@ -230,6 +252,9 @@ func (h *Hub) handleMessage(sender *peerConn, msg Message) {
 		})
 
 	case "PAIR_REJECT":
+		h.mu.Lock()
+		delete(h.pendingPairs, pendingPairKey(msg.TargetPeer, sender.id))
+		h.mu.Unlock()
 		target := h.getPeer(msg.TargetPeer)
 		if target != nil {
 			_ = target.send(Message{
@@ -245,6 +270,16 @@ func (h *Hub) handleMessage(sender *peerConn, msg Message) {
 			_ = sender.send(Message{Type: "ERROR", Message: "请求配对的设备已离线"})
 			return
 		}
+		key := pendingPairKey(requester.id, sender.id)
+		h.mu.Lock()
+		exp, ok := h.pendingPairs[key]
+		if !ok || time.Now().After(exp) {
+			delete(h.pendingPairs, key)
+			h.mu.Unlock()
+			_ = sender.send(Message{Type: "ERROR", Message: "未找到有效的待确认配对请求"})
+			return
+		}
+		delete(h.pendingPairs, key)
 		sess := &sessionRecord{
 			id:        randomHex(12),
 			token:     randomHex(16),
@@ -252,7 +287,6 @@ func (h *Hub) handleMessage(sender *peerConn, msg Message) {
 			peerB:     sender.id,
 			expiresAt: time.Now().Add(sessionTTL),
 		}
-		h.mu.Lock()
 		// Consume active pair codes once paired so a one-time code cannot be replayed
 		if sender.pairCode != "" && h.pairCodes[sender.pairCode] == sender.id {
 			delete(h.pairCodes, sender.pairCode)
@@ -389,6 +423,34 @@ func (h *Hub) pruneExpiredLocked(now time.Time) {
 			delete(h.sessions, sid)
 		}
 	}
+	for k, exp := range h.pendingPairs {
+		if now.After(exp) {
+			delete(h.pendingPairs, k)
+		}
+	}
+}
+
+func pendingPairKey(requesterID, targetID string) string {
+	return requesterID + "->" + targetID
+}
+
+func (h *Hub) allowPairRequest(p *peerConn) bool {
+	now := time.Now()
+	cutoff := now.Add(-time.Minute)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	kept := p.pairReqs[:0]
+	for _, ts := range p.pairReqs {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= pairReqMaxPerMin {
+		p.pairReqs = kept
+		return false
+	}
+	p.pairReqs = append(kept, now)
+	return true
 }
 
 func (h *Hub) generateUniqueCodeLocked() string {
@@ -407,13 +469,18 @@ func (h *Hub) generateUniqueCodeLocked() string {
 
 func (h *Hub) extractIP(r *http.Request) string {
 	if h.trustProxy {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			if first := strings.TrimSpace(strings.Split(xff, ",")[0]); first != "" {
-				return first
-			}
-		}
+		// Prefer X-Real-IP set directly by the trusted reverse proxy.
 		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
 			return xri
+		}
+		// Use the rightmost entry in X-Forwarded-For (appended by the trusted proxy) to defeat leftmost IP spoofing.
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if ip := strings.TrimSpace(parts[i]); ip != "" {
+					return ip
+				}
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

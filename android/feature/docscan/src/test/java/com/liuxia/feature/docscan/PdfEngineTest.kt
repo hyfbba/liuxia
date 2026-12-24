@@ -72,4 +72,33 @@ class PdfEngineTest {
             assertEquals(2, doc.numberOfPages)
         }
     }
+
+    @Test
+    fun appendSearchableTextLayerPreservesExistingPageContentAndCjkUnicodeText() {
+        val basePdf = tempFolder.newFile("with_image_ops.pdf")
+        PDDocument().use { doc ->
+            val page = PDPage()
+            doc.addPage(page)
+            // Write a synthetic existing page content stream (representing scanned image draw ops)
+            val markerStream = com.tom_roush.pdfbox.pdmodel.common.PDStream(
+                doc,
+                java.io.ByteArrayInputStream("q 100 0 0 100 0 0 cm /Im0 Do Q\n".toByteArray(Charsets.ISO_8859_1))
+            )
+            page.setContents(markerStream)
+            doc.save(basePdf)
+        }
+
+        val outPdf = File(tempFolder.root, "dual_layer_cjk.pdf")
+        PdfEngine.appendSearchableTextLayer(
+            sourcePdf = basePdf,
+            pageTexts = mapOf(0 to "流匣合同编号2026"),
+            output = outPdf
+        )
+
+        PDDocument.load(outPdf).use { doc ->
+            val combined = doc.getPage(0).contents.use { String(it.readBytes(), Charsets.ISO_8859_1) }
+            assertTrue("existing page image draw ops MUST be preserved, got: $combined", combined.contains("/Im0 Do"))
+            assertTrue("Chinese text must be preserved as UTF-16BE ActualText, got: $combined", combined.contains("/ActualText <FEFF6D4153235408540C7F1653F70032003000320036>"))
+        }
+    }
 }

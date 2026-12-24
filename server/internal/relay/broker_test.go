@@ -201,3 +201,87 @@ func TestRelayBackpressureAndZeroDisk(t *testing.T) {
 		t.Fatalf("relay wrote files to disk! workTmp %d->%d, dbDir %d->%d", beforeWork, afterWork, beforeDB, afterDB)
 	}
 }
+
+func TestRelayUnidirectionalExceedsIdleTimeoutAndWaitingCancel(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "relay_uni.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer db.Close()
+
+	tokens := staticValidator{
+		"uni-1":  "tok-uni-1",
+		"wait-1": "tok-wait-1",
+	}
+	broker := relay.NewBroker(db, tokens)
+	broker.ReloadSettings(store.RelaySettings{
+		MaxConcurrentSessions: 1,
+		MaxBytesPerSec:        8 * 1024 * 1024,
+		IdleTimeoutSec:        1,
+	})
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/ws/relay/{sessionId}", broker.ServeWS)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. Waiting peer disconnects early -> slot must be released promptly (not stuck 30s)
+	waitURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ws/relay/wait-1?token=tok-wait-1"
+	lonely, _, err := websocket.DefaultDialer.Dial(waitURL, nil)
+	if err != nil {
+		t.Fatalf("dial lonely: %v", err)
+	}
+	_ = lonely.Close()
+	time.Sleep(150 * time.Millisecond)
+
+	// 2. Unidirectional transfer lasting 1.6s (> 1s idleTimeout) must complete cleanly
+	uniURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ws/relay/uni-1?token=tok-uni-1"
+	sender, _, err := websocket.DefaultDialer.Dial(uniURL, nil)
+	if err != nil {
+		t.Fatalf("dial sender: %v", err)
+	}
+	defer sender.Close()
+	receiver, _, err := websocket.DefaultDialer.Dial(uniURL, nil)
+	if err != nil {
+		t.Fatalf("dial receiver: %v", err)
+	}
+	defer receiver.Close()
+
+	const frames = 16
+	errCh := make(chan error, 2)
+	go func() {
+		for i := 0; i < frames; i++ {
+			if err := sender.WriteMessage(websocket.BinaryMessage, bytes.Repeat([]byte{byte(i)}, 1024)); err != nil {
+				errCh <- fmt.Errorf("sender write %d: %w", i, err)
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		_ = sender.WriteMessage(websocket.TextMessage, []byte(`{"type":"DONE"}`))
+		errCh <- nil
+	}()
+	go func() {
+		count := 0
+		for {
+			_ = receiver.SetReadDeadline(time.Now().Add(4 * time.Second))
+			mt, data, err := receiver.ReadMessage()
+			if err != nil {
+				errCh <- fmt.Errorf("receiver read at %d: %w", count, err)
+				return
+			}
+			if mt == websocket.TextMessage && string(data) == `{"type":"DONE"}` {
+				break
+			}
+			count++
+		}
+		if count != frames {
+			errCh <- fmt.Errorf("expected %d frames, got %d", frames, count)
+			return
+		}
+		errCh <- nil
+	}()
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+}

@@ -231,3 +231,84 @@ func TestFullAdminAndClientLifecycle(t *testing.T) {
 		t.Fatalf("unexpected dashboard metrics: %+v", dash)
 	}
 }
+
+func TestSecurityAndRolloutEdgeCases(t *testing.T) {
+	dataDir := t.TempDir()
+	db, err := store.Open(filepath.Join(dataDir, "edge.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer db.Close()
+
+	relSvc := release.NewService(db, filepath.Join(dataDir, "releases"))
+	resSvc := resources.NewService(db, filepath.Join(dataDir, "resources"))
+	cfgSvc := cloudcfg.NewService(db)
+	ctx := context.Background()
+
+	// 1. Path traversal in release channel / resource version must be rejected
+	if _, err := relSvc.Create(ctx, release.CreateInput{
+		VersionName:    "1.0.0",
+		VersionCode:    100,
+		ABI:            "arm64-v8a",
+		Channel:        "../../evil",
+		RolloutPercent: 100,
+		Status:         "published",
+	}, bytes.NewReader([]byte("apk"))); err == nil {
+		t.Fatalf("expected path-traversal channel to fail")
+	}
+	if _, err := resSvc.Upsert(ctx, resources.UpsertInput{
+		PackKey: "ocr-test",
+		Name:    "Test",
+		Version: "../../evil",
+		Enabled: true,
+	}, bytes.NewReader([]byte("pack")), "a.traineddata"); err == nil {
+		t.Fatalf("expected path-traversal version to fail")
+	}
+
+	// 2. LatestPublic must NOT return a paused 0%-rollout release
+	if _, err := relSvc.Create(ctx, release.CreateInput{
+		VersionName:    "1.0.1",
+		VersionCode:    101,
+		ABI:            "arm64-v8a",
+		Channel:        "stable",
+		RolloutPercent: 0,
+		Status:         "published",
+	}, bytes.NewReader([]byte("apk-paused"))); err != nil {
+		t.Fatalf("create paused release: %v", err)
+	}
+	if got, err := relSvc.LatestPublic(ctx, "arm64-v8a"); err == nil {
+		t.Fatalf("expected ErrNotFound for 0%% rollout release, got %+v", got)
+	}
+
+	// 3. CloudConfig lower numeric priority (10) must win over lower-precedence (100)
+	if _, err := cfgSvc.Create(ctx, cloudcfg.Rule{
+		RuleName:     "高优先级精确机型",
+		BrandPattern: "Xiaomi*",
+		ModelPattern: "Redmi*",
+		ConfigJSON:   `{"maxVideoHeight":720}`,
+		Priority:     10,
+		Enabled:      true,
+	}); err != nil {
+		t.Fatalf("create rule 1: %v", err)
+	}
+	if _, err := cfgSvc.Create(ctx, cloudcfg.Rule{
+		RuleName:     "低优先级兜底规则",
+		BrandPattern: "*",
+		ModelPattern: "*",
+		ConfigJSON:   `{"maxVideoHeight":1080,"extraFlag":true}`,
+		Priority:     100,
+		Enabled:      true,
+	}); err != nil {
+		t.Fatalf("create rule 2: %v", err)
+	}
+	matched, err := cfgSvc.Match(ctx, "Xiaomi", "Redmi K80", 35)
+	if err != nil {
+		t.Fatalf("cloudcfg Match: %v", err)
+	}
+	if matched.Config["maxVideoHeight"] != float64(720) {
+		t.Fatalf("expected priority-10 value 720 to win over priority-100 1080, got %+v", matched.Config)
+	}
+	if matched.Config["extraFlag"] != true {
+		t.Fatalf("expected non-conflicting fallback key to still merge, got %+v", matched.Config)
+	}
+}

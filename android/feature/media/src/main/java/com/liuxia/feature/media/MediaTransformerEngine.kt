@@ -80,7 +80,7 @@ class MediaTransformerEngine(private val context: Context) {
         val (durationMs, srcHeight) = probeDurationAndHeight(req.sourceUri)
         val effectiveDuration = if (req.trimEndMs > req.trimStartMs) req.trimEndMs - req.trimStartMs else durationMs
         val plan = TargetBitrateCalculator.compute(
-            durationMs = effectiveDuration.coerceAtLeast(1000L),
+            durationMs = effectiveDuration,
             targetBytes = req.targetBytes,
             sourceHeight = srcHeight,
             cloudConfig = req.cloudConfig

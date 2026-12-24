@@ -24,7 +24,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -32,6 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.liuxia.core.common.SafeFileNames
@@ -70,6 +70,7 @@ fun DocScanHubScreen(
     val ocrEngine = remember(packManager) { OfflineOcrEngine(packManager) }
 
     var activeMode by remember { mutableStateOf(EnhanceMode.SHADOW_REMOVE) }
+    var redactionPreset by remember { mutableStateOf(RedactionZonePreset.NONE) }
     var watermarkText by remember { mutableStateOf("仅供入职资料审核使用") }
     var targetKbInput by remember { mutableStateOf("500") }
     var pdfPassword by remember { mutableStateOf("") }
@@ -79,7 +80,8 @@ fun DocScanHubScreen(
     var remotePacks by remember { mutableStateOf<List<ResourcePackDto>>(emptyList()) }
     var downloadProgress by remember { mutableStateOf<Float?>(null) }
 
-    val sigStrokes = remember { mutableStateListOf<MutableList<Offset>>() }
+    var sigStrokes by remember { mutableStateOf<List<List<Offset>>>(emptyList()) }
+    var sigCanvasSize by remember { mutableStateOf(IntSize(600, 240)) }
 
     val scanImageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
@@ -112,10 +114,12 @@ fun DocScanHubScreen(
             statusText = "正在执行防盗平铺水印、脱敏压图与彻底清除 EXIF..."
             val out = withContext(Dispatchers.IO) {
                 val bmp = decodeUriBitmap(context, uri) ?: return@withContext null
-                val withRedaction = ImagePrivacyProcessor.applyMosaicRedaction(
-                    bmp,
-                    listOf(Rect((bmp.width * 0.1f).toInt(), (bmp.height * 0.8f).toInt(), (bmp.width * 0.5f).toInt(), (bmp.height * 0.9f).toInt()))
-                )
+                val redactionRects = redactionPreset.toRects(bmp.width, bmp.height)
+                val withRedaction = if (redactionRects.isNotEmpty()) {
+                    ImagePrivacyProcessor.applyMosaicRedaction(bmp, redactionRects)
+                } else {
+                    bmp
+                }
                 val watermarked = ImagePrivacyProcessor.applyTiledWatermark(withRedaction, WatermarkConfig(text = watermarkText))
                 val targetBytes = (targetKbInput.toLongOrNull() ?: 500L).coerceAtLeast(50L) * 1024L
                 val outFile = File(workDir, "隐私脱敏_${System.currentTimeMillis()}.jpg")
@@ -134,34 +138,53 @@ fun DocScanHubScreen(
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
             statusText = "正在合并/处理 ${uris.size} 份 PDF..."
-            val out = withContext(Dispatchers.IO) {
-                val tempFiles = uris.mapIndexedNotNull { idx, u ->
-                    val f = File(workDir, "src_$idx.pdf")
-                    context.contentResolver.openInputStream(u)?.use { input ->
-                        f.outputStream().use { input.copyTo(it) }
-                    } ?: return@mapIndexedNotNull null
-                    f
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val tempFiles = mutableListOf<File>()
+                    val intermediates = mutableListOf<File>()
+                    try {
+                        uris.forEachIndexed { idx, u ->
+                            val f = File(workDir, "src_${System.currentTimeMillis()}_$idx.pdf")
+                            val ok = context.contentResolver.openInputStream(u)?.use { input ->
+                                f.outputStream().use { input.copyTo(it) }
+                                true
+                            } == true
+                            if (ok) tempFiles.add(f) else f.delete()
+                        }
+                        if (tempFiles.isEmpty()) return@withContext null
+                        val merged = File(workDir, "合并文档_${System.currentTimeMillis()}.pdf")
+                        PdfEngine.mergePdfs(tempFiles, merged)
+                        var current = merged
+                        if (sigStrokes.isNotEmpty()) {
+                            val signed = File(workDir, "已签章_${System.currentTimeMillis()}.pdf")
+                            val sigBmp = renderSignatureBitmap(
+                                strokes = sigStrokes,
+                                sourceWidthPx = sigCanvasSize.width,
+                                sourceHeightPx = sigCanvasSize.height
+                            )
+                            PdfEngine.overlaySignature(current, 0, sigBmp, 0.55f, 0.85f, 0.3f, signed)
+                            intermediates.add(current)
+                            current = signed
+                        }
+                        if (pdfPassword.isNotBlank()) {
+                            val enc = File(workDir, "加密PDF_${System.currentTimeMillis()}.pdf")
+                            PdfEngine.encryptPdf(current, pdfPassword, output = enc)
+                            intermediates.add(current)
+                            current = enc
+                        }
+                        current
+                    } finally {
+                        tempFiles.forEach { runCatching { it.delete() } }
+                        intermediates.forEach { runCatching { it.delete() } }
+                    }
                 }
-                if (tempFiles.isEmpty()) return@withContext null
-                val merged = File(workDir, "合并文档_${System.currentTimeMillis()}.pdf")
-                PdfEngine.mergePdfs(tempFiles, merged)
-                var current = merged
-                if (sigStrokes.isNotEmpty()) {
-                    val signed = File(workDir, "已签章_${System.currentTimeMillis()}.pdf")
-                    PdfEngine.overlaySignature(current, 0, renderSignatureBitmap(sigStrokes), 0.55f, 0.85f, 0.3f, signed)
-                    current = signed
+            }.onSuccess { out ->
+                if (out != null) {
+                    lastOutputFile = out
+                    statusText = "PDF 处理完成：${out.name}（${SafeFileNames.formatBytes(out.length())}）"
                 }
-                if (pdfPassword.isNotBlank()) {
-                    val enc = File(workDir, "加密PDF_${System.currentTimeMillis()}.pdf")
-                    PdfEngine.encryptPdf(current, pdfPassword, output = enc)
-                    current = enc
-                }
-                tempFiles.forEach { it.delete() }
-                current
-            }
-            if (out != null) {
-                lastOutputFile = out
-                statusText = "PDF 处理完成：${out.name}（${SafeFileNames.formatBytes(out.length())}）"
+            }.onFailure { err ->
+                statusText = "PDF 处理失败：${err.message}"
             }
         }
     }
@@ -240,6 +263,15 @@ fun DocScanHubScreen(
                 title = "专业图像隐私脱敏与按体积压图",
                 subtitle = "防盗平铺水印 + 敏感区域打码 + 彻底清除 EXIF 定位 + 二分精准压图"
             ) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(RedactionZonePreset.entries) { preset ->
+                        FilterChip(
+                            selected = redactionPreset == preset,
+                            onClick = { redactionPreset = preset },
+                            label = { Text(preset.label) }
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = watermarkText,
                     onValueChange = { watermarkText = it },
@@ -267,11 +299,16 @@ fun DocScanHubScreen(
             ) {
                 SignatureCanvas(
                     strokes = sigStrokes,
-                    onStrokeStart = { pt -> sigStrokes.add(mutableListOf(pt)) },
-                    onStrokeMove = { pt -> sigStrokes.lastOrNull()?.add(pt) }
+                    onStrokeStart = { pt -> sigStrokes = sigStrokes + listOf(listOf(pt)) },
+                    onStrokeMove = { pt ->
+                        if (sigStrokes.isNotEmpty()) {
+                            sigStrokes = sigStrokes.dropLast(1) + listOf(sigStrokes.last() + pt)
+                        }
+                    },
+                    onCanvasSizeChanged = { sigCanvasSize = it }
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { sigStrokes.clear() }) { Text("重写签名") }
+                    OutlinedButton(onClick = { sigStrokes = emptyList() }) { Text("重写签名") }
                     OutlinedTextField(
                         value = pdfPassword,
                         onValueChange = { pdfPassword = it },
@@ -331,8 +368,9 @@ fun DocScanHubScreen(
                         OutlinedButton(onClick = {
                             scope.launch {
                                 downloadProgress = 0.05f
-                                packManager.downloadAndVerifyPack(pack, "chi_sim") { downloadProgress = it }
-                                    .onSuccess { statusText = "语言包下载并校验 SHA-256 完成" }
+                                val langCode = inferOcrLangCode(pack.packKey)
+                                packManager.downloadAndVerifyPack(pack, langCode) { downloadProgress = it }
+                                    .onSuccess { statusText = "语言包（$langCode）下载并校验 SHA-256 完成" }
                                     .onFailure { statusText = it.message ?: "下载失败" }
                                 downloadProgress = null
                             }
@@ -348,6 +386,32 @@ fun DocScanHubScreen(
     }
 }
 
-private fun decodeUriBitmap(context: android.content.Context, uri: Uri): Bitmap? {
-    return context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+private enum class RedactionZonePreset(val label: String) {
+    NONE("不打码"),
+    BOTTOM_ID("底部证件号区"),
+    CENTER_BAND("中部隐私条"),
+    TOP_HEADER("顶部敏感信息");
+
+    fun toRects(w: Int, h: Int): List<Rect> = when (this) {
+        NONE -> emptyList()
+        BOTTOM_ID -> listOf(Rect((w * 0.1f).toInt(), (h * 0.8f).toInt(), (w * 0.85f).toInt(), (h * 0.92f).toInt()))
+        CENTER_BAND -> listOf(Rect((w * 0.1f).toInt(), (h * 0.42f).toInt(), (w * 0.9f).toInt(), (h * 0.58f).toInt()))
+        TOP_HEADER -> listOf(Rect((w * 0.1f).toInt(), (h * 0.06f).toInt(), (w * 0.85f).toInt(), (h * 0.18f).toInt()))
+    }
+}
+
+private fun inferOcrLangCode(packKey: String): String {
+    val clean = packKey.lowercase().removePrefix("ocr-").removePrefix("ocr_").replace('-', '_')
+    return clean.ifBlank { "chi_sim" }
+}
+
+private fun decodeUriBitmap(context: android.content.Context, uri: Uri, maxSide: Int = 2200): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    var sample = 1
+    while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) {
+        sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
 }

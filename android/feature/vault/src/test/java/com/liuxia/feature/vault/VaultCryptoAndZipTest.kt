@@ -102,6 +102,66 @@ class VaultCryptoAndZipTest {
         assertFalse(File(tempFolder.root, "evil.txt").exists())
     }
 
+    @Test
+    fun decryptFileDeletesPartialPlaintextOnMidStreamTamperAndSafeZipRollsBackAndBlocksZipBomb() {
+        // 1. Multi-chunk .lxvault tampered in chunk 2 -> decryptFile MUST delete partial dest file!
+        val src = tempFolder.newFile("secret_multi.bin")
+        src.writeBytes(ByteArray(150 * 1024) { (it * 13 + 7).toByte() })
+        val vault = tempFolder.newFile("secret_multi.lxvault")
+        LxVaultCrypto.encryptFile(src, vault, LxVaultMeta(src.name, "application/octet-stream", src.length()), "Pass#2026")
+
+        val encBytes = vault.readBytes()
+        encBytes[encBytes.size - 24] = (encBytes[encBytes.size - 24].toInt() xor 0xFF).toByte()
+        val tamperedVault = tempFolder.newFile("tampered.lxvault").apply { writeBytes(encBytes) }
+        val destPlain = File(tempFolder.root, "partial_should_be_deleted.tmp")
+
+        var decFailed = false
+        try {
+            LxVaultCrypto.decryptFile(tamperedVault, destPlain, "Pass#2026")
+        } catch (_: Throwable) {
+            decFailed = true
+        }
+        assertTrue("tampered multi-chunk file must fail decryption", decFailed)
+        assertFalse("partial plaintext MUST be deleted on decryption failure", destPlain.exists())
+
+        // 2. SafeZipManager rolls back earlier valid files if a later entry triggers Zip Slip
+        val mixedZip = tempFolder.newFile("mixed_slip.zip")
+        ZipOutputStream(mixedZip.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("good.txt"))
+            zos.write("valid-first-entry".toByteArray())
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("../../escape.txt"))
+            zos.write("bad".toByteArray())
+            zos.closeEntry()
+        }
+        val rollDir = tempFolder.newFolder("rollback_dir")
+        var slipThrown = false
+        try {
+            SafeZipManager.unzipSafely(mixedZip.inputStream(), rollDir)
+        } catch (_: SecurityException) {
+            slipThrown = true
+        }
+        assertTrue(slipThrown)
+        assertFalse("good.txt must be rolled back when Zip Slip aborts extraction", File(rollDir, "good.txt").exists())
+
+        // 3. Zip bomb exceeding maxTotalBytes must fail and roll back
+        val bombZip = tempFolder.newFile("bomb.zip")
+        ZipOutputStream(bombZip.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("huge.bin"))
+            zos.write(ByteArray(32 * 1024))
+            zos.closeEntry()
+        }
+        val bombDir = tempFolder.newFolder("bomb_dir")
+        var bombBlocked = false
+        try {
+            SafeZipManager.unzipSafely(bombZip.inputStream(), bombDir, maxTotalBytes = 4096L)
+        } catch (_: SecurityException) {
+            bombBlocked = true
+        }
+        assertTrue("zip bomb over maxTotalBytes must be blocked", bombBlocked)
+        assertFalse(File(bombDir, "huge.bin").exists())
+    }
+
     private fun hexToBytes(hex: String): ByteArray {
         return ByteArray(hex.length / 2) { i ->
             hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()

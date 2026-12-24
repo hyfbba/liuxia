@@ -29,6 +29,7 @@ object TransferProtocol {
         data class FileReject(val transferId: String, val reason: String) : Control
         data class TransferCancel(val transferId: String, val reason: String) : Control
         data class FileDone(val transferId: String, val fileId: Int, val sha256: String) : Control
+        data class FileAck(val transferId: String, val fileId: Int, val verified: Boolean) : Control
         data class TextMessage(val id: String, val text: String, val timestamp: Long) : Control
         data class Unknown(val type: String) : Control
     }
@@ -92,6 +93,14 @@ object TransferProtocol {
             put("sha256", sha256)
         }.toString()
 
+    fun encodeFileAck(transferId: String, fileId: Int, verified: Boolean): String =
+        JSONObject().apply {
+            put("type", "FILE_ACK")
+            put("transferId", transferId)
+            put("fileId", fileId)
+            put("verified", verified)
+        }.toString()
+
     fun encodeTextMessage(id: String, text: String, timestamp: Long): String =
         JSONObject().apply {
             put("type", "TEXT_MESSAGE")
@@ -145,6 +154,11 @@ object TransferProtocol {
                 obj.getString("transferId"),
                 obj.getInt("fileId"),
                 obj.optString("sha256", "")
+            )
+            "FILE_ACK" -> Control.FileAck(
+                obj.getString("transferId"),
+                obj.getInt("fileId"),
+                obj.optBoolean("verified", false)
             )
             "TEXT_MESSAGE" -> Control.TextMessage(
                 obj.optString("id", ""),

@@ -71,13 +71,21 @@ func (s *Service) Upsert(ctx context.Context, in UpsertInput, fileReader io.Read
 	if ver == "" {
 		ver = "1.0.0"
 	}
+	if !safeKeyPattern.MatchString(ver) {
+		return Pack{}, errors.New("资源版本号仅允许字母、数字、点、横线与下划线")
+	}
 
 	ext := filepath.Ext(filepath.Base(origFilename))
-	if len(ext) > 16 {
+	if len(ext) > 16 || strings.ContainsAny(ext, `/\`) {
 		ext = ""
 	}
-	safeFile := fmt.Sprintf("%s-%s%s", key, ver, ext)
+	safeFile := filepath.Base(fmt.Sprintf("%s-%s%s", key, ver, ext))
 	destPath := filepath.Join(s.baseDir, safeFile)
+	absBase, _ := filepath.Abs(s.baseDir)
+	absDest, _ := filepath.Abs(destPath)
+	if !strings.HasPrefix(absDest, absBase+string(os.PathSeparator)) {
+		return Pack{}, errors.New("资源文件目标路径非法")
+	}
 	tmpPath := destPath + ".uploading"
 
 	out, err := os.Create(tmpPath)

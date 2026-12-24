@@ -1,10 +1,12 @@
 package com.liuxia.feature.transfer.ui
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -74,8 +76,38 @@ fun TransferScreen(
         if (uris.isNotEmpty()) coordinator.sendExternalUris(uris)
     }
 
+    val offlineSharePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) coordinator.shareUriOverOfflineLan(uri)
+    }
+
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ -> }
+
+    val mediaDeleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { _ ->
+        coordinator.consumePendingMediaDeleteIntent()
+    }
+
     LaunchedEffect(Unit) {
+        val perms = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.READ_MEDIA_IMAGES)
+                add(Manifest.permission.READ_MEDIA_VIDEO)
+                add(Manifest.permission.READ_MEDIA_AUDIO)
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        }
+        mediaPermissionLauncher.launch(perms.toTypedArray())
         coordinator.connectSignaling()
+    }
+
+    LaunchedEffect(state.pendingMediaDeleteIntent) {
+        val pi = state.pendingMediaDeleteIntent ?: return@LaunchedEffect
+        runCatching {
+            mediaDeleteLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+        }.onFailure {
+            coordinator.consumePendingMediaDeleteIntent()
+        }
     }
 
     LaunchedEffect(pendingShareUris) {
@@ -197,6 +229,16 @@ fun TransferScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = state.offlineSharedName?.let { "当前挂载：$it" } ?: "尚未选择离线分享文件",
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(onClick = { offlineSharePicker.launch(arrayOf("*/*")) }) {
+                            Text("选择分享文件")
+                        }
+                    }
                 }
 
                 if (state.peers.isNotEmpty()) {

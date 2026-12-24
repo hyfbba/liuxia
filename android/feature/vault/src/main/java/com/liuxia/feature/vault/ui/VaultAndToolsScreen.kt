@@ -28,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.liuxia.core.common.SafeFileNames
@@ -68,23 +69,33 @@ fun VaultAndToolsScreen(
         }
         scope.launch {
             statusText = "正在流式执行 AES-256-GCM 加密..."
-            val out = withContext(Dispatchers.IO) {
-                val (name, size) = queryNameAndSize(context, uri)
-                val dest = File(workDir, "${SafeFileNames.sanitize(name)}.lxvault")
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    dest.outputStream().buffered().use { output ->
-                        LxVaultCrypto.encrypt(
-                            input = input,
-                            output = output,
-                            meta = LxVaultMeta(name, context.contentResolver.getType(uri) ?: "application/octet-stream", size),
-                            password = vaultPassword
-                        )
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val (name, size) = queryNameAndSize(context, uri)
+                    val dest = File(workDir, "${SafeFileNames.sanitize(name)}.lxvault")
+                    try {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            dest.outputStream().buffered().use { output ->
+                                LxVaultCrypto.encrypt(
+                                    input = input,
+                                    output = output,
+                                    meta = LxVaultMeta(name, context.contentResolver.getType(uri) ?: "application/octet-stream", size),
+                                    password = vaultPassword
+                                )
+                            }
+                        } ?: error("无法读取文件")
+                        dest
+                    } catch (t: Throwable) {
+                        dest.delete()
+                        throw t
                     }
                 }
-                dest
+            }.onSuccess { out ->
+                lastOutput = out
+                statusText = "已生成端到端加密包：${out.name}（${SafeFileNames.formatBytes(out.length())}）"
+            }.onFailure { err ->
+                statusText = "加密失败：${err.message}"
             }
-            lastOutput = out
-            statusText = "已生成端到端加密包：${out.name}（${SafeFileNames.formatBytes(out.length())}）"
         }
     }
 
@@ -99,21 +110,50 @@ fun VaultAndToolsScreen(
             runCatching {
                 withContext(Dispatchers.IO) {
                     val tempOut = File(workDir, "decrypt_${System.currentTimeMillis()}.tmp")
-                    val meta = context.contentResolver.openInputStream(uri)?.use { input ->
-                        tempOut.outputStream().buffered().use { output ->
-                            LxVaultCrypto.decrypt(input, output, vaultPassword)
+                    try {
+                        val meta = context.contentResolver.openInputStream(uri)?.use { input ->
+                            tempOut.outputStream().buffered().use { output ->
+                                LxVaultCrypto.decrypt(input, output, vaultPassword)
+                            }
+                        } ?: error("无法读取文件")
+                        val existing = workDir.listFiles()?.map { it.name }?.toSet().orEmpty()
+                        val safeName = SafeFileNames.resolveUnique(meta.fileName, existing)
+                        val finalOut = File(workDir, safeName)
+                        if (!tempOut.renameTo(finalOut)) {
+                            tempOut.copyTo(finalOut, overwrite = true)
+                            tempOut.delete()
                         }
-                    } ?: error("无法读取文件")
-                    val finalOut = File(workDir, SafeFileNames.sanitize(meta.fileName))
-                    if (finalOut.exists()) finalOut.delete()
-                    tempOut.renameTo(finalOut)
-                    finalOut
+                        finalOut
+                    } catch (t: Throwable) {
+                        tempOut.delete()
+                        throw t
+                    }
                 }
             }.onSuccess { file ->
                 lastOutput = file
                 statusText = "解密成功并校验通过：${file.name}"
             }.onFailure { err ->
-                statusText = "解密失败：${err.message}"
+                statusText = "解密失败（已清理临时文件）：${err.message}"
+            }
+        }
+    }
+
+    val unzipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        scope.launch {
+            statusText = "正在安全解压 ZIP（内置 Zip Slip 与炸弹防护）..."
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val outDir = File(workDir, "unzip_${System.currentTimeMillis()}")
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        SafeZipManager.unzipSafely(input, outDir)
+                    } ?: error("无法读取 ZIP 文件")
+                }
+            }.onSuccess { files ->
+                lastOutput = files.firstOrNull()
+                statusText = "安全解压完成，共释放 ${files.size} 个文件"
+            }.onFailure { err ->
+                statusText = "安全拦截：${err.message}"
             }
         }
     }
@@ -155,9 +195,12 @@ fun VaultAndToolsScreen(
         uri ?: return@rememberLauncherForActivityResult
         scope.launch {
             val text = withContext(Dispatchers.IO) {
-                val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-                    ?: return@withContext null
-                QrToolEngine.decodeFromBitmap(bmp).getOrNull()
+                val bmp = decodeSampledBitmap(context, uri, maxSide = 1600) ?: return@withContext null
+                try {
+                    QrToolEngine.decodeFromBitmap(bmp).getOrNull()
+                } finally {
+                    bmp.recycle()
+                }
             }
             if (text != null) {
                 if (text.trim().startsWith("{") && text.contains("\"code\"")) {
@@ -207,6 +250,7 @@ fun VaultAndToolsScreen(
                     value = vaultPassword,
                     onValueChange = { vaultPassword = it },
                     label = { Text("输入加密 / 解密口令") },
+                    visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -226,12 +270,15 @@ fun VaultAndToolsScreen(
                 title = "安全 ZIP 打包与文件哈希校验",
                 subtitle = "内置路径穿越防护，流式计算大文件 SHA-256 与 MD5"
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = { zipPicker.launch(arrayOf("*/*")) }, modifier = Modifier.weight(1f)) {
-                        Text("多文件打包 ZIP")
+                        Text("打包 ZIP")
+                    }
+                    OutlinedButton(onClick = { unzipPicker.launch(arrayOf("application/zip", "*/*")) }, modifier = Modifier.weight(1f)) {
+                        Text("安全解压")
                     }
                     OutlinedButton(onClick = { hashPicker.launch(arrayOf("*/*")) }, modifier = Modifier.weight(1f)) {
-                        Text("计算文件哈希")
+                        Text("算哈希")
                     }
                 }
                 if (hashResult.isNotBlank()) {
@@ -280,14 +327,25 @@ fun VaultAndToolsScreen(
     }
 }
 
+private fun decodeSampledBitmap(context: android.content.Context, uri: Uri, maxSide: Int): android.graphics.Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    var sample = 1
+    while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) {
+        sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+}
+
 private fun queryNameAndSize(context: android.content.Context, uri: Uri): Pair<String, Long> {
     var name = "文件_${System.currentTimeMillis()}"
-    var size = 0L
+    var size = -1L
     runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
             if (c.moveToFirst()) {
                 c.getString(0)?.let { name = it }
-                size = c.getLong(1)
+                if (!c.isNull(1)) size = c.getLong(1)
             }
         }
     }

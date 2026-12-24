@@ -11,12 +11,14 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 class ZeroDiskRelayEngine(
+    private val crypto: RelayE2eeCrypto,
     private val listener: DataTransportListener
 ) {
     private val client = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
+    @Volatile
     private var socket: WebSocket? = null
 
     fun connect(origin: String, sessionId: String, token: String) {
@@ -30,10 +32,20 @@ class ZeroDiskRelayEngine(
                     listener.onChannelOpen()
                 }
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    listener.onTextFrame(text)
+                    runCatching { crypto.decryptText(text) }
+                        .onSuccess { listener.onTextFrame(it) }
+                        .onFailure { err ->
+                            webSocket.close(1008, "decrypt_failed")
+                            listener.onDisconnected(err.message ?: "转发控制帧加密校验失败")
+                        }
                 }
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                    listener.onBinaryFrame(bytes.toByteArray())
+                    runCatching { crypto.decryptBinary(bytes.toByteArray()) }
+                        .onSuccess { listener.onBinaryFrame(it) }
+                        .onFailure { err ->
+                            webSocket.close(1008, "decrypt_failed")
+                            listener.onDisconnected(err.message ?: "转发数据帧加密校验失败")
+                        }
                 }
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     listener.onDisconnected(reason)
@@ -45,14 +57,19 @@ class ZeroDiskRelayEngine(
         )
     }
 
-    fun sendText(text: String): Boolean = socket?.send(text) == true
+    fun sendText(text: String): Boolean {
+        val ws = socket ?: return false
+        val enc = runCatching { crypto.encryptText(text) }.getOrNull() ?: return false
+        return ws.send(enc)
+    }
 
     fun sendBinary(bytes: ByteArray): Boolean {
         val ws = socket ?: return false
         while (ws.queueSize() > 1024 * 1024) {
             Thread.sleep(10)
         }
-        return ws.send(bytes.toByteString(0, bytes.size))
+        val enc = runCatching { crypto.encryptBinary(bytes) }.getOrNull() ?: return false
+        return ws.send(enc.toByteString(0, enc.size))
     }
 
     fun close() {

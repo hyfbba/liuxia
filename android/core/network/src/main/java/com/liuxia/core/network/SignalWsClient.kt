@@ -20,6 +20,7 @@ class SignalWsClient {
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
+    @Volatile
     private var socket: WebSocket? = null
 
     fun connect(origin: String, deviceName: String, listener: SignalListener) {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, type DashboardData } from '../../api/client';
 import { formatBytes } from '../../protocol/filename';
 
@@ -9,22 +9,26 @@ export function DashboardPanel() {
   const [idleSec, setIdleSec] = useState(60);
   const [savedTip, setSavedTip] = useState('');
   const [error, setError] = useState('');
+  const formInitializedRef = useRef(false);
 
-  const load = () => {
+  const load = (syncForm = false) => {
     api
       .adminDashboard()
       .then((d) => {
         setData(d);
-        setMaxSessions(d.relay.maxConcurrentSessions);
-        setMaxRateMB(Math.max(1, Math.round(d.relay.maxBytesPerSec / (1024 * 1024))));
-        setIdleSec(d.relay.idleTimeoutSec);
+        if (syncForm || !formInitializedRef.current) {
+          formInitializedRef.current = true;
+          setMaxSessions(d.relay.maxConcurrentSessions);
+          setMaxRateMB(Math.max(1, Math.round(d.relay.maxBytesPerSec / (1024 * 1024))));
+          setIdleSec(d.relay.idleTimeoutSec);
+        }
       })
       .catch((e) => setError(e instanceof Error ? e.message : '读取运行数据失败'));
   };
 
   useEffect(() => {
-    load();
-    const timer = window.setInterval(load, 5000);
+    load(true);
+    const timer = window.setInterval(() => load(false), 5000);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -39,7 +43,7 @@ export function DashboardPanel() {
         idleTimeoutSec: idleSec
       });
       setSavedTip('流控配置已实时热更新，无需重启服务器');
-      load();
+      load(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败');
     }

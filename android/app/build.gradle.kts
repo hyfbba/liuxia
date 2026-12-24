@@ -33,6 +33,21 @@ android {
         }
     }
 
+    signingConfigs {
+        val ksPath = System.getenv("LIUXIA_KEYSTORE_PATH") ?: (project.findProperty("liuxia.keystorePath") as String?)
+        if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("LIUXIA_KEYSTORE_PASSWORD")
+                    ?: (project.findProperty("liuxia.keystorePassword") as String?) ?: ""
+                keyAlias = System.getenv("LIUXIA_KEY_ALIAS")
+                    ?: (project.findProperty("liuxia.keyAlias") as String?) ?: "liuxia"
+                keyPassword = System.getenv("LIUXIA_KEY_PASSWORD")
+                    ?: (project.findProperty("liuxia.keyPassword") as String?) ?: ""
+            }
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
@@ -44,7 +59,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 

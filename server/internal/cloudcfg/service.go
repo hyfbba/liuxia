@@ -169,7 +169,10 @@ func (s *Service) Match(ctx context.Context, brand, model string, sdk int) (Matc
 		var cfg map[string]any
 		if err := json.Unmarshal([]byte(r.ConfigJSON), &cfg); err == nil {
 			for k, v := range cfg {
-				res.Config[k] = v
+				// Rules are ordered by priority ASC (smaller number = higher precedence); never let lower-priority rules overwrite.
+				if _, exists := res.Config[k]; !exists {
+					res.Config[k] = v
+				}
 			}
 			res.MatchedRules = append(res.MatchedRules, r.RuleName)
 		}

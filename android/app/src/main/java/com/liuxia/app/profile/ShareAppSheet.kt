@@ -20,6 +20,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -27,7 +28,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import com.liuxia.core.common.CacheGovernance
 import com.liuxia.feature.vault.QrToolEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 data class ShareAppPayload(
@@ -52,9 +57,11 @@ object ShareAppLinkBuilder {
 fun ShareAppDialog(
     officialOrigin: String,
     offlineLanUrl: String?,
+    cacheGovernance: CacheGovernance,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val payload = remember(officialOrigin, offlineLanUrl) {
         ShareAppLinkBuilder.buildSharePayload(officialOrigin, offlineLanUrl)
     }
@@ -62,6 +69,7 @@ fun ShareAppDialog(
         QrToolEngine.generateQrBitmap(payload.downloadUrl, 420)
     }
     var copiedTip by remember { mutableStateOf(false) }
+    var copyingApk by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -110,23 +118,35 @@ fun ShareAppDialog(
                     }
                 }
                 OutlinedButton(
+                    enabled = !copyingApk,
                     onClick = {
-                        runCatching {
-                            val apkFile = File(context.applicationInfo.sourceDir)
-                            val copied = File(context.cacheDir, "流匣_分享安装包.apk")
-                            apkFile.copyTo(copied, overwrite = true)
-                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", copied)
-                            val apkIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "application/vnd.android.package-archive"
-                                putExtra(Intent.EXTRA_STREAM, uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        copyingApk = true
+                        scope.launch {
+                            val copied = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val apkFile = File(context.applicationInfo.sourceDir)
+                                    val dest = File(cacheGovernance.tempWorkDir, "流匣_分享安装包.apk")
+                                    apkFile.copyTo(dest, overwrite = true)
+                                    dest
+                                }.getOrNull()
                             }
-                            context.startActivity(Intent.createChooser(apkIntent, "直接发送流匣 APK"))
+                            copyingApk = false
+                            if (copied != null) {
+                                runCatching {
+                                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", copied)
+                                    val apkIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "application/vnd.android.package-archive"
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(apkIntent, "直接发送流匣 APK"))
+                                }
+                            }
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("直接发送本机安装包（APK）")
+                    Text(if (copyingApk) "正在准备安装包..." else "直接发送本机安装包（APK）")
                 }
             }
         },

@@ -119,25 +119,60 @@ object GifEncoder {
             ((r shl 5) or (g shl 2) or b).toByte()
         }
 
-        // Uncompressed-symbol LZW stream with periodic Clear Code (256) every 120 symbols (valid standard GIF89a)
+        // Variable-width 9..12-bit standard GIF LZW dictionary compression
         val minCodeSize = 8
         out.write(minCodeSize)
-        val writer = LzwBitPacker(out)
-        val clearCode = 256
-        val eoiCode = 257
-        writer.writeCode(clearCode, 9)
-        var sinceClear = 0
-        for (sym in indexed) {
-            writer.writeCode(sym.toInt() and 0xFF, 9)
-            sinceClear++
-            if (sinceClear >= 120) {
-                writer.writeCode(clearCode, 9)
-                sinceClear = 0
+        out.write(encodeLzwBytes(indexed, minCodeSize))
+        out.write(0) // Block terminator
+    }
+
+    /**
+     * Standard GIF variable-width LZW encoder (9..12 bits, table reset at 4096) returning
+     * GIF sub-block-framed bytes without trailing zero terminator.
+     */
+    fun encodeLzwBytes(indexed: ByteArray, minCodeSize: Int = 8): ByteArray {
+        val baos = java.io.ByteArrayOutputStream()
+        val writer = LzwBitPacker(baos)
+        val clearCode = 1 shl minCodeSize
+        val eoiCode = clearCode + 1
+        var codeSize = minCodeSize + 1
+        var nextCode = eoiCode + 1
+        val dict = HashMap<Long, Int>(4096)
+
+        writer.writeCode(clearCode, codeSize)
+        if (indexed.isEmpty()) {
+            writer.writeCode(eoiCode, codeSize)
+            writer.finish()
+            return baos.toByteArray()
+        }
+
+        var prefix = indexed[0].toInt() and 0xFF
+        for (i in 1 until indexed.size) {
+            val k = indexed[i].toInt() and 0xFF
+            val key = (prefix.toLong() shl 8) or k.toLong()
+            val found = dict[key]
+            if (found != null) {
+                prefix = found
+            } else {
+                writer.writeCode(prefix, codeSize)
+                if (nextCode < 4096) {
+                    dict[key] = nextCode++
+                    if (nextCode > (1 shl codeSize) && codeSize < 12) {
+                        codeSize++
+                    }
+                } else {
+                    writer.writeCode(clearCode, codeSize)
+                    dict.clear()
+                    codeSize = minCodeSize + 1
+                    nextCode = eoiCode + 1
+                }
+                prefix = k
             }
         }
-        writer.writeCode(eoiCode, 9)
+        writer.writeCode(prefix, codeSize)
+        writer.writeCode(eoiCode, codeSize)
         writer.finish()
-        out.write(0) // Block terminator
+        return baos.toByteArray()
     }
 
     private fun writeShortLE(out: OutputStream, v: Int) {

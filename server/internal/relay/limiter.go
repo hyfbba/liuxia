@@ -30,6 +30,23 @@ func newByteLimiter(bytesPerSec int64) *byteLimiter {
 	}
 }
 
+func (l *byteLimiter) setRate(bytesPerSec int64) {
+	if bytesPerSec < 64*1024 {
+		bytesPerSec = 64 * 1024
+	}
+	burst := bytesPerSec
+	if burst < 256*1024 {
+		burst = 256 * 1024
+	}
+	l.mu.Lock()
+	l.ratePerSec = bytesPerSec
+	l.burst = burst
+	if l.tokens > float64(burst) {
+		l.tokens = float64(burst)
+	}
+	l.mu.Unlock()
+}
+
 func (l *byteLimiter) wait(n int, done <-chan struct{}) bool {
 	if n <= 0 {
 		return true

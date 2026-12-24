@@ -21,6 +21,7 @@ object TargetBitrateCalculator {
         targetBytes: Long,
         audioBitrateBps: Int = 128_000,
         sourceHeight: Int = 1080,
+        preferHevc: Boolean = false,
         cloudConfig: CloudConfigDto? = null
     ): Result<BitratePlan> {
         if (durationMs <= 0L) {
@@ -40,10 +41,12 @@ object TargetBitrateCalculator {
         if (clampedVideoBps < 900_000) outHeight = min(outHeight, 720)
         if (clampedVideoBps < 450_000) outHeight = min(outHeight, 480)
 
-        var mime = "video/avc"
+        var mime = if (preferHevc) "video/hevc" else "video/avc"
         cloudConfig?.let { cfg ->
             cfg.maxVideoHeight?.let { cap -> outHeight = min(outHeight, cap.coerceAtLeast(360)) }
-            mime = if (cfg.disableHevcHardware) "video/avc" else "video/avc"
+            if (cfg.disableHevcHardware) {
+                mime = "video/avc"
+            }
         }
 
         return Result.success(
