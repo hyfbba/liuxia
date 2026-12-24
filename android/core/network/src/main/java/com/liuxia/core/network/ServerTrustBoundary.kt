@@ -1,0 +1,88 @@
+package com.liuxia.core.network
+
+import org.json.JSONObject
+import java.net.URI
+
+data class TransferQrTarget(
+    val origin: String,
+    val pairCode: String
+)
+
+/**
+ * Enforces strict origin separation so scanning an external transfer QR code or switching
+ * transfer servers NEVER silently hijacks official APK update, resource pack, or cloud-config origins.
+ */
+class ServerTrustBoundary(
+    officialOrigin: String,
+    private var userCustomTransferOrigin: String? = null,
+    private var explicitCustomUpdateOrigin: String? = null
+) {
+    private val normalizedOfficialOrigin: String = normalizeOrigin(officialOrigin)
+
+    fun parseTransferQr(rawPayload: String): Result<TransferQrTarget> {
+        return runCatching {
+            val trimmed = rawPayload.trim()
+            val obj = JSONObject(trimmed)
+            val code = obj.optString("code", "").trim()
+            require(code.length == 6 && code.all { it.isDigit() }) { "配对码格式无效" }
+
+            val rawOrigin = obj.optString("origin", "").trim()
+            val origin = if (rawOrigin.isEmpty()) normalizedOfficialOrigin else validateOrigin(rawOrigin)
+            TransferQrTarget(origin = origin, pairCode = code)
+        }
+    }
+
+    fun resolveTransferOrigin(sessionOverride: String? = null): String {
+        val candidate = sessionOverride?.takeIf { it.isNotBlank() }
+            ?: userCustomTransferOrigin?.takeIf { it.isNotBlank() }
+            ?: normalizedOfficialOrigin
+        return validateOrigin(candidate)
+    }
+
+    fun resolveUpdateOrigin(): String {
+        val custom = explicitCustomUpdateOrigin?.takeIf { it.isNotBlank() }
+        return if (custom != null) validateOrigin(custom) else normalizedOfficialOrigin
+    }
+
+    fun resolveResourceOrigin(): String = resolveUpdateOrigin()
+
+    fun resolveCloudConfigOrigin(): String = resolveUpdateOrigin()
+
+    fun setCustomTransferOrigin(origin: String?) {
+        userCustomTransferOrigin = origin?.takeIf { it.isNotBlank() }?.let(::validateOrigin)
+    }
+
+    fun setExplicitCustomUpdateOrigin(origin: String?) {
+        explicitCustomUpdateOrigin = origin?.takeIf { it.isNotBlank() }?.let(::validateOrigin)
+    }
+
+    fun isCleartextAllowed(host: String): Boolean {
+        val h = host.trim().lowercase().removeSurrounding("[", "]")
+        if (h == "localhost" || h == "127.0.0.1" || h == "::1") return true
+        val parts = h.split('.')
+        if (parts.size != 4) return false
+        val octets = parts.map { it.toIntOrNull() ?: return false }
+        if (octets.any { it !in 0..255 }) return false
+        return when {
+            octets[0] == 10 -> true
+            octets[0] == 192 && octets[1] == 168 -> true
+            octets[0] == 172 && octets[1] in 16..31 -> true
+            else -> false
+        }
+    }
+
+    private fun validateOrigin(raw: String): String {
+        val uri = URI(raw.trim())
+        val scheme = uri.scheme?.lowercase() ?: throw IllegalArgumentException("缺少协议头")
+        val host = uri.host ?: throw IllegalArgumentException("服务器地址缺少主机名")
+        when (scheme) {
+            "https" -> Unit
+            "http" -> require(isCleartextAllowed(host)) { "公网服务器仅允许 HTTPS 安全连接" }
+            else -> throw IllegalArgumentException("不支持的协议：$scheme")
+        }
+        val portPart = if (uri.port != -1) ":${uri.port}" else ""
+        return "$scheme://$host$portPart"
+    }
+
+    private fun normalizeOrigin(raw: String): String = raw.trim().trimEnd('/')
+}
