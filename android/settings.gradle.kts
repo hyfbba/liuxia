@@ -19,3 +19,4 @@ rootProject.name = "LiuXia"
 include(":core:common")
 include(":core:network")
 include(":core:ui")
+include(":feature:transfer")
