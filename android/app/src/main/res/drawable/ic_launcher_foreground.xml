@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist glass vessel ("匣") centered inside 66dp safe zone -->
+    <path
+        android:fillColor="#10FCFAF8"
+        android:pathData="M34,25 L74,25 A9,9 0 0,1 83,34 L83,74 A9,9 0 0,1 74,83 L34,83 A9,9 0 0,1 25,74 L25,34 A9,9 0 0,1 34,25 Z"
+        android:strokeWidth="1.8"
+        android:strokeColor="#32FCFAF8" />
+
+    <!-- Upward stream ("流") in warm alabaster ivory -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M43,69 L43,39 M35.5,46.5 L43,39 L50.5,46.5"
+        android:strokeWidth="4.6"
+        android:strokeColor="#FCFAF8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Downward stream in botanical sage -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M65,39 L65,69 M57.5,61.5 L65,69 L72.5,61.5"
+        android:strokeWidth="4.6"
+        android:strokeColor="#8AB87E"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

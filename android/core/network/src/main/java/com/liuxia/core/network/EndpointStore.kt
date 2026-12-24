@@ -1,0 +1,89 @@
+package com.liuxia.core.network
+
+import android.content.Context
+import java.util.UUID
+
+class EndpointStore(context: Context, private val defaultOfficialOrigin: String) {
+    private val prefs = context.getSharedPreferences("liuxia_settings", Context.MODE_PRIVATE)
+
+    val trustBoundary: ServerTrustBoundary
+        get() = ServerTrustBoundary(
+            officialOrigin = defaultOfficialOrigin,
+            userCustomTransferOrigin = getCustomTransferOrigin(),
+            explicitCustomUpdateOrigin = getCustomUpdateOrigin()
+        )
+
+    fun getDeviceHash(): String {
+        val existing = prefs.getString(KEY_DEVICE_HASH, null)
+        if (!existing.isNullOrBlank()) return existing
+        val fresh = UUID.randomUUID().toString()
+        prefs.edit().putString(KEY_DEVICE_HASH, fresh).apply()
+        return fresh
+    }
+
+    fun resetDeviceHash(): String {
+        val fresh = UUID.randomUUID().toString()
+        prefs.edit().putString(KEY_DEVICE_HASH, fresh).apply()
+        return fresh
+    }
+
+    fun isTelemetryOptIn(): Boolean = prefs.getBoolean(KEY_TELEMETRY_OPT_IN, false)
+
+    fun setTelemetryOptIn(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TELEMETRY_OPT_IN, enabled).apply()
+    }
+
+    fun isAutoCheckUpdateEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true)
+
+    fun setAutoCheckUpdateEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATE, enabled).apply()
+    }
+
+    fun isLowPowerGlassEnabled(): Boolean = prefs.getBoolean(KEY_LOW_POWER_GLASS, false)
+
+    fun setLowPowerGlassEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LOW_POWER_GLASS, enabled).apply()
+    }
+
+    fun getCustomTransferOrigin(): String? = prefs.getString(KEY_CUSTOM_TRANSFER_ORIGIN, null)
+
+    fun setCustomTransferOrigin(origin: String?) {
+        prefs.edit().putString(KEY_CUSTOM_TRANSFER_ORIGIN, origin?.trim()?.takeIf { it.isNotEmpty() }).apply()
+    }
+
+    fun getCustomUpdateOrigin(): String? = prefs.getString(KEY_CUSTOM_UPDATE_ORIGIN, null)
+
+    fun setCustomUpdateOrigin(origin: String?) {
+        prefs.edit().putString(KEY_CUSTOM_UPDATE_ORIGIN, origin?.trim()?.takeIf { it.isNotEmpty() }).apply()
+    }
+
+    fun getSaveTreeUri(): String? = prefs.getString(KEY_SAVE_TREE_URI, null)
+
+    fun setSaveTreeUri(uriString: String?) {
+        prefs.edit().putString(KEY_SAVE_TREE_URI, uriString).apply()
+    }
+
+    fun isAutoCleanTempEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_CLEAN_TEMP, true)
+
+    fun setAutoCleanTempEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_CLEAN_TEMP, enabled).apply()
+    }
+
+    fun isDeleteSourceAfterSendEnabled(): Boolean = prefs.getBoolean(KEY_DELETE_SOURCE_AFTER_SEND, false)
+
+    fun setDeleteSourceAfterSendEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DELETE_SOURCE_AFTER_SEND, enabled).apply()
+    }
+
+    companion object {
+        private const val KEY_DEVICE_HASH = "anon_device_hash"
+        private const val KEY_TELEMETRY_OPT_IN = "telemetry_opt_in"
+        private const val KEY_AUTO_CHECK_UPDATE = "auto_check_update"
+        private const val KEY_LOW_POWER_GLASS = "low_power_glass"
+        private const val KEY_CUSTOM_TRANSFER_ORIGIN = "custom_transfer_origin"
+        private const val KEY_CUSTOM_UPDATE_ORIGIN = "custom_update_origin"
+        private const val KEY_SAVE_TREE_URI = "save_tree_uri"
+        private const val KEY_AUTO_CLEAN_TEMP = "auto_clean_temp"
+        private const val KEY_DELETE_SOURCE_AFTER_SEND = "delete_source_after_send"
+    }
+}

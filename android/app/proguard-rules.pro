@@ -1,0 +1,9 @@
+-keep class org.webrtc.** { *; }
+-keep class com.googlecode.tesseract.** { *; }
+-keep class com.googlecode.leptonica.** { *; }
+-keep class com.tom_roush.pdfbox.** { *; }
+-dontwarn com.gemalto.jp2.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.apache.commons.**
+-dontwarn java.awt.**
+-dontwarn javax.imageio.**

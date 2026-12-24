@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Android XML does not support RFC1918 CIDR blocks (e.g. 192.168.0.0/16).
+         Cleartext transport is strictly policed at runtime by LanSafeCleartextInterceptor
+         and ServerTrustBoundary, which block all non-RFC1918 public HTTP/WS requests
+         while permitting local Wi-Fi LAN servers. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

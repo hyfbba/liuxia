@@ -1,0 +1,140 @@
+import { useEffect, useState } from 'react';
+import QRCode from 'qrcode';
+import type { RoutePath } from './Navbar';
+import { IconTransfer } from './Icons';
+
+interface EditorialFooterProps {
+  onNavigate: (path: RoutePath, hash?: string) => void;
+  onTriggerDownload: (url?: string) => void;
+}
+
+export function EditorialFooter({ onNavigate, onTriggerDownload }: EditorialFooterProps) {
+  const [downloadQrSvg, setDownloadQrSvg] = useState('');
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const dlUrl = `${window.location.origin}/dl/latest?abi=arm64-v8a`;
+    QRCode.toString(dlUrl, {
+      type: 'svg',
+      margin: 1,
+      width: 108,
+      color: { dark: '#111111', light: '#ffffff' }
+    })
+      .then(setDownloadQrSvg)
+      .catch(() => setDownloadQrSvg(''));
+  }, []);
+
+  return (
+    <footer className="site-footer">
+      <div className="container">
+        <div className="footer-grid">
+          <div>
+            <div className="brand-mark" style={{ color: '#ffffff' }}>
+              <span className="brand-emblem" style={{ background: '#ffffff', color: '#111111' }}>
+                <IconTransfer size={15} />
+              </span>
+              <span>流匣</span>
+            </div>
+            <p className="footer-brand-desc">
+              手机本地深度处理文档与音视频，电脑打开网页即可局域网满速互传。无广告、轻量化、服务端严格零落盘。
+            </p>
+          </div>
+
+          <div>
+            <div className="footer-col-title">产品体验</div>
+            <ul className="footer-link-list">
+              <li>
+                <a
+                  href="/"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onNavigate('/');
+                  }}
+                >
+                  产品概览
+                </a>
+              </li>
+              <li>
+                <a
+                  href="/#capabilities"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onNavigate('/', 'capabilities');
+                  }}
+                >
+                  五大核心能力
+                </a>
+              </li>
+              <li>
+                <a
+                  href="/#workflow"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onNavigate('/', 'workflow');
+                  }}
+                >
+                  安全传输流程
+                </a>
+              </li>
+              <li>
+                <a
+                  href="/transfer"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onNavigate('/transfer');
+                  }}
+                >
+                  打开网页互传
+                </a>
+              </li>
+            </ul>
+          </div>
+
+          <div>
+            <div className="footer-col-title">安卓客户端</div>
+            <ul className="footer-link-list">
+              <li>
+                <button type="button" onClick={() => onTriggerDownload('/dl/latest?abi=arm64-v8a')}>
+                  下载主流 64 位版（arm64-v8a）
+                </button>
+              </li>
+              <li>
+                <button type="button" onClick={() => onTriggerDownload('/dl/latest?abi=armeabi-v7a')}>
+                  下载老机型兼容版（armeabi-v7a）
+                </button>
+              </li>
+              <li>
+                <a
+                  href="/transfer"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onNavigate('/transfer');
+                  }}
+                >
+                  网页离线解密（.lxvault）
+                </a>
+              </li>
+            </ul>
+          </div>
+
+          {downloadQrSvg && (
+            <div className="footer-qr-card">
+              <div
+                dangerouslySetInnerHTML={{ __html: downloadQrSvg }}
+                aria-label="手机扫码下载流匣安卓客户端"
+              />
+              <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--ink-secondary)' }}>
+                手机扫码下载安卓版
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div className="footer-bottom">
+          <span>流匣 · 跨端文件深度处理与局域网高速互传工作站</span>
+          <span>所有跨端传输均采用流式校验，服务端零落盘保存</span>
+        </div>
+      </div>
+    </footer>
+  );
+}

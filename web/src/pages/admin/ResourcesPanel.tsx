@@ -1,0 +1,156 @@
+import { useEffect, useState } from 'react';
+import { api, type ResourcePackInfo } from '../../api/client';
+import { formatBytes } from '../../protocol/filename';
+
+export function ResourcesPanel() {
+  const [packs, setPacks] = useState<ResourcePackInfo[]>([]);
+  const [packKey, setPackKey] = useState('ocr-chi-sim');
+  const [name, setName] = useState('中文简体离线识别语言包');
+  const [category, setCategory] = useState('ocr');
+  const [version, setVersion] = useState('4.1.0');
+  const [file, setFile] = useState<File | null>(null);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+
+  const load = () => {
+    api
+      .adminListResources()
+      .then((res) => setPacks(res.resources || []))
+      .catch((e) => setError(e instanceof Error ? e.message : '加载资源包失败'));
+  };
+
+  useEffect(load, []);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!file) {
+      setError('请选择资源包文件（如 .traineddata 或预设 JSON）');
+      return;
+    }
+    setError('');
+    setNotice('');
+    try {
+      const fd = new FormData();
+      fd.set('packKey', packKey);
+      fd.set('name', name);
+      fd.set('category', category);
+      fd.set('version', version);
+      fd.set('enabled', 'true');
+      fd.set('file', file);
+      const saved = await api.adminUpsertResource(fd);
+      setNotice(`已更新资源包「${saved.name}」（SHA-256: ${saved.sha256.slice(0, 12)}...）`);
+      setFile(null);
+      load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '上传资源包失败');
+    }
+  };
+
+  return (
+    <div style={{ display: 'grid', gap: 22 }}>
+      <div>
+        <h1 style={{ fontSize: 24 }}>按需资源包与转码预设下发</h1>
+        <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
+          将大体积离线文字识别语言包与场景压缩预设移至服务端按需分发，保持安卓安装包常年精简
+        </p>
+      </div>
+
+      <section className="panel">
+        <h2 style={{ fontSize: 18, marginBlockEnd: 14 }}>上传或更新资源包</h2>
+        <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12 }}>
+            <div className="field">
+              <label htmlFor="res-key">资源标识</label>
+              <input id="res-key" className="input mono" value={packKey} onChange={(e) => setPackKey(e.target.value)} required />
+            </div>
+            <div className="field">
+              <label htmlFor="res-name">中文名称</label>
+              <input id="res-name" className="input" value={name} onChange={(e) => setName(e.target.value)} required />
+            </div>
+            <div className="field">
+              <label htmlFor="res-cat">类别</label>
+              <select id="res-cat" className="select" value={category} onChange={(e) => setCategory(e.target.value)}>
+                <option value="ocr">离线文字识别语言包</option>
+                <option value="media_preset">音视频压缩预设</option>
+                <option value="template">文档处理模板</option>
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="res-ver">版本</label>
+              <input id="res-ver" className="input" value={version} onChange={(e) => setVersion(e.target.value)} required />
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+            <div className="field" style={{ flex: 1, minInlineSize: 220 }}>
+              <label htmlFor="res-file">资源文件</label>
+              <input id="res-file" type="file" className="input" onChange={(e) => setFile(e.target.files?.[0] || null)} />
+            </div>
+            <button type="submit" className="btn btn-primary">
+              上传资源包
+            </button>
+          </div>
+        </form>
+        {notice && <div className="badge badge-success" style={{ marginBlockStart: 12, padding: '6px 12px' }}>{notice}</div>}
+        {error && <div className="badge badge-danger" style={{ marginBlockStart: 12, padding: '6px 12px' }}>{error}</div>}
+      </section>
+
+      <div tabIndex={0} role="region" aria-label="资源包列表" className="table-wrapper">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>标识</th>
+              <th>版本</th>
+              <th>体积</th>
+              <th>下载量</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {packs.map((p) => (
+              <tr key={p.packKey}>
+                <th>{p.name}</th>
+                <td data-label="标识" className="mono">{p.packKey}</td>
+                <td data-label="版本">{p.version}</td>
+                <td data-label="体积">{formatBytes(p.fileSize)}</td>
+                <td data-label="下载量">{p.downloadCount}</td>
+                <td data-label="状态">
+                  <span className={`badge ${p.enabled ? 'badge-success' : 'badge-warning'}`}>
+                    {p.enabled ? '已启用' : '已停用'}
+                  </span>
+                </td>
+                <td data-label="操作">
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => void api.adminToggleResource(p.packKey, !p.enabled).then(load)}
+                    >
+                      {p.enabled ? '停用' : '启用'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => void api.adminDeleteResource(p.packKey).then(load)}
+                    >
+                      删除
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+            {packs.length === 0 && (
+              <tr>
+                <td colSpan={7} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 24 }}>
+                  暂无已上传资源包
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

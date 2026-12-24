@@ -1,0 +1,95 @@
+CREATE TABLE IF NOT EXISTS admin_users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_login_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS app_releases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version_name TEXT NOT NULL,
+    version_code INTEGER NOT NULL,
+    abi TEXT NOT NULL DEFAULT 'arm64-v8a',
+    channel TEXT NOT NULL DEFAULT 'stable',
+    file_path TEXT NOT NULL,
+    file_size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    changelog TEXT NOT NULL DEFAULT '',
+    min_os_sdk INTEGER NOT NULL DEFAULT 26,
+    force_update INTEGER NOT NULL DEFAULT 0,
+    rollout_percent INTEGER NOT NULL DEFAULT 100,
+    target_models_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'published',
+    download_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE(version_code, abi, channel)
+);
+
+CREATE INDEX IF NOT EXISTS idx_app_releases_lookup
+    ON app_releases(status, channel, abi, version_code DESC);
+
+CREATE TABLE IF NOT EXISTS resource_packs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pack_key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    version TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    file_size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    download_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cloud_configs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_name TEXT NOT NULL,
+    brand_pattern TEXT NOT NULL DEFAULT '*',
+    model_pattern TEXT NOT NULL DEFAULT '*',
+    min_sdk INTEGER NOT NULL DEFAULT 21,
+    max_sdk INTEGER NOT NULL DEFAULT 99,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    priority INTEGER NOT NULL DEFAULT 100,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS crash_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    app_version TEXT NOT NULL,
+    version_code INTEGER NOT NULL,
+    device_brand TEXT NOT NULL DEFAULT '',
+    device_model TEXT NOT NULL DEFAULT '',
+    android_sdk INTEGER NOT NULL DEFAULT 0,
+    module TEXT NOT NULL DEFAULT '',
+    error_type TEXT NOT NULL DEFAULT '',
+    stack_trace TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_crash_reports_created
+    ON crash_reports(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS relay_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    max_concurrent_sessions INTEGER NOT NULL DEFAULT 64,
+    max_bytes_per_sec INTEGER NOT NULL DEFAULT 8388608,
+    idle_timeout_sec INTEGER NOT NULL DEFAULT 60,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_user TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT '',
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    ip TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created
+    ON audit_logs(created_at DESC);

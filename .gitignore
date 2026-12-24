@@ -1,0 +1,33 @@
+# Superpowers scratch
+.superpowers/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.iml
+
+# Go / Server
+server/liuxia-server
+server/liuxia-server.exe
+server/data/
+*.db
+*.db-shm
+*.db-wal
+
+# Web
+web/node_modules/
+web/dist/
+web/.vite/
+
+# Android
+android/.gradle/
+android/local.properties
+android/**/build/
+android/captures/
+*.apk
+*.aab
+*.ap_
+*.jks
+*.keystore

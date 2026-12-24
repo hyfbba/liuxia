@@ -1,0 +1,41 @@
+services:
+  liuxia:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: liuxia-server
+    restart: unless-stopped
+    environment:
+      LIUXIA_ADDR: ":8080"
+      LIUXIA_DATA_DIR: "/data"
+      LIUXIA_WEB_DIR: "/app/web"
+      LIUXIA_ADMIN_USER: "${LIUXIA_ADMIN_USER:-admin}"
+      LIUXIA_ADMIN_PASSWORD: "${LIUXIA_ADMIN_PASSWORD:?请在 .env 中设置强管理员密码}"
+      LIUXIA_SESSION_SECRET: "${LIUXIA_SESSION_SECRET:-}"
+      LIUXIA_TRUST_PROXY: "true"
+      LIUXIA_PUBLIC_ORIGIN: "https://${LIUXIA_DOMAIN:?请在 .env 中设置域名}"
+    volumes:
+      - liuxia_data:/data
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: liuxia-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      LIUXIA_DOMAIN: "${LIUXIA_DOMAIN:?请在 .env 中设置域名}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - liuxia
+
+volumes:
+  liuxia_data:
+  caddy_data:
+  caddy_config:
