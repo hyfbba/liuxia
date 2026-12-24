@@ -1,0 +1,64 @@
+package com.liuxia.feature.docscan.ocr
+
+import android.graphics.Bitmap
+import com.googlecode.tesseract.android.TessBaseAPI
+import com.liuxia.core.common.StreamingHash
+import com.liuxia.core.network.LiuxiaApiClient
+import com.liuxia.core.network.ResourcePackDto
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+class OcrPackManager(
+    private val tessRootDir: File,
+    private val apiClient: LiuxiaApiClient
+) {
+    private val tessDataDir: File = File(tessRootDir, "tessdata").apply { mkdirs() }
+
+    fun isLanguageInstalled(langCode: String): Boolean = File(tessDataDir, "$langCode.traineddata").exists()
+
+    fun getTessRootDir(): File = tessRootDir
+
+    suspend fun fetchAvailablePacks(): Result<List<ResourcePackDto>> =
+        apiClient.listResources().map { list -> list.filter { it.category == "ocr" } }
+
+    suspend fun downloadAndVerifyPack(
+        pack: ResourcePackDto,
+        langCode: String,
+        onProgress: (Float) -> Unit
+    ): Result<File> = withContext(Dispatchers.IO) {
+        val dest = File(tessDataDir, "$langCode.traineddata")
+        val dl = apiClient.downloadFileWithProgress(pack.downloadUrl, dest, onProgress)
+        dl.mapCatching { downloaded ->
+            val actualHash = StreamingHash.sha256Hex(downloaded)
+            if (pack.sha256.isNotBlank() && !actualHash.equals(pack.sha256, ignoreCase = true)) {
+                downloaded.delete()
+                error("语言包 SHA-256 校验失败，已自动删除损坏文件")
+            }
+            downloaded
+        }
+    }
+
+    fun uninstallLanguage(langCode: String): Boolean = File(tessDataDir, "$langCode.traineddata").delete()
+}
+
+class OfflineOcrEngine(private val packManager: OcrPackManager) {
+
+    suspend fun recognizeText(bitmap: Bitmap, langCode: String = "chi_sim"): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                require(packManager.isLanguageInstalled(langCode)) {
+                    "尚未下载 $langCode 离线语言包，请先按需下载（不占基础安装包体积）"
+                }
+                val tess = TessBaseAPI()
+                try {
+                    val ok = tess.init(packManager.getTessRootDir().absolutePath, langCode)
+                    check(ok) { "离线文字识别引擎初始化失败" }
+                    tess.setImage(bitmap)
+                    tess.utF8Text.orEmpty().trim()
+                } finally {
+                    tess.recycle()
+                }
+            }
+        }
+}
