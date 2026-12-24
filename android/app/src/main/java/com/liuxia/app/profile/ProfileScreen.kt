@@ -1,19 +1,31 @@
 package com.liuxia.app.profile
 
 import android.os.Build
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material3.Button
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -24,6 +36,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -33,7 +47,16 @@ import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.network.EndpointStore
 import com.liuxia.core.network.LiuxiaApiClient
 import com.liuxia.core.network.ReleaseDto
+import com.liuxia.core.ui.LiuxiaColors
+import com.liuxia.core.ui.LiuxiaKeyValueRow
+import com.liuxia.core.ui.LiuxiaObsidianHeroCard
+import com.liuxia.core.ui.LiuxiaOutlineButton
+import com.liuxia.core.ui.LiuxiaPageHeader
+import com.liuxia.core.ui.LiuxiaPrimaryButton
 import com.liuxia.core.ui.LiuxiaSectionCard
+import com.liuxia.core.ui.LiuxiaStatusPill
+import com.liuxia.core.ui.LiuxiaSwitchRow
+import com.liuxia.core.ui.LiuxiaTextField
 import kotlinx.coroutines.launch
 
 @Composable
@@ -56,7 +79,7 @@ fun ProfileScreen(
     var breakdown by remember { mutableStateOf(cacheGovernance.inspectBreakdown()) }
     var installedPacks by remember { mutableStateOf(cacheGovernance.listOcrPacks()) }
     var updateInfo by remember { mutableStateOf<ReleaseDto?>(null) }
-    var updateStatus by remember { mutableStateOf("当前版本 v${BuildConfig.VERSION_NAME}（${Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"}）") }
+    var updateStatus by remember { mutableStateOf("当前版本 ${BuildConfig.VERSION_NAME} 正式版") }
     var updateProgress by remember { mutableStateOf<Float?>(null) }
 
     var telemetryOptIn by remember { mutableStateOf(endpointStore.isTelemetryOptIn()) }
@@ -71,88 +94,173 @@ fun ProfileScreen(
     }
 
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding(),
         contentPadding = contentPadding,
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
-            Text("我的与空间治理", style = MaterialTheme.typography.headlineLarge)
-            Text(
-                "绝不越用越大 · 开源透明 · 严格隔离更新信任源",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+            LiuxiaPageHeader(
+                title = "我的",
+                subtitle = "空间治理、安全更新与外观偏好"
             )
         }
 
-        // 1. Share App Card
+        // Obsidian Brand Hero + Share App CTA
         item {
-            LiuxiaSectionCard(
-                title = "分享流匣给好友",
-                subtitle = "一键复制官方下载链接、生成二维码卡片或直接发送本机 APK"
-            ) {
-                Button(onClick = { showShareDialog = true }, modifier = Modifier.fillMaxWidth()) {
-                    Text("复制下载链接 / 分享本应用")
+            LiuxiaObsidianHeroCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.weight(1f)) {
+                        Text("流匣", color = Color(0xFFFAF8F5), style = MaterialTheme.typography.headlineMedium)
+                        Text(
+                            "版本 ${BuildConfig.VERSION_NAME} · 零广告 · 服务端零落盘",
+                            color = Color(0xFFFAF8F5).copy(alpha = 0.68f),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    LiuxiaStatusPill(
+                        text = "正式版",
+                        containerColor = Color.White.copy(alpha = 0.12f),
+                        contentColor = LiuxiaColors.SageLight
+                    )
                 }
+
+                LiuxiaPrimaryButton(
+                    text = "复制下载链接 / 分享给好友",
+                    icon = Icons.Rounded.Share,
+                    onDarkSurface = true,
+                    onClick = { showShareDialog = true },
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
 
-        // 2. Storage Space Governance Card ("软件不能越来越大")
+        // Visual Storage Governance Card ("软件不能越来越大")
         item {
             LiuxiaSectionCard(
-                title = "存储空间治理（绝不膨胀）",
-                subtitle = "当前可清理空间总计：${SafeFileNames.formatBytes(breakdown.totalBytes)}"
+                title = "存储空间治理",
+                subtitle = "当前可清理空间：${SafeFileNames.formatBytes(breakdown.totalBytes)}",
+                leadingIcon = Icons.Rounded.Storage
             ) {
-                Text("处理临时工作区：${SafeFileNames.formatBytes(breakdown.processingTempBytes)}", style = MaterialTheme.typography.bodyMedium)
-                Text("跨端传输缓冲：${SafeFileNames.formatBytes(breakdown.transferTempBytes)}", style = MaterialTheme.typography.bodyMedium)
-                Text("按需离线 OCR 语言包：${SafeFileNames.formatBytes(breakdown.ocrPacksBytes)}", style = MaterialTheme.typography.bodyMedium)
+                // Visual proportional usage bar
+                val total = breakdown.totalBytes.coerceAtLeast(1L).toFloat()
+                val procRatio = (breakdown.processingTempBytes / total).coerceIn(0f, 1f)
+                val txRatio = (breakdown.transferTempBytes / total).coerceIn(0f, 1f)
+                val ocrRatio = (breakdown.ocrPacksBytes / total).coerceIn(0f, 1f)
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    if (procRatio > 0.01f) {
+                        Box(
+                            modifier = Modifier
+                                .weight(procRatio)
+                                .height(8.dp)
+                                .background(MaterialTheme.colorScheme.primary)
+                        )
+                    }
+                    if (txRatio > 0.01f) {
+                        Box(
+                            modifier = Modifier
+                                .weight(txRatio)
+                                .height(8.dp)
+                                .background(LiuxiaColors.Sage)
+                        )
+                    }
+                    if (ocrRatio > 0.01f) {
+                        Box(
+                            modifier = Modifier
+                                .weight(ocrRatio)
+                                .height(8.dp)
+                                .background(LiuxiaColors.Ember)
+                        )
+                    }
+                }
+
+                LiuxiaKeyValueRow("本地处理工作区", SafeFileNames.formatBytes(breakdown.processingTempBytes))
+                LiuxiaKeyValueRow("跨端传输缓冲", SafeFileNames.formatBytes(breakdown.transferTempBytes))
+                LiuxiaKeyValueRow("离线文字识别语言包", SafeFileNames.formatBytes(breakdown.ocrPacksBytes))
 
                 installedPacks.forEach { pack ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer
                     ) {
-                        Text("${pack.fileName}（${SafeFileNames.formatBytes(pack.sizeBytes)}）", style = MaterialTheme.typography.labelMedium)
-                        TextButton(onClick = {
-                            cacheGovernance.deleteOcrPack(pack.fileName)
-                            refreshStorage()
-                        }) { Text("卸载") }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "${pack.fileName}（${SafeFileNames.formatBytes(pack.sizeBytes)}）",
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = {
+                                cacheGovernance.deleteOcrPack(pack.fileName)
+                                refreshStorage()
+                            }) { Text("卸载", color = LiuxiaColors.Danger) }
+                        }
                     }
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(
+                    LiuxiaOutlineButton(
+                        text = "清理临时缓存",
+                        icon = Icons.Rounded.CleaningServices,
                         onClick = {
                             cacheGovernance.cleanTempCache()
                             refreshStorage()
                         },
                         modifier = Modifier.weight(1f)
-                    ) { Text("清理临时缓存") }
-                    Button(
+                    )
+                    LiuxiaPrimaryButton(
+                        text = "一键彻底瘦身",
+                        icon = Icons.Rounded.DeleteSweep,
                         onClick = {
                             cacheGovernance.cleanAll()
                             refreshStorage()
                         },
                         modifier = Modifier.weight(1f)
-                    ) { Text("一键彻底瘦身") }
+                    )
                 }
             }
         }
 
-        // 3. In-App Verified Self-Update Card
+        // Verified Self-Update Card
         item {
             LiuxiaSectionCard(
                 title = "应用内安全更新",
-                subtitle = updateStatus
+                subtitle = updateStatus,
+                leadingIcon = Icons.Rounded.SystemUpdate
             ) {
                 updateProgress?.let { p ->
-                    LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
+                    LinearProgressIndicator(
+                        progress = { p },
+                        color = LiuxiaColors.Sage,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(CircleShape)
+                    )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(
+                    LiuxiaOutlineButton(
+                        text = "检查新版",
                         onClick = {
                             scope.launch {
-                                updateStatus = "正在从官方源检查灰度更新..."
+                                updateStatus = "正在连接官方源检查更新..."
                                 val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
                                 apiClient.checkUpdate(
                                     versionCode = BuildConfig.VERSION_CODE,
@@ -163,9 +271,9 @@ fun ProfileScreen(
                                 ).onSuccess { rel ->
                                     updateInfo = rel
                                     updateStatus = if (rel == null) {
-                                        "当前已是最新版本 v${BuildConfig.VERSION_NAME}"
+                                        "当前已是最新版本（${BuildConfig.VERSION_NAME}）"
                                     } else {
-                                        "发现新版 v${rel.versionName}（${rel.abi} · ${SafeFileNames.formatBytes(rel.fileSize)}）"
+                                        "发现新版 ${rel.versionName}（${SafeFileNames.formatBytes(rel.fileSize)}）"
                                     }
                                 }.onFailure { err ->
                                     updateStatus = "检查失败：${err.message}"
@@ -173,98 +281,81 @@ fun ProfileScreen(
                             }
                         },
                         modifier = Modifier.weight(1f)
-                    ) { Text("检查更新") }
+                    )
 
                     if (updateInfo != null) {
-                        Button(
+                        LiuxiaPrimaryButton(
+                            text = "下载并安装",
                             onClick = {
-                                val rel = updateInfo ?: return@Button
+                                val rel = updateInfo ?: return@LiuxiaPrimaryButton
                                 scope.launch {
                                     updateProgress = 0.05f
                                     updater.downloadVerifyAndInstall(rel) { updateProgress = it }
-                                        .onSuccess { updateStatus = "校验 SHA-256 通过，已调起系统安装" }
+                                        .onSuccess { updateStatus = "完整性校验通过，已调起系统安装" }
                                         .onFailure { updateStatus = it.message ?: "更新失败" }
                                     updateProgress = null
                                 }
                             },
                             modifier = Modifier.weight(1f)
-                        ) { Text("下载并安装") }
+                        )
                     }
                 }
             }
         }
 
-        // 4. Liquid Glass & Privacy / Self-Hosted Transfer Server Settings
+        // Appearance, Privacy & Custom Transfer Server
         item {
             LiuxiaSectionCard(
-                title = "外观、隐私与自建服务器",
-                subtitle = "更新源与传输源严格隔离，扫码绝不劫持更新"
+                title = "外观、隐私与自建服务",
+                subtitle = "更新源与传输源严格隔离，扫码绝不劫持官方更新",
+                leadingIcon = Icons.Rounded.Tune
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("液态玻璃节能模式", fontWeight = FontWeight.Medium)
-                        Text("关闭实时光学折射，改为轻量磨砂底栏", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Switch(checked = lowPowerGlass, onCheckedChange = onToggleLowPowerGlass)
-                }
+                LiuxiaSwitchRow(
+                    title = "液态玻璃节能模式",
+                    subtitle = "关闭实时光学折射，改用轻量磨砂胶囊底栏",
+                    checked = lowPowerGlass,
+                    onCheckedChange = onToggleLowPowerGlass
+                )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("启动时匿名检查更新与云控", fontWeight = FontWeight.Medium)
-                        Text("仅使用下方可重置随机 ID，不采集硬件码", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                LiuxiaSwitchRow(
+                    title = "启动时检查更新与机型适配",
+                    subtitle = "仅使用可随时重置的匿名随机编号，不采集硬件码",
+                    checked = autoCheckUpdate,
+                    onCheckedChange = {
+                        autoCheckUpdate = it
+                        endpointStore.setAutoCheckUpdateEnabled(it)
                     }
-                    Switch(
-                        checked = autoCheckUpdate,
-                        onCheckedChange = {
-                            autoCheckUpdate = it
-                            endpointStore.setAutoCheckUpdateEnabled(it)
+                )
+
+                LiuxiaSwitchRow(
+                    title = "匿名崩溃与性能诊断",
+                    subtitle = "默认关闭；开启后上报前自动抹除本地文件名与隐私",
+                    checked = telemetryOptIn,
+                    onCheckedChange = {
+                        telemetryOptIn = it
+                        endpointStore.setTelemetryOptIn(it)
+                    }
+                )
+
+                LiuxiaKeyValueRow(
+                    label = "匿名灰度编号",
+                    value = deviceHash.take(10),
+                    trailing = {
+                        TextButton(onClick = { deviceHash = endpointStore.resetDeviceHash() }) {
+                            Text("重置", fontWeight = FontWeight.Medium)
                         }
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("匿名崩溃与性能反馈（默认关闭）", fontWeight = FontWeight.Medium)
-                        Text("上报前自动脱敏本地路径与敏感信息", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Switch(
-                        checked = telemetryOptIn,
-                        onCheckedChange = {
-                            telemetryOptIn = it
-                            endpointStore.setTelemetryOptIn(it)
-                        }
-                    )
-                }
+                )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("匿名灰度 ID：${deviceHash.take(12)}...", style = MaterialTheme.typography.labelMedium)
-                    TextButton(onClick = { deviceHash = endpointStore.resetDeviceHash() }) { Text("重置 ID") }
-                }
-
-                OutlinedTextField(
+                LiuxiaTextField(
                     value = customTransferServer,
                     onValueChange = { customTransferServer = it },
-                    label = { Text("自定义传输信令服务器（仅影响互传，不改更新源）") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    placeholder = "可选：自定义传输服务器地址（留空使用默认官方服）"
                 )
-                OutlinedButton(
+
+                LiuxiaOutlineButton(
+                    text = "保存并重新连接传输服务",
+                    icon = Icons.Rounded.CloudSync,
                     onClick = {
                         runCatching {
                             if (customTransferServer.isNotBlank()) {
@@ -272,16 +363,20 @@ fun ProfileScreen(
                             }
                             endpointStore.setCustomTransferOrigin(customTransferServer)
                             onTransferServerSaved()
-                            serverTip = "传输服务器已保存并重新连接（官方更新源保持锁定）"
+                            serverTip = "传输服务器已更新并重新连接（官方更新源保持锁定）"
                         }.onFailure { err ->
-                            serverTip = err.message ?: "地址无效"
+                            serverTip = err.message ?: "地址格式无效"
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
-                ) { Text("保存传输服务器地址") }
+                )
 
                 if (serverTip.isNotBlank()) {
-                    Text(serverTip, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        text = serverTip,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = LiuxiaColors.Sage
+                    )
                 }
             }
         }

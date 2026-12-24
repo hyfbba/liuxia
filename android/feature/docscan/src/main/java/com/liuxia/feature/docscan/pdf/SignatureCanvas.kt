@@ -9,11 +9,15 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
@@ -35,39 +39,52 @@ fun SignatureCanvas(
     onCanvasSizeChanged: (IntSize) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    Canvas(
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(170.dp)
+            .height(164.dp)
             .clip(RoundedCornerShape(16.dp))
-            .background(Color.White)
+            .background(Color(0xFFFCFAF8))
             .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp))
-            .onSizeChanged(onCanvasSizeChanged)
-            .pointerInput(Unit) {
-                detectDragGestures(
-                    onDragStart = { onStrokeStart(it) },
-                    onDrag = { change, _ ->
-                        change.consume()
-                        onStrokeMove(change.position)
+    ) {
+        if (strokes.isEmpty()) {
+            Text(
+                text = "在此区域手写您的电子签名",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .onSizeChanged(onCanvasSizeChanged)
+                .pointerInput(Unit) {
+                    detectDragGestures(
+                        onDragStart = { onStrokeStart(it) },
+                        onDrag = { change, _ ->
+                            change.consume()
+                            onStrokeMove(change.position)
+                        }
+                    )
+                }
+        ) {
+            for (stroke in strokes) {
+                if (stroke.size < 2) continue
+                val path = Path().apply {
+                    moveTo(stroke.first().x, stroke.first().y)
+                    for (i in 1 until stroke.size) {
+                        val prev = stroke[i - 1]
+                        val cur = stroke[i]
+                        quadraticTo(prev.x, prev.y, (prev.x + cur.x) / 2f, (prev.y + cur.y) / 2f)
                     }
+                }
+                drawPath(
+                    path = path,
+                    color = Color(0xFF141413),
+                    style = Stroke(width = 6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                 )
             }
-    ) {
-        for (stroke in strokes) {
-            if (stroke.size < 2) continue
-            val path = Path().apply {
-                moveTo(stroke.first().x, stroke.first().y)
-                for (i in 1 until stroke.size) {
-                    val prev = stroke[i - 1]
-                    val cur = stroke[i]
-                    quadraticTo(prev.x, prev.y, (prev.x + cur.x) / 2f, (prev.y + cur.y) / 2f)
-                }
-            }
-            drawPath(
-                path = path,
-                color = Color(0xFF1D1D1F),
-                style = Stroke(width = 6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-            )
         }
     }
 }

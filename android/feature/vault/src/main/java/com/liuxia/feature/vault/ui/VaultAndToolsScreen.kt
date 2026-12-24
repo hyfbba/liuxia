@@ -1,24 +1,48 @@
 package com.liuxia.feature.vault.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material3.Button
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.EnhancedEncryption
+import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,14 +50,24 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.common.StreamingHash
+import com.liuxia.core.ui.LiuxiaColors
+import com.liuxia.core.ui.LiuxiaObsidianHeroCard
+import com.liuxia.core.ui.LiuxiaOutlineButton
+import com.liuxia.core.ui.LiuxiaPageHeader
+import com.liuxia.core.ui.LiuxiaPrimaryButton
 import com.liuxia.core.ui.LiuxiaSectionCard
+import com.liuxia.core.ui.LiuxiaStatusPill
+import com.liuxia.core.ui.LiuxiaTextField
 import com.liuxia.feature.vault.LxVaultCrypto
 import com.liuxia.feature.vault.LxVaultMeta
 import com.liuxia.feature.vault.QrToolEngine
@@ -47,28 +81,39 @@ import java.io.File
 fun VaultAndToolsScreen(
     workDir: File,
     onSendToComputer: (List<Uri>) -> Unit,
+    onOpenLiveQrScanner: () -> Unit,
     onTransferQrScanned: (String) -> Unit,
     contentPadding: PaddingValues,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    externalScannedQrText: String? = null,
+    onConsumeExternalScannedQr: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var vaultPassword by remember { mutableStateOf("") }
-    var statusText by remember { mutableStateOf("AES-256-GCM 离线加密包与电脑官网 100% 互通") }
+    var statusText by remember { mutableStateOf("端到端离线加密封包与网页互传工作台完全互通") }
     var lastOutput by remember { mutableStateOf<File?>(null) }
-    var hashResult by remember { mutableStateOf("") }
+    var shaDigest by remember { mutableStateOf("") }
+    var md5Digest by remember { mutableStateOf("") }
     var qrInput by remember { mutableStateOf("") }
-    var qrPreview by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var qrPreview by remember { mutableStateOf<Bitmap?>(null) }
+
+    LaunchedEffect(externalScannedQrText) {
+        val incoming = externalScannedQrText ?: return@LaunchedEffect
+        qrInput = incoming
+        statusText = "相机已识别二维码内容，可一键复制"
+        onConsumeExternalScannedQr()
+    }
 
     val encryptPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         if (vaultPassword.isBlank()) {
-            statusText = "请先输入保护口令"
+            statusText = "请先输入加密保护口令"
             return@rememberLauncherForActivityResult
         }
         scope.launch {
-            statusText = "正在流式执行 AES-256-GCM 加密..."
+            statusText = "正在流式加密封包..."
             runCatching {
                 withContext(Dispatchers.IO) {
                     val (name, size) = queryNameAndSize(context, uri)
@@ -83,7 +128,7 @@ fun VaultAndToolsScreen(
                                     password = vaultPassword
                                 )
                             }
-                        } ?: error("无法读取文件")
+                        } ?: error("无法读取选中文件")
                         dest
                     } catch (t: Throwable) {
                         dest.delete()
@@ -92,7 +137,7 @@ fun VaultAndToolsScreen(
                 }
             }.onSuccess { out ->
                 lastOutput = out
-                statusText = "已生成端到端加密包：${out.name}（${SafeFileNames.formatBytes(out.length())}）"
+                statusText = "已生成流匣加密包：${out.name}（${SafeFileNames.formatBytes(out.length())}）"
             }.onFailure { err ->
                 statusText = "加密失败：${err.message}"
             }
@@ -106,7 +151,7 @@ fun VaultAndToolsScreen(
             return@rememberLauncherForActivityResult
         }
         scope.launch {
-            statusText = "正在校验认证标签并流式解密..."
+            statusText = "正在核验完整性并流式解密..."
             runCatching {
                 withContext(Dispatchers.IO) {
                     val tempOut = File(workDir, "decrypt_${System.currentTimeMillis()}.tmp")
@@ -115,7 +160,7 @@ fun VaultAndToolsScreen(
                             tempOut.outputStream().buffered().use { output ->
                                 LxVaultCrypto.decrypt(input, output, vaultPassword)
                             }
-                        } ?: error("无法读取文件")
+                        } ?: error("无法读取加密文件")
                         val existing = workDir.listFiles()?.map { it.name }?.toSet().orEmpty()
                         val safeName = SafeFileNames.resolveUnique(meta.fileName, existing)
                         val finalOut = File(workDir, safeName)
@@ -133,7 +178,7 @@ fun VaultAndToolsScreen(
                 lastOutput = file
                 statusText = "解密成功并校验通过：${file.name}"
             }.onFailure { err ->
-                statusText = "解密失败（已清理临时文件）：${err.message}"
+                statusText = "解密失败（已自动清理残片）：${err.message}"
             }
         }
     }
@@ -141,13 +186,13 @@ fun VaultAndToolsScreen(
     val unzipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         scope.launch {
-            statusText = "正在安全解压 ZIP（内置 Zip Slip 与炸弹防护）..."
+            statusText = "正在安全解压压缩包（内置恶意路径与炸弹拦截）..."
             runCatching {
                 withContext(Dispatchers.IO) {
                     val outDir = File(workDir, "unzip_${System.currentTimeMillis()}")
                     context.contentResolver.openInputStream(uri)?.use { input ->
                         SafeZipManager.unzipSafely(input, outDir)
-                    } ?: error("无法读取 ZIP 文件")
+                    } ?: error("无法读取压缩包")
                 }
             }.onSuccess { files ->
                 lastOutput = files.firstOrNull()
@@ -175,19 +220,22 @@ fun VaultAndToolsScreen(
                 out
             }
             lastOutput = zipOut
-            statusText = "ZIP 打包完成：${zipOut.name}（${SafeFileNames.formatBytes(zipOut.length())}）"
+            statusText = "压缩打包完成：${zipOut.name}（${SafeFileNames.formatBytes(zipOut.length())}）"
         }
     }
 
     val hashPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         scope.launch {
+            statusText = "正在流式计算大文件校验指纹..."
             val (sha, md5) = withContext(Dispatchers.IO) {
                 val shaHex = context.contentResolver.openInputStream(uri)?.use { StreamingHash.sha256Hex(it) }.orEmpty()
                 val md5Hex = context.contentResolver.openInputStream(uri)?.use { StreamingHash.digestHex(it, "MD5") }.orEmpty()
                 shaHex to md5Hex
             }
-            hashResult = "SHA-256:\n$sha\n\nMD5:\n$md5"
+            shaDigest = sha
+            md5Digest = md5
+            statusText = "文件指纹计算完成，可一键复制核对"
         }
     }
 
@@ -207,127 +255,285 @@ fun VaultAndToolsScreen(
                     onTransferQrScanned(text)
                 } else {
                     qrInput = text
-                    statusText = "离线二维码识别结果已填入输入框"
+                    statusText = "已从图片识别出二维码内容"
                 }
             } else {
-                statusText = "未识别到有效二维码"
+                statusText = "未在选中图片中识别到有效二维码"
             }
         }
     }
 
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding(),
         contentPadding = contentPadding,
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
-            Text("安全保险箱与实用工具", style = MaterialTheme.typography.headlineMedium)
-            Text(statusText, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-
-        lastOutput?.let { out ->
-            item {
-                LiuxiaSectionCard(title = "最新工具输出", subtitle = "${out.name} · ${SafeFileNames.formatBytes(out.length())}") {
-                    Button(
-                        onClick = {
-                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", out)
-                            onSendToComputer(listOf(uri))
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("直接传给电脑官网")
-                    }
-                }
-            }
+            LiuxiaPageHeader(
+                title = "安全工具箱",
+                subtitle = "本地离线加解密、安全压缩解压、指纹校验与二维码"
+            )
         }
 
         item {
-            LiuxiaSectionCard(
-                title = "AES-256-GCM 流式加密封包（.lxvault）",
-                subtitle = "大文件分块加密不爆内存，发给电脑后可直接在官网离线解密"
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer
             ) {
-                OutlinedTextField(
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 11.dp)
+                )
+            }
+        }
+
+        // Obsidian Hero — End-to-End Streaming Encrypted Vault
+        item {
+            LiuxiaObsidianHeroCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("流匣端到端加密箱", color = Color(0xFFFAF8F5), style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            "大文件分块流式加密不占内存，网页端直接离线解密",
+                            color = Color(0xFFFAF8F5).copy(alpha = 0.68f),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    LiuxiaStatusPill(
+                        text = "零上传",
+                        containerColor = Color.White.copy(alpha = 0.12f),
+                        contentColor = LiuxiaColors.SageLight
+                    )
+                }
+
+                LiuxiaTextField(
                     value = vaultPassword,
                     onValueChange = { vaultPassword = it },
-                    label = { Text("输入加密 / 解密口令") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    placeholder = "输入加密或解密保护口令",
+                    visualTransformation = PasswordVisualTransformation()
                 )
+
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(onClick = { encryptPicker.launch(arrayOf("*/*")) }, modifier = Modifier.weight(1f)) {
-                        Text("加密文件")
-                    }
-                    OutlinedButton(onClick = { decryptPicker.launch(arrayOf("*/*")) }, modifier = Modifier.weight(1f)) {
-                        Text("解密 .lxvault")
+                    LiuxiaPrimaryButton(
+                        text = "加密文件",
+                        icon = Icons.Rounded.EnhancedEncryption,
+                        onDarkSurface = true,
+                        onClick = { encryptPicker.launch(arrayOf("*/*")) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    LiuxiaOutlineButton(
+                        text = "解密加密包",
+                        icon = Icons.Rounded.LockOpen,
+                        onDarkSurface = true,
+                        onClick = { decryptPicker.launch(arrayOf("*/*")) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        // Latest Output Card
+        lastOutput?.let { out ->
+            item {
+                LiuxiaSectionCard(
+                    title = "最新工具输出",
+                    subtitle = "${out.name} · ${SafeFileNames.formatBytes(out.length())}"
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        LiuxiaPrimaryButton(
+                            text = "传给电脑",
+                            icon = Icons.Rounded.Send,
+                            onClick = {
+                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", out)
+                                onSendToComputer(listOf(uri))
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        LiuxiaOutlineButton(
+                            text = "系统分享",
+                            icon = Icons.Rounded.Share,
+                            onClick = { shareVaultFile(context, out) },
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
             }
         }
 
+        // Safe Archive & File Integrity Fingerprint
         item {
             LiuxiaSectionCard(
-                title = "安全 ZIP 打包与文件哈希校验",
-                subtitle = "内置路径穿越防护，流式计算大文件 SHA-256 与 MD5"
+                title = "安全压缩解压与文件校验",
+                subtitle = "防路径穿越与压缩炸弹，支持大文件流式指纹计算",
+                leadingIcon = Icons.Rounded.FolderZip
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { zipPicker.launch(arrayOf("*/*")) }, modifier = Modifier.weight(1f)) {
-                        Text("打包 ZIP")
-                    }
-                    OutlinedButton(onClick = { unzipPicker.launch(arrayOf("application/zip", "*/*")) }, modifier = Modifier.weight(1f)) {
-                        Text("安全解压")
-                    }
-                    OutlinedButton(onClick = { hashPicker.launch(arrayOf("*/*")) }, modifier = Modifier.weight(1f)) {
-                        Text("算哈希")
-                    }
+                    LiuxiaPrimaryButton(
+                        text = "打包压缩",
+                        onClick = { zipPicker.launch(arrayOf("*/*")) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    LiuxiaOutlineButton(
+                        text = "安全解压",
+                        onClick = { unzipPicker.launch(arrayOf("application/zip", "*/*")) },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
-                if (hashResult.isNotBlank()) {
-                    Text(hashResult, style = MaterialTheme.typography.labelMedium)
+
+                LiuxiaOutlineButton(
+                    text = "选择文件计算完整性校验指纹",
+                    icon = Icons.Rounded.Fingerprint,
+                    onClick = { hashPicker.launch(arrayOf("*/*")) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (shaDigest.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("安全摘要校验值", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                            Text(shaDigest, style = MaterialTheme.typography.bodyMedium)
+                            Text("快速校验值", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(md5Digest, style = MaterialTheme.typography.bodyMedium)
+                            LiuxiaOutlineButton(
+                                text = "复制校验指纹",
+                                icon = Icons.Rounded.ContentCopy,
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("流匣文件校验", shaDigest))
+                                    statusText = "已复制安全摘要校验值"
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
                 }
             }
         }
 
+        // Live Camera QR Scanner & Offline Generator
         item {
             LiuxiaSectionCard(
-                title = "离线二维码识别与生成",
-                subtitle = "识别官网配对二维码自动跳回互传页连接"
+                title = "实时扫码与离线二维码生成",
+                subtitle = "扫描电脑网页二维码自动连线，也可本地生成并保存二维码",
+                leadingIcon = Icons.Rounded.QrCode2
             ) {
-                OutlinedTextField(
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    LiuxiaPrimaryButton(
+                        text = "相机实时扫码",
+                        icon = Icons.Rounded.QrCodeScanner,
+                        onClick = onOpenLiveQrScanner,
+                        modifier = Modifier.weight(1f)
+                    )
+                    LiuxiaOutlineButton(
+                        text = "相册识码",
+                        icon = Icons.Rounded.PhotoLibrary,
+                        onClick = { qrDecodePicker.launch("image/*") },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                LiuxiaTextField(
                     value = qrInput,
                     onValueChange = { qrInput = it },
-                    label = { Text("输入文本或网址生成二维码") },
-                    modifier = Modifier.fillMaxWidth()
+                    placeholder = "输入文字或网址生成离线二维码",
+                    singleLine = false
                 )
+
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
+                    LiuxiaPrimaryButton(
+                        text = "生成二维码",
+                        enabled = qrInput.isNotBlank(),
                         onClick = {
                             if (qrInput.isNotBlank()) {
                                 qrPreview = QrToolEngine.generateQrBitmap(qrInput.trim())
+                                statusText = "离线二维码已生成"
                             }
                         },
                         modifier = Modifier.weight(1f)
-                    ) {
-                        Text("生成二维码")
-                    }
-                    OutlinedButton(onClick = { qrDecodePicker.launch("image/*") }, modifier = Modifier.weight(1f)) {
-                        Text("从相册识别")
+                    )
+                    if (qrInput.isNotBlank()) {
+                        LiuxiaOutlineButton(
+                            text = "复制内容",
+                            icon = Icons.Rounded.ContentCopy,
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("二维码内容", qrInput))
+                                statusText = "已复制二维码文本内容"
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
+
                 qrPreview?.let { bmp ->
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = "生成的二维码",
-                        modifier = Modifier
-                            .size(180.dp)
-                            .align(Alignment.CenterHorizontally)
-                    )
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "生成的二维码",
+                            modifier = Modifier
+                                .size(196.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color.White)
+                                .padding(10.dp)
+                        )
+                        LiuxiaOutlineButton(
+                            text = "保存二维码到相册",
+                            icon = Icons.Rounded.Download,
+                            onClick = {
+                                scope.launch {
+                                    val saved = saveBitmapToGallery(context, bmp, "流匣二维码_${System.currentTimeMillis()}.png")
+                                    statusText = if (saved) "二维码已保存到系统相册" else "保存二维码失败"
+                                }
+                            }
+                        )
+                    }
                 }
             }
         }
     }
 }
 
-private fun decodeSampledBitmap(context: android.content.Context, uri: Uri, maxSide: Int): android.graphics.Bitmap? {
+private suspend fun saveBitmapToGallery(context: Context, bmp: Bitmap, fileName: String): Boolean =
+    withContext(Dispatchers.IO) {
+        runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/流匣")
+                }
+            }
+            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return@runCatching false
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+private fun decodeSampledBitmap(context: Context, uri: Uri, maxSide: Int): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
     var sample = 1
@@ -338,7 +544,7 @@ private fun decodeSampledBitmap(context: android.content.Context, uri: Uri, maxS
     return context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
 }
 
-private fun queryNameAndSize(context: android.content.Context, uri: Uri): Pair<String, Long> {
+private fun queryNameAndSize(context: Context, uri: Uri): Pair<String, Long> {
     var name = "文件_${System.currentTimeMillis()}"
     var size = -1L
     runCatching {
@@ -350,4 +556,16 @@ private fun queryNameAndSize(context: android.content.Context, uri: Uri): Pair<S
         }
     }
     return name to size
+}
+
+private fun shareVaultFile(context: Context, file: File) {
+    runCatching {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "*/*"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "分享文件"))
+    }
 }

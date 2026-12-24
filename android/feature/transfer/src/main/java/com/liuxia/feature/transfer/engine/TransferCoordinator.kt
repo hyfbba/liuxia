@@ -41,10 +41,10 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 enum class AndroidChannelMode(val label: String) {
-    IDLE("等待配对连接"),
-    CONNECTING("正在建立局域网直连..."),
-    LAN_WEBRTC("局域网端到端直连（0 服务器流量）"),
-    RELAY_ZERO_DISK("服务器纯内存零落盘流式转发")
+    IDLE("等待设备配对连接"),
+    CONNECTING("正在建立加密直连通道..."),
+    LAN_WEBRTC("局域网加密直连 · 零服务器流量"),
+    RELAY_ZERO_DISK("服务器纯内存零落盘转发")
 }
 
 data class PeerItem(val peerId: String, val name: String, val deviceType: String)
@@ -75,7 +75,7 @@ data class TransferUiState(
     val offlineSharedName: String? = null,
     val pendingMediaDeleteIntent: PendingIntent? = null,
     val statusMessage: String? = null,
-    val saveLocationLabel: String = "Download/流匣",
+    val saveLocationLabel: String = "下载目录 / 流匣",
     val autoCleanTemp: Boolean = true,
     val deleteSourceAfterSend: Boolean = false
 )
@@ -707,7 +707,7 @@ class TransferCoordinator(
             it.copy(
                 activeLabel = "",
                 activeProgress = 1f,
-                statusMessage = if (verified) "已保存 $name（SHA-256 校验通过）" else "$name 完整性校验失败，已自动清理损坏文件",
+                statusMessage = if (verified) "已保存 $name（完整性校验通过）" else "$name 完整性校验失败，已自动清理损坏文件",
                 records = listOf(
                     TransferRecord(
                         id = "${rxTransferId}_$fileId",
@@ -790,7 +790,7 @@ class TransferCoordinator(
     }
 
     private fun resolveSaveLocationLabel(): String {
-        val raw = endpointStore.getSaveTreeUri() ?: return "Download/流匣（应用默认目录）"
+        val raw = endpointStore.getSaveTreeUri() ?: return "下载目录 / 流匣（应用默认）"
         val tree = runCatching { DocumentFile.fromTreeUri(context, Uri.parse(raw)) }.getOrNull()
         return "自定义目录：${tree?.name ?: "已授权文件夹"}"
     }

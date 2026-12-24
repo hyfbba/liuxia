@@ -1,24 +1,43 @@
 package com.liuxia.feature.media.ui
 
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RangeSlider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -27,18 +46,34 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.network.CloudConfigDto
 import com.liuxia.core.network.LiuxiaApiClient
+import com.liuxia.core.ui.LiuxiaChoicePill
+import com.liuxia.core.ui.LiuxiaColors
+import com.liuxia.core.ui.LiuxiaKeyValueRow
+import com.liuxia.core.ui.LiuxiaObsidianHeroCard
+import com.liuxia.core.ui.LiuxiaOutlineButton
+import com.liuxia.core.ui.LiuxiaPrimaryButton
 import com.liuxia.core.ui.LiuxiaSectionCard
+import com.liuxia.core.ui.LiuxiaStatusPill
+import com.liuxia.core.ui.LiuxiaTextField
 import com.liuxia.feature.media.MediaOperationMode
 import com.liuxia.feature.media.MediaTransformRequest
 import com.liuxia.feature.media.MediaTransformerEngine
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
@@ -54,12 +89,14 @@ fun MediaStudioScreen(
     val engine = remember(context) { MediaTransformerEngine(context) }
 
     var selectedUri by remember { mutableStateOf<Uri?>(null) }
+    var videoCover by remember { mutableStateOf<Bitmap?>(null) }
+    var sourceSizeBytes by remember { mutableStateOf(0L) }
     var durationMs by remember { mutableStateOf(0L) }
     var mode by remember { mutableStateOf(MediaOperationMode.COMPRESS) }
     var targetMbInput by remember { mutableStateOf("20") }
     var trimRange by remember { mutableStateOf(0f..1f) }
     var progress by remember { mutableStateOf<Float?>(null) }
-    var statusText by remember { mutableStateOf("采用 Media3 硬件编解码管线，支持按目标体积精准压缩、时间轴裁剪与转 GIF") }
+    var statusText by remember { mutableStateOf("直调系统硬件编解码器，高速按体积压缩、裁剪、提音频与转动态图") }
     var outputFile by remember { mutableStateOf<File?>(null) }
     var cloudConfig by remember { mutableStateOf<CloudConfigDto?>(null) }
 
@@ -71,86 +108,208 @@ fun MediaStudioScreen(
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         selectedUri = uri
-        val (dur, _) = engine.probeDurationAndHeight(uri)
-        durationMs = dur
-        trimRange = 0f..1f
-        statusText = "已载入媒体（时长 ${dur / 1000} 秒），请选择处理方式"
+        outputFile = null
+        scope.launch {
+            val info = withContext(Dispatchers.IO) {
+                val (dur, _) = engine.probeDurationAndHeight(uri)
+                val size = queryUriSize(context, uri)
+                val thumb = extractVideoCover(context, uri)
+                Triple(dur, size, thumb)
+            }
+            durationMs = info.first
+            sourceSizeBytes = info.second
+            videoCover = info.third
+            trimRange = 0f..1f
+            statusText = "已载入视频（时长 ${formatDuration(durationMs)} · ${SafeFileNames.formatBytes(sourceSizeBytes)}）"
+        }
     }
 
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding(),
         contentPadding = contentPadding,
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
-            Text("硬件加速音视频工坊", style = MaterialTheme.typography.headlineMedium)
-            Text(statusText, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer
+            ) {
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 11.dp)
+                )
+            }
+        }
+
+        // Obsidian Hero Video Picker & Cover Preview
+        item {
+            LiuxiaObsidianHeroCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("硬件音视频工坊", color = Color(0xFFFAF8F5), style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            "无需云端上传，省电流畅完成转码与压缩",
+                            color = Color(0xFFFAF8F5).copy(alpha = 0.68f),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    LiuxiaStatusPill(
+                        text = "硬件加速",
+                        containerColor = Color.White.copy(alpha = 0.12f),
+                        contentColor = LiuxiaColors.SageLight
+                    )
+                }
+
+                videoCover?.let { bmp ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(168.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color.Black)
+                    ) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "视频封面预览",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.64f),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = "${formatDuration(durationMs)} · ${SafeFileNames.formatBytes(sourceSizeBytes)}",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+
+                LiuxiaPrimaryButton(
+                    text = if (selectedUri == null) "从手机相册选择视频" else "更换视频素材",
+                    icon = Icons.Rounded.VideoLibrary,
+                    onDarkSurface = true,
+                    onClick = { videoPicker.launch("video/*") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         }
 
         if (cloudConfig != null && cloudConfig!!.matchedRules.isNotEmpty()) {
             item {
                 LiuxiaSectionCard(
-                    title = "已应用云控兼容策略",
-                    subtitle = cloudConfig!!.matchedRules.joinToString("、")
+                    title = "已应用本机型兼容策略",
+                    subtitle = cloudConfig!!.matchedRules.joinToString("、"),
+                    leadingIcon = Icons.Rounded.Tune
                 ) {}
             }
         }
 
+        // Mode Selection & Parameters
         item {
-            LiuxiaSectionCard(title = "选择音视频与处理模式") {
-                OutlinedButton(onClick = { videoPicker.launch("video/*") }, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (selectedUri == null) "从手机相册选择视频" else "重新选择视频")
-                }
-
+            LiuxiaSectionCard(
+                title = "处理模式与参数设定",
+                leadingIcon = Icons.Rounded.Movie
+            ) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(MediaOperationMode.entries) { m ->
-                        FilterChip(selected = mode == m, onClick = { mode = m }, label = { Text(m.label) })
+                        LiuxiaChoicePill(
+                            label = if (m == MediaOperationMode.TO_GIF) "视频转动图" else m.label,
+                            selected = mode == m,
+                            onClick = { mode = m }
+                        )
                     }
                 }
 
                 if (mode == MediaOperationMode.COMPRESS) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("10", "20", "50").forEach { preset ->
-                            FilterChip(
+                            LiuxiaChoicePill(
+                                label = "压至 ${preset} 兆内",
                                 selected = targetMbInput == preset,
-                                onClick = { targetMbInput = preset },
-                                label = { Text("压至 ${preset}MB 内") }
+                                onClick = { targetMbInput = preset }
                             )
                         }
                     }
-                    OutlinedTextField(
+                    LiuxiaTextField(
                         value = targetMbInput,
                         onValueChange = { targetMbInput = it.filter(Char::isDigit).take(4) },
-                        label = { Text("自定义目标体积上限（MB）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        placeholder = "自定义目标体积上限（单位 MB）"
                     )
                 }
 
                 if ((mode == MediaOperationMode.TRIM || mode == MediaOperationMode.TO_GIF) && durationMs > 0L) {
-                    val startSec = (durationMs * trimRange.start / 1000f)
-                    val endSec = (durationMs * trimRange.endInclusive / 1000f)
-                    Text(
-                        String.format("裁剪区间：%.1f 秒 ~ %.1f 秒", startSec, endSec),
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                    RangeSlider(
-                        value = trimRange,
-                        onValueChange = { trimRange = it },
-                        valueRange = 0f..1f
-                    )
+                    val startMs = (durationMs * trimRange.start).toLong()
+                    val endMs = (durationMs * trimRange.endInclusive).toLong()
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("截取区间", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                "${formatDuration(startMs)} ~ ${formatDuration(endMs)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        RangeSlider(
+                            value = trimRange,
+                            onValueChange = { trimRange = it },
+                            valueRange = 0f..1f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = MaterialTheme.colorScheme.primary,
+                                activeTrackColor = LiuxiaColors.Sage,
+                                inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant
+                            )
+                        )
+                    }
                 }
 
                 progress?.let { p ->
-                    LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LinearProgressIndicator(
+                            progress = { p },
+                            color = LiuxiaColors.Sage,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(CircleShape)
+                        )
+                        Text(
+                            text = "处理进度：${(p * 100).toInt()}%",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
 
-                Button(
+                LiuxiaPrimaryButton(
+                    text = if (progress != null) "正在硬件处理..." else "开始本地处理",
+                    icon = Icons.Rounded.PlayArrow,
+                    enabled = selectedUri != null && progress == null,
                     onClick = {
-                        val src = selectedUri ?: return@Button
+                        val src = selectedUri ?: return@LiuxiaPrimaryButton
                         scope.launch {
                             progress = 0.02f
-                            statusText = "正在调用硬件编码器执行「${mode.label}」..."
+                            statusText = "正在调用系统硬件管线执行「${mode.label}」..."
                             val ext = when (mode) {
                                 MediaOperationMode.EXTRACT_AUDIO -> "m4a"
                                 MediaOperationMode.TO_GIF -> "gif"
@@ -178,31 +337,99 @@ fun MediaStudioScreen(
                             progress = null
                         }
                     },
-                    enabled = selectedUri != null && progress == null,
                     modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("开始本地处理")
-                }
+                )
             }
         }
 
+        // Result card with compression stats + Send to PC + Share
         outputFile?.let { file ->
             item {
+                val savedPct = if (sourceSizeBytes > 0L && file.length() < sourceSizeBytes) {
+                    (((sourceSizeBytes - file.length()).toDouble() / sourceSizeBytes) * 100.0).toInt()
+                } else null
                 LiuxiaSectionCard(
-                    title = "处理结果已就绪",
-                    subtitle = "${file.name} · ${SafeFileNames.formatBytes(file.length())}"
+                    title = "导出结果已就绪",
+                    subtitle = file.name
                 ) {
-                    Button(
-                        onClick = {
-                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                            onSendToComputer(listOf(uri))
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("一键传给电脑官网")
+                    LiuxiaKeyValueRow(
+                        label = "导出体积",
+                        value = SafeFileNames.formatBytes(file.length()),
+                        valueColor = LiuxiaColors.Sage
+                    )
+                    if (savedPct != null && savedPct > 0) {
+                        LiuxiaKeyValueRow(
+                            label = "节省存储空间",
+                            value = "减少 $savedPct%",
+                            valueColor = LiuxiaColors.Success
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        LiuxiaPrimaryButton(
+                            text = "一键传电脑",
+                            icon = Icons.Rounded.Send,
+                            onClick = {
+                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                                onSendToComputer(listOf(uri))
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        LiuxiaOutlineButton(
+                            text = "系统分享",
+                            icon = Icons.Rounded.Share,
+                            onClick = { shareMediaFile(context, file) },
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
             }
         }
+    }
+}
+
+private fun formatDuration(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val mins = totalSec / 60
+    val secs = totalSec % 60
+    return "%02d:%02d".format(mins, secs)
+}
+
+private fun queryUriSize(context: Context, uri: Uri): Long {
+    var size = 0L
+    runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) size = c.getLong(0)
+        }
+    }
+    return size
+}
+
+private fun extractVideoCover(context: Context, uri: Uri): Bitmap? {
+    val retriever = MediaMetadataRetriever()
+    return try {
+        retriever.setDataSource(context, uri)
+        retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+    } catch (_: Throwable) {
+        null
+    } finally {
+        runCatching { retriever.release() }
+    }
+}
+
+private fun shareMediaFile(context: Context, file: File) {
+    runCatching {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val mime = when (file.extension.lowercase()) {
+            "mp4" -> "video/mp4"
+            "m4a" -> "audio/mp4"
+            "gif" -> "image/gif"
+            else -> "*/*"
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "分享处理后的媒体文件"))
     }
 }

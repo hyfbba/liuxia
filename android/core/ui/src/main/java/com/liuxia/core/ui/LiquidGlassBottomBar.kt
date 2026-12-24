@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,7 +29,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -67,12 +67,13 @@ fun rememberLiuxiaBackdrop(): LayerBackdrop = rememberLayerBackdrop()
 fun Modifier.liuxiaBackdropSource(backdrop: LayerBackdrop): Modifier = this.layerBackdrop(backdrop)
 
 /**
- * Floating iOS 26/27-aligned Liquid Glass capsule bottom navigation bar powered by
- * CoolApk-popular open-source `Kyant0/AndroidLiquidGlass` (`io.github.kyant0:backdrop`).
+ * Floating iOS 26/27-aligned crystal Liquid Glass capsule bottom navigation bar powered by
+ * `Kyant0/AndroidLiquidGlass` (`io.github.kyant0:backdrop`).
  *
- * - Android 13+ (API 33+): Real-time AGSL backdrop vibrancy, subtle blur, and restrained optical lens edge.
- * - Android 12 (API 31-32): Backdrop blur degradation without lens refraction glitches.
- * - Android <12 or low-power mode: Crisp high-translucency frosted capsule with specular rim highlight.
+ * Strictly monochrome crystal glass + warm alabaster/obsidian contrast (zero generic blue tint):
+ * - Android 13+ (API 33+): Real-time AGSL vibrancy, crystal blur, and subtle optical edge refraction.
+ * - Android 12 (API 31–32): Backdrop blur with dual specular rim highlight.
+ * - Android <12 or low-power mode: Crisp high-translucency frosted warm glass capsule.
  */
 @Composable
 fun LiquidGlassBottomBar(
@@ -84,21 +85,46 @@ fun LiquidGlassBottomBar(
     lowPowerMode: Boolean = false
 ) {
     val isDark = isSystemInDarkTheme()
-    val capsuleShape = RoundedCornerShape(32.dp)
-    val rimBrush = remember(isDark) {
+    val capsuleShape = RoundedCornerShape(34.dp)
+
+    val outerRimBrush = remember(isDark) {
         if (isDark) {
             Brush.verticalGradient(
-                listOf(Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.06f))
+                listOf(Color.White.copy(alpha = 0.26f), Color.White.copy(alpha = 0.05f), Color.White.copy(alpha = 0.12f))
             )
         } else {
             Brush.verticalGradient(
-                listOf(Color.White.copy(alpha = 0.92f), Color.Black.copy(alpha = 0.08f))
+                listOf(Color.White.copy(alpha = 0.96f), Color(0xFF1A1816).copy(alpha = 0.06f), Color.White.copy(alpha = 0.72f))
             )
         }
     }
-    val surfaceTint = if (isDark) Color(0xFF1A1C20).copy(alpha = 0.56f) else Color.White.copy(alpha = 0.62f)
-    val fallbackFill = if (isDark) Color(0xFF1D1F24).copy(alpha = 0.90f) else Color.White.copy(alpha = 0.92f)
-    val activePillFill = if (isDark) Color.White.copy(alpha = 0.14f) else Color(0xFF0071E3).copy(alpha = 0.11f)
+
+    val surfaceWash = if (isDark) {
+        Color(0xFF191817).copy(alpha = 0.44f)
+    } else {
+        Color(0xFFFCFAF8).copy(alpha = 0.42f)
+    }
+    val fallbackFill = if (isDark) {
+        Color(0xFF1C1B1A).copy(alpha = 0.90f)
+    } else {
+        Color(0xFFFCFAF8).copy(alpha = 0.88f)
+    }
+
+    // Crystal frosted sliding pill — pure luminous white on light mode, translucent glass on dark mode
+    val activePillFill = if (isDark) {
+        Color.White.copy(alpha = 0.16f)
+    } else {
+        Color.White.copy(alpha = 0.88f)
+    }
+    val activePillRim = remember(isDark) {
+        if (isDark) {
+            Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.04f)))
+        } else {
+            Brush.verticalGradient(listOf(Color.White, Color.Black.copy(alpha = 0.06f)))
+        }
+    }
+    val activeContentColor = if (isDark) Color(0xFFFAF8F5) else Color(0xFF111111)
+    val inactiveContentColor = if (isDark) Color(0xFFA09A93) else Color(0xFF706A63)
 
     val useLiquidGlass = !lowPowerMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
     val useBlurOnly = !lowPowerMode && Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2
@@ -109,12 +135,11 @@ fun LiquidGlassBottomBar(
             shape = { capsuleShape },
             effects = {
                 vibrancy()
-                blur(14.dp.toPx())
-                // Restrained lens refraction tuned for authentic iOS 26/27 glass without weird distortion
-                lens(refractionHeight = 10.dp.toPx(), refractionAmount = 18.dp.toPx())
+                blur(12.dp.toPx())
+                lens(refractionHeight = 12.dp.toPx(), refractionAmount = 22.dp.toPx())
             },
             onDrawSurface = {
-                drawRect(surfaceTint)
+                drawRect(surfaceWash)
             }
         )
         useBlurOnly -> Modifier.drawBackdrop(
@@ -124,7 +149,7 @@ fun LiquidGlassBottomBar(
                 blur(16.dp.toPx())
             },
             onDrawSurface = {
-                drawRect(surfaceTint)
+                drawRect(surfaceWash)
             }
         )
         else -> Modifier.background(fallbackFill, capsuleShape)
@@ -134,22 +159,22 @@ fun LiquidGlassBottomBar(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 12.dp),
+            .padding(horizontal = 22.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center
     ) {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(64.dp)
+                .height(66.dp)
                 .shadow(
-                    elevation = if (isDark) 18.dp else 14.dp,
+                    elevation = if (isDark) 20.dp else 16.dp,
                     shape = capsuleShape,
-                    ambientColor = Color.Black.copy(alpha = 0.14f),
-                    spotColor = Color.Black.copy(alpha = 0.16f)
+                    ambientColor = Color.Black.copy(alpha = if (isDark) 0.35f else 0.10f),
+                    spotColor = Color.Black.copy(alpha = if (isDark) 0.42f else 0.13f)
                 )
                 .clip(capsuleShape)
                 .then(glassModifier)
-                .border(width = 1.dp, brush = rimBrush, shape = capsuleShape)
+                .border(width = 1.dp, brush = outerRimBrush, shape = capsuleShape)
                 .padding(5.dp)
         ) {
             val tabCount = tabs.size.coerceAtLeast(1)
@@ -157,25 +182,27 @@ fun LiquidGlassBottomBar(
             val indicatorOffset by animateDpAsState(
                 targetValue = slotWidth * selectedIndex.coerceIn(0, tabCount - 1),
                 animationSpec = spring(
-                    dampingRatio = 0.82f,
-                    stiffness = Spring.StiffnessMediumLow
+                    dampingRatio = 0.78f,
+                    stiffness = 380f
                 ),
                 label = "liquid_glass_pill_offset"
             )
 
-            // Sliding inner liquid capsule indicator
+            // Sliding crystal inner capsule
             Box(
                 modifier = Modifier
                     .offset(x = indicatorOffset)
                     .width(slotWidth)
                     .fillMaxHeight()
+                    .shadow(
+                        elevation = if (isDark) 0.dp else 4.dp,
+                        shape = CircleShape,
+                        ambientColor = Color.Black.copy(alpha = 0.08f),
+                        spotColor = Color.Black.copy(alpha = 0.08f)
+                    )
                     .clip(CircleShape)
                     .background(activePillFill)
-                    .border(
-                        width = 0.75.dp,
-                        color = if (isDark) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.85f),
-                        shape = CircleShape
-                    )
+                    .border(width = 0.85.dp, brush = activePillRim, shape = CircleShape)
             )
 
             Row(
@@ -184,29 +211,32 @@ fun LiquidGlassBottomBar(
             ) {
                 tabs.forEachIndexed { idx, tab ->
                     val isSelected = idx == selectedIndex
+                    val interaction = remember { MutableInteractionSource() }
+                    val isPressed by interaction.collectIsPressedAsState()
+
                     val contentColor by animateColorAsState(
-                        targetValue = if (isSelected) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
+                        targetValue = if (isSelected) activeContentColor else inactiveContentColor,
                         label = "nav_tab_color"
                     )
-                    val iconScale by animateFloatAsState(
-                        targetValue = if (isSelected) 1.06f else 1.0f,
+                    val tabScale by animateFloatAsState(
+                        targetValue = when {
+                            isPressed -> 0.92f
+                            isSelected -> 1.04f
+                            else -> 1.0f
+                        },
                         animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            dampingRatio = 0.72f,
                             stiffness = Spring.StiffnessMedium
                         ),
                         label = "nav_tab_scale"
                     )
-                    val interaction = remember { MutableInteractionSource() }
 
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
                             .clip(CircleShape)
+                            .scale(tabScale)
                             .semantics { selected = isSelected }
                             .clickable(
                                 interactionSource = interaction,
@@ -221,9 +251,7 @@ fun LiquidGlassBottomBar(
                             imageVector = tab.icon,
                             contentDescription = tab.label,
                             tint = contentColor,
-                            modifier = Modifier
-                                .size(22.dp)
-                                .scale(iconScale)
+                            modifier = Modifier.size(22.dp)
                         )
                         Text(
                             text = tab.label,

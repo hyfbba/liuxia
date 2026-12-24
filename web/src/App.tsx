@@ -17,6 +17,8 @@ function normalizeRoute(pathname: string): RoutePath {
 export function App() {
   const [route, setRoute] = useState<RoutePath>(() => normalizeRoute(window.location.pathname));
   const [latestRelease, setLatestRelease] = useState<ReleaseInfo | null>(null);
+  const [releaseChecked, setReleaseChecked] = useState(false);
+  const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
   const [wechatGuideUrl, setWechatGuideUrl] = useState<string | null>(null);
   const inAppKind = detectCurrentInAppBrowser();
 
@@ -28,7 +30,11 @@ export function App() {
 
   useEffect(() => {
     if (route === '/admin') return;
-    api.getLatestRelease('arm64-v8a').then(setLatestRelease).catch(() => setLatestRelease(null));
+    api
+      .getLatestRelease('arm64-v8a')
+      .then(setLatestRelease)
+      .catch(() => setLatestRelease(null))
+      .finally(() => setReleaseChecked(true));
   }, [route]);
 
   useEffect(() => {
@@ -61,6 +67,11 @@ export function App() {
   };
 
   const triggerDownload = (url = '/dl/latest?abi=arm64-v8a') => {
+    if (releaseChecked && !latestRelease && url.startsWith('/dl/latest')) {
+      setDownloadNotice('首版安卓安装包正在发布上架中，请稍候刷新重试，或先点击「打开网页互传」体验。');
+      return;
+    }
+    setDownloadNotice(null);
     const absUrl = url.startsWith('http') ? url : `${window.location.origin}${url}`;
     if (inAppKind !== 'none') {
       setWechatGuideUrl(absUrl);
@@ -72,6 +83,41 @@ export function App() {
   return (
     <div style={{ minBlockSize: '100dvh', display: 'flex', flexDirection: 'column' }}>
       <Navbar currentPath={route} onNavigate={navigate} onDownload={() => triggerDownload()} />
+
+      {downloadNotice && route !== '/admin' && (
+        <div
+          role="status"
+          style={{
+            background: 'var(--surface-obsidian)',
+            color: '#faf8f5',
+            padding: '10px 16px',
+            fontSize: 13,
+            display: 'flex',
+            justifyContent: 'center',
+            alignItems: 'center',
+            gap: 14,
+            flexWrap: 'wrap'
+          }}
+        >
+          <span>{downloadNotice}</span>
+          <button
+            type="button"
+            onClick={() => setDownloadNotice(null)}
+            style={{
+              background: 'rgba(255,255,255,0.14)',
+              color: '#ffffff',
+              border: 'none',
+              borderRadius: 999,
+              padding: '3px 12px',
+              minBlockSize: 28,
+              cursor: 'pointer',
+              fontSize: 12
+            }}
+          >
+            知道了
+          </button>
+        </div>
+      )}
 
       <div style={{ flex: 1 }}>
         {route === '/' && (
