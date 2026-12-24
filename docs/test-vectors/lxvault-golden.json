@@ -1,0 +1,16 @@
+{
+  "format": "LXV1",
+  "version": 1,
+  "pbkdf2Iterations": 200000,
+  "password": "GoldenPass!2026",
+  "saltHex": "0102030405060708090a0b0c0d0e0f10",
+  "baseNonceHex": "15161718191a1b1c1d1e1f20",
+  "chunkSize": 16,
+  "meta": {
+    "fileName": "黄金测试.txt",
+    "mimeType": "text/plain",
+    "originalSize": 40
+  },
+  "plaintextUtf8": "流匣跨端加密黄金向量-LiuXia-v1",
+  "ciphertextHex": "4c585631010102030405060708090a0b0c0d0e0f1015161718191a1b1c1d1e1f20000000100000005998156eed1b47a7eed8b6e71b8afe03d1c68c525f8122d731114a7186eec6b2ba03def8745ef91f4f2b761e9afd5320b0020db141ebce9aabccc8aadfc509ca9e186ecacba9c2defa06c28e399fdfa9ab6f752235e7aaece7b2000000205f4f43db26355287d12d47f0f609dc979bad0421ad450c7c68ca957591e6b17e000000205ec173bc0796db8bddee1f1f0c25dc9719c6f593ad136fd412e946860c42cf6100000018a9d2f047ab0745f9510bb6769e6bacc68d0e9efa8f82765b00000000"
+}
