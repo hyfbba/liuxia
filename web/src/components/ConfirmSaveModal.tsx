@@ -1,0 +1,100 @@
+import { useEffect, useRef } from 'react';
+import type { FileOffer } from '../protocol/transferClient';
+import { formatBytes } from '../protocol/filename';
+import { IconFolder, IconShield } from './Icons';
+
+interface ConfirmSaveModalProps {
+  offer: FileOffer | null;
+  saveLocationLabel: string;
+  canPickDirectory: boolean;
+  onPickDirectory: () => void;
+  onAccept: () => void;
+  onReject: () => void;
+}
+
+export function ConfirmSaveModal({
+  offer,
+  saveLocationLabel,
+  canPickDirectory,
+  onPickDirectory,
+  onAccept,
+  onReject
+}: ConfirmSaveModalProps) {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+
+  useEffect(() => {
+    const el = dialogRef.current;
+    if (!el) return;
+    if (offer && !el.open && typeof el.showModal === 'function') {
+      el.showModal();
+    } else if (!offer && el.open) {
+      el.close();
+    }
+  }, [offer]);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="confirm-save-title"
+      onCancel={(e) => {
+        e.preventDefault();
+        onReject();
+      }}
+    >
+      {offer && (
+        <>
+          <div className="modal-header">
+            <h1 id="confirm-save-title" style={{ fontSize: 19 }}>
+              确认接收并保存文件
+            </h1>
+            <p style={{ margin: '6px 0 0', fontSize: 13, color: 'var(--ink-secondary)' }}>
+              来自「{offer.senderName}」· 共 {offer.items.length} 个文件，总计 {formatBytes(offer.totalSize)}
+            </p>
+          </div>
+
+          <div className="modal-body">
+            <div style={{ display: 'grid', gap: 8 }}>
+              {offer.items.map((item) => (
+                <div key={item.fileId} className="transfer-row">
+                  <span style={{ fontWeight: 500, wordBreak: 'break-all' }}>{item.name}</span>
+                  <span style={{ color: 'var(--ink-tertiary)', whiteSpace: 'nowrap' }}>
+                    {formatBytes(item.size)}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="switch-row">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minInlineSize: 0 }}>
+                <IconFolder />
+                <div style={{ minInlineSize: 0 }}>
+                  <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>保存位置</div>
+                  <div style={{ fontWeight: 500, wordBreak: 'break-all' }}>{saveLocationLabel}</div>
+                </div>
+              </div>
+              {canPickDirectory && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={onPickDirectory}>
+                  更改位置
+                </button>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--ink-tertiary)' }}>
+              <IconShield size={15} />
+              <span>接收完成后自动校验 SHA-256 完整性，且文件全程不落盘服务器</span>
+            </div>
+          </div>
+
+          <div className="modal-footer">
+            <button type="button" className="btn btn-secondary" autoFocus onClick={onReject}>
+              拒绝接收
+            </button>
+            <button type="button" className="btn btn-primary" onClick={onAccept}>
+              确认保存
+            </button>
+          </div>
+        </>
+      )}
+    </dialog>
+  );
+}

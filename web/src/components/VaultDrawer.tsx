@@ -1,0 +1,170 @@
+import { useEffect, useRef, useState } from 'react';
+import { decryptVaultBytes, encryptVaultBytes } from '../crypto/lxvault';
+import { formatBytes, sanitizeFileName } from '../protocol/filename';
+import { IconLock } from './Icons';
+
+interface VaultDrawerProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const [mode, setMode] = useState<'decrypt' | 'encrypt'>('decrypt');
+  const [file, setFile] = useState<File | null>(null);
+  const [password, setPassword] = useState('');
+  const [progress, setProgress] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    const el = dialogRef.current;
+    if (!el) return;
+    if (open && !el.open && typeof el.showModal === 'function') {
+      el.showModal();
+    } else if (!open && el.open) {
+      el.close();
+    }
+  }, [open]);
+
+  const handleRun = async () => {
+    if (!file || !password) {
+      setError('请先选择文件并输入口令');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setMessage('');
+    setProgress(0);
+    try {
+      const raw = new Uint8Array(await file.arrayBuffer());
+      if (mode === 'decrypt') {
+        const res = await decryptVaultBytes(raw, password, setProgress);
+        const safeName = sanitizeFileName(res.meta.fileName || '解密文件');
+        const copy = new Uint8Array(res.plaintext.byteLength);
+        copy.set(res.plaintext);
+        triggerDownload(new Blob([copy.buffer], { type: res.meta.mimeType }), safeName);
+        setMessage(`解密完成并校验通过：${safeName}（${formatBytes(res.plaintext.byteLength)}）`);
+      } else {
+        const safeName = sanitizeFileName(file.name);
+        const out = await encryptVaultBytes(
+          raw,
+          { fileName: safeName, mimeType: file.type || 'application/octet-stream', originalSize: raw.byteLength },
+          password,
+          { onProgress: setProgress }
+        );
+        const copy = new Uint8Array(out.byteLength);
+        copy.set(out);
+        triggerDownload(new Blob([copy.buffer], { type: 'application/octet-stream' }), `${safeName}.lxvault`);
+        setMessage(`已生成端到端加密包：${safeName}.lxvault（全程本地离线完成）`);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '加解密失败，请核对口令与文件完整性');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="vault-drawer-title"
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+    >
+      <div className="modal-header">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <IconLock />
+          <h1 id="vault-drawer-title" style={{ fontSize: 19 }}>
+            本地离线加解密（.lxvault）
+          </h1>
+        </div>
+        <p style={{ margin: '6px 0 0', fontSize: 13, color: 'var(--ink-secondary)' }}>
+          全部运算在当前浏览器本地离线执行，文件与口令绝不上传至任何服务器，与流匣安卓端 100% 互通。
+        </p>
+      </div>
+
+      <div className="modal-body">
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button
+            type="button"
+            className={`btn btn-sm ${mode === 'decrypt' ? 'btn-dark' : 'btn-secondary'}`}
+            onClick={() => {
+              setMode('decrypt');
+              setError('');
+              setMessage('');
+            }}
+          >
+            解密 .lxvault 文件
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${mode === 'encrypt' ? 'btn-dark' : 'btn-secondary'}`}
+            onClick={() => {
+              setMode('encrypt');
+              setError('');
+              setMessage('');
+            }}
+          >
+            加密生成 .lxvault
+          </button>
+        </div>
+
+        <div className="field">
+          <label htmlFor="vault-file-input">
+            {mode === 'decrypt' ? '选择收到的 .lxvault 加密包' : '选择要加密的本地文件'}
+          </label>
+          <input
+            id="vault-file-input"
+            type="file"
+            className="input"
+            onChange={(e) => setFile(e.target.files?.[0] || null)}
+          />
+        </div>
+
+        <div className="field">
+          <label htmlFor="vault-password-input">加密口令</label>
+          <input
+            id="vault-password-input"
+            type="password"
+            className="input"
+            placeholder="请输入双方约定的保护口令"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </div>
+
+        {busy && (
+          <div className="progress-track">
+            <div className="progress-fill" style={{ width: `${Math.round(progress * 100)}%` }} />
+          </div>
+        )}
+        {message && <div className="badge badge-success" style={{ padding: '8px 12px' }}>{message}</div>}
+        {error && <div className="badge badge-danger" style={{ padding: '8px 12px' }}>{error}</div>}
+      </div>
+
+      <div className="modal-footer">
+        <button type="button" className="btn btn-secondary" onClick={onClose}>
+          关闭
+        </button>
+        <button type="button" className="btn btn-primary" disabled={busy} onClick={handleRun}>
+          {busy ? '处理中...' : mode === 'decrypt' ? '开始离线解密' : '开始离线加密'}
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
+function triggerDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
