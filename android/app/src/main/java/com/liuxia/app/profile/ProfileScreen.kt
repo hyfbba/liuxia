@@ -44,6 +44,7 @@ fun ProfileScreen(
     offlineLanUrl: String?,
     lowPowerGlass: Boolean,
     onToggleLowPowerGlass: (Boolean) -> Unit,
+    onTransferServerSaved: () -> Unit,
     contentPadding: PaddingValues,
     modifier: Modifier = Modifier
 ) {
@@ -270,7 +271,8 @@ fun ProfileScreen(
                                 endpointStore.trustBoundary.resolveTransferOrigin(customTransferServer)
                             }
                             endpointStore.setCustomTransferOrigin(customTransferServer)
-                            serverTip = "传输服务器已更新（官方更新源保持锁定）"
+                            onTransferServerSaved()
+                            serverTip = "传输服务器已保存并重新连接（官方更新源保持锁定）"
                         }.onFailure { err ->
                             serverTip = err.message ?: "地址无效"
                         }

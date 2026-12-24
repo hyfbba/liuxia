@@ -1,12 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Public internet origins strictly enforce HTTPS. Android XML does not support CIDR ranges
-         (e.g. 192.168.0.0/16), so self-hosted LAN servers should enable HTTPS (Caddy LAN TLS)
-         or add their explicit LAN host/IP here; app-level ServerTrustBoundary enforces RFC1918 rules. -->
-    <base-config cleartextTrafficPermitted="false" />
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">localhost</domain>
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">10.0.2.2</domain>
-    </domain-config>
+    <!-- Android XML does not support RFC1918 CIDR blocks (e.g. 192.168.0.0/16).
+         Cleartext transport is strictly policed at runtime by LanSafeCleartextInterceptor
+         and ServerTrustBoundary, which block all non-RFC1918 public HTTP/WS requests
+         while permitting local Wi-Fi LAN servers. -->
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

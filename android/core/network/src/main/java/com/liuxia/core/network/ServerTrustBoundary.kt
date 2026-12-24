@@ -1,12 +1,30 @@
 package com.liuxia.core.network
 
+import okhttp3.Interceptor
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URI
 
 data class TransferQrTarget(
     val origin: String,
     val pairCode: String
 )
+
+/**
+ * Runtime OkHttp transport guard enforcing HTTPS/WSS for all public internet hosts while
+ * permitting cleartext HTTP/WS exclusively for loopback and RFC1918 private LAN addresses.
+ */
+class LanSafeCleartextInterceptor : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val req = chain.request()
+        val url = req.url
+        if (!url.isHttps && !ServerTrustBoundary.isCleartextHostAllowed(url.host)) {
+            throw IOException("安全拦截：公网地址仅允许 HTTPS/WSS 加密连接（${url.host}）")
+        }
+        return chain.proceed(req)
+    }
+}
 
 /**
  * Enforces strict origin separation so scanning an external transfer QR code or switching
@@ -56,20 +74,7 @@ class ServerTrustBoundary(
         explicitCustomUpdateOrigin = origin?.takeIf { it.isNotBlank() }?.let(::validateOrigin)
     }
 
-    fun isCleartextAllowed(host: String): Boolean {
-        val h = host.trim().lowercase().removeSurrounding("[", "]")
-        if (h == "localhost" || h == "127.0.0.1" || h == "::1") return true
-        val parts = h.split('.')
-        if (parts.size != 4) return false
-        val octets = parts.map { it.toIntOrNull() ?: return false }
-        if (octets.any { it !in 0..255 }) return false
-        return when {
-            octets[0] == 10 -> true
-            octets[0] == 192 && octets[1] == 168 -> true
-            octets[0] == 172 && octets[1] in 16..31 -> true
-            else -> false
-        }
-    }
+    fun isCleartextAllowed(host: String): Boolean = isCleartextHostAllowed(host)
 
     private fun validateOrigin(raw: String): String {
         val uri = URI(raw.trim())
@@ -85,4 +90,21 @@ class ServerTrustBoundary(
     }
 
     private fun normalizeOrigin(raw: String): String = raw.trim().trimEnd('/')
+
+    companion object {
+        fun isCleartextHostAllowed(host: String): Boolean {
+            val h = host.trim().lowercase().removeSurrounding("[", "]")
+            if (h == "localhost" || h == "127.0.0.1" || h == "::1") return true
+            val parts = h.split('.')
+            if (parts.size != 4) return false
+            val octets = parts.map { it.toIntOrNull() ?: return false }
+            if (octets.any { it !in 0..255 }) return false
+            return when {
+                octets[0] == 10 -> true
+                octets[0] == 192 && octets[1] == 168 -> true
+                octets[0] == 172 && octets[1] in 16..31 -> true
+                else -> false
+            }
+        }
+    }
 }

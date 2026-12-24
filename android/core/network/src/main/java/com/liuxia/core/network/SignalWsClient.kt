@@ -17,6 +17,7 @@ interface SignalListener {
 
 class SignalWsClient {
     private val client = OkHttpClient.Builder()
+        .addInterceptor(LanSafeCleartextInterceptor())
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 

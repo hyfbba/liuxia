@@ -188,6 +188,9 @@ fun LiuxiaAppShell(
                         lowPowerGlass = enabled
                         endpointStore.setLowPowerGlassEnabled(enabled)
                     },
+                    onTransferServerSaved = {
+                        coordinator.connectSignaling()
+                    },
                     contentPadding = contentPadding
                 )
             }

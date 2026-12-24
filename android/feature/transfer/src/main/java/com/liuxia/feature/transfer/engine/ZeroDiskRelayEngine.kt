@@ -1,5 +1,6 @@
 package com.liuxia.feature.transfer.engine
 
+import com.liuxia.core.network.LanSafeCleartextInterceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -15,6 +16,7 @@ class ZeroDiskRelayEngine(
     private val listener: DataTransportListener
 ) {
     private val client = OkHttpClient.Builder()
+        .addInterceptor(LanSafeCleartextInterceptor())
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 

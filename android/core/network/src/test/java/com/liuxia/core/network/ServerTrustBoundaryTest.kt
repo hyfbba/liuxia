@@ -1,9 +1,12 @@
 package com.liuxia.core.network
 
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 class ServerTrustBoundaryTest {
 
@@ -56,5 +59,16 @@ class ServerTrustBoundaryTest {
         assertFalse(scrubbed.contains("13800138000"))
         assertFalse(scrubbed.contains("zhangsan@example.com"))
         assertTrue(scrubbed.contains("IOException"))
+    }
+
+    @Test
+    fun okHttpCleartextInterceptorRejectsPublicHttpBeforeNetworkCall() {
+        val client = OkHttpClient.Builder()
+            .addInterceptor(LanSafeCleartextInterceptor())
+            .build()
+        val req = Request.Builder().url("http://evil.public.example/api/v1/health").build()
+        val thrown = runCatching { client.newCall(req).execute() }.exceptionOrNull()
+        assertTrue("expected IOException security block, got $thrown", thrown is IOException)
+        assertTrue(thrown?.message?.contains("HTTPS") == true)
     }
 }
