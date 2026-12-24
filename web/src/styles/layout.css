@@ -345,7 +345,8 @@
   }
 
   .nav-links,
-  .header-desktop-cta {
+  .header-desktop-cta,
+  .btn.header-desktop-cta {
     display: none;
   }
 

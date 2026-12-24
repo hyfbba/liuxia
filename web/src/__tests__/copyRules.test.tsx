@@ -115,4 +115,19 @@ describe('website visual copy compliance and mandatory UX safeguards', () => {
       expect(content, `${file} contained emoji`).not.toMatch(EMOJI_PATTERN);
     }
   });
+
+  it('prevents mobile header CTA cascade override and vertical badge wrapping', () => {
+    const componentsCss = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/styles/components.css'),
+      'utf8'
+    );
+    const layoutCss = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/styles/layout.css'),
+      'utf8'
+    );
+    const badgeBlock = componentsCss.match(/\.badge\s*\{[^}]+\}/)?.[0] ?? '';
+    expect(badgeBlock).toContain('white-space: nowrap');
+    expect(badgeBlock).toContain('flex-shrink: 0');
+    expect(layoutCss).toMatch(/\.btn\.header-desktop-cta[\s\S]*display:\s*none/);
+  });
 });
