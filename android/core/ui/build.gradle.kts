@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.liuxia.core.ui"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 26
@@ -29,7 +29,7 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons)
     implementation(libs.androidx.compose.ui.tooling.preview)
-    implementation(libs.kyant.backdrop)
+    api(libs.kyant.backdrop)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

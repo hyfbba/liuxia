@@ -16,6 +16,7 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "LiuXia"
+include(":app")
 include(":core:common")
 include(":core:network")
 include(":core:ui")
