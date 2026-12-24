@@ -11,13 +11,17 @@ import (
 
 	"github.com/liuxia/server/internal/auth"
 	"github.com/liuxia/server/internal/config"
+	"github.com/liuxia/server/internal/relay"
+	"github.com/liuxia/server/internal/signaling"
 	"github.com/liuxia/server/internal/store"
 )
 
 type Deps struct {
-	Config config.Config
-	DB     *store.DB
-	Auth   *auth.Manager
+	Config    config.Config
+	DB        *store.DB
+	Auth      *auth.Manager
+	Signaling *signaling.Hub
+	Relay     *relay.Broker
 }
 
 func NewHandler(deps Deps) http.Handler {
@@ -93,6 +97,13 @@ func NewHandler(deps Deps) http.Handler {
 			"username": auth.AdminUserFromContext(r.Context()),
 		})
 	})))
+
+	if deps.Signaling != nil {
+		mux.HandleFunc("GET /api/v1/ws/signal", deps.Signaling.ServeWS)
+	}
+	if deps.Relay != nil {
+		mux.HandleFunc("GET /api/v1/ws/relay/{sessionId}", deps.Relay.ServeWS)
+	}
 
 	if deps.Config.WebDir != "" {
 		mux.Handle("/", spaFileServer(deps.Config.WebDir))

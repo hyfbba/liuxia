@@ -14,6 +14,8 @@ import (
 	"github.com/liuxia/server/internal/auth"
 	"github.com/liuxia/server/internal/config"
 	"github.com/liuxia/server/internal/httpapi"
+	"github.com/liuxia/server/internal/relay"
+	"github.com/liuxia/server/internal/signaling"
 	"github.com/liuxia/server/internal/store"
 )
 
@@ -38,10 +40,15 @@ func main() {
 		log.Printf("首次启动已自动生成管理员账号 [%s] 的随机初始密码（仅显示一次）：%s", cfg.AdminUser, generatedPwd)
 	}
 
+	sigHub := signaling.NewHub(cfg.SignalSalt, cfg.TrustProxy)
+	relayBroker := relay.NewBroker(db, sigHub)
+
 	handler := httpapi.NewHandler(httpapi.Deps{
-		Config: cfg,
-		DB:     db,
-		Auth:   authMgr,
+		Config:    cfg,
+		DB:        db,
+		Auth:      authMgr,
+		Signaling: sigHub,
+		Relay:     relayBroker,
 	})
 
 	srv := &http.Server{
