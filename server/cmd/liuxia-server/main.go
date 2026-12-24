@@ -12,11 +12,15 @@ import (
 	"time"
 
 	"github.com/liuxia/server/internal/auth"
+	"github.com/liuxia/server/internal/cloudcfg"
 	"github.com/liuxia/server/internal/config"
 	"github.com/liuxia/server/internal/httpapi"
 	"github.com/liuxia/server/internal/relay"
+	"github.com/liuxia/server/internal/release"
+	"github.com/liuxia/server/internal/resources"
 	"github.com/liuxia/server/internal/signaling"
 	"github.com/liuxia/server/internal/store"
+	"github.com/liuxia/server/internal/telemetry"
 )
 
 func main() {
@@ -42,6 +46,10 @@ func main() {
 
 	sigHub := signaling.NewHub(cfg.SignalSalt, cfg.TrustProxy)
 	relayBroker := relay.NewBroker(db, sigHub)
+	relSvc := release.NewService(db, filepath.Join(cfg.DataDir, "releases"))
+	resSvc := resources.NewService(db, filepath.Join(cfg.DataDir, "resources"))
+	cfgSvc := cloudcfg.NewService(db)
+	telSvc := telemetry.NewService(db)
 
 	handler := httpapi.NewHandler(httpapi.Deps{
 		Config:    cfg,
@@ -49,6 +57,10 @@ func main() {
 		Auth:      authMgr,
 		Signaling: sigHub,
 		Relay:     relayBroker,
+		Releases:  relSvc,
+		Resources: resSvc,
+		CloudCfg:  cfgSvc,
+		Telemetry: telSvc,
 	})
 
 	srv := &http.Server{
