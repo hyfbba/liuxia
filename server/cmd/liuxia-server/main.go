@@ -29,6 +29,10 @@ func main() {
 		log.Fatalf("load config: %v", err)
 	}
 
+	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "tmp"), 0o750); err == nil {
+		_ = os.Setenv("TMPDIR", filepath.Join(cfg.DataDir, "tmp"))
+	}
+
 	db, err := store.Open(filepath.Join(cfg.DataDir, "liuxia.db"))
 	if err != nil {
 		log.Fatalf("open database: %v", err)

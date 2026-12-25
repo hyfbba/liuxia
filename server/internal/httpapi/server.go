@@ -386,11 +386,16 @@ func NewHandler(deps Deps) http.Handler {
 		})))
 
 		mux.Handle("POST /api/v1/admin/releases", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r.Body = http.MaxBytesReader(w, r.Body, 128<<20) // 128MB cap for official APK upload
+			r.Body = http.MaxBytesReader(w, r.Body, 160<<20) // 160MB cap for official APK upload (incl. universal APK)
 			if err := r.ParseMultipartForm(16 << 20); err != nil {
-				writeError(w, http.StatusBadRequest, "解析安装包上传表单失败")
+				writeError(w, http.StatusBadRequest, "解析安装包上传表单失败："+err.Error())
 				return
 			}
+			defer func() {
+				if r.MultipartForm != nil {
+					_ = r.MultipartForm.RemoveAll()
+				}
+			}()
 			file, _, err := r.FormFile("file")
 			if err != nil {
 				writeError(w, http.StatusBadRequest, "请上传 APK 安装包文件")
@@ -492,11 +497,16 @@ func NewHandler(deps Deps) http.Handler {
 		})))
 
 		mux.Handle("POST /api/v1/admin/resources", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r.Body = http.MaxBytesReader(w, r.Body, 128<<20)
+			r.Body = http.MaxBytesReader(w, r.Body, 160<<20)
 			if err := r.ParseMultipartForm(16 << 20); err != nil {
-				writeError(w, http.StatusBadRequest, "解析资源上传表单失败")
+				writeError(w, http.StatusBadRequest, "解析资源上传表单失败："+err.Error())
 				return
 			}
+			defer func() {
+				if r.MultipartForm != nil {
+					_ = r.MultipartForm.RemoveAll()
+				}
+			}()
 			file, header, err := r.FormFile("file")
 			if err != nil {
 				writeError(w, http.StatusBadRequest, "请上传资源包文件")

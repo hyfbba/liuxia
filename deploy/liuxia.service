@@ -14,6 +14,7 @@ Restart=on-failure
 RestartSec=3
 LimitNOFILE=65535
 NoNewPrivileges=true
+PrivateTmp=true
 ProtectSystem=strict
 ReadWritePaths=/opt/liuxia/data
 
