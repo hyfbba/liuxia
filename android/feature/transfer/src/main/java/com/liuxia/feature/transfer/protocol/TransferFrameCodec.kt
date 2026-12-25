@@ -12,8 +12,8 @@ data class ChunkFrame(
 
 object TransferFrameCodec {
     const val HEADER_BYTES = 12
-    // 64 KB payload hits the Chrome/Android libwebrtc SCTP sweet spot across 4 parallel DataChannels
-    const val DEFAULT_CHUNK_SIZE = 64 * 1024
+    // Exact 65536-byte (64 KB) aligned SCTP frame (65524 payload + 12 header) avoids 12-byte trailing fragment stalls
+    const val DEFAULT_CHUNK_SIZE = 64 * 1024 - HEADER_BYTES
 
     fun hashTransferId(transferId: String): Int {
         var h = 2166136261L

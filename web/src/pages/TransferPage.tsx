@@ -432,6 +432,8 @@ export function TransferPage() {
               <div style={{ display: 'flex', gap: 8, marginBlockStart: 14 }}>
                 <input
                   type="text"
+                  name="liuxia_pair_code"
+                  autoComplete="one-time-code"
                   inputMode="numeric"
                   maxLength={6}
                   className="input mono"
@@ -634,6 +636,8 @@ export function TransferPage() {
               <div style={{ display: 'flex', gap: 10, marginBlockStart: 16 }}>
                 <input
                   type="text"
+                  name="liuxia_clipboard_draft"
+                  autoComplete="off"
                   className="input"
                   placeholder="发送链接、验证码或一段文字到对方设备..."
                   value={draftText}

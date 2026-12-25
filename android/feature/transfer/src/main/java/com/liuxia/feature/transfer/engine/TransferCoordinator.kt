@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -150,8 +151,13 @@ class TransferCoordinator(
     private var relayWsOpen: Boolean = false
     private var pendingRemoteJwk: Pair<String, JSONObject>? = null
     private var pendingRemoteOffer: Pair<String, JSONObject>? = null
+    private val pendingRemoteIce = mutableListOf<Pair<String, JSONObject>>()
+    private val pendingIceLock = Any()
     private var iceTimeoutJob: Job? = null
     private var activeSendJob: Job? = null
+    @Volatile
+    private var rxFrameChannel: Channel<ByteArray>? = null
+    private var rxWriterJob: Job? = null
     @Volatile
     private var welcomeSignal: CompletableDeferred<Unit> = CompletableDeferred()
 
@@ -467,6 +473,15 @@ class TransferCoordinator(
             }
 
             TransferForegroundService.update(context, "流匣正在接收文件", 5)
+            // Dedicated async I/O channel decouples flash writes + SHA-256 from libwebrtc's native network thread
+            val ch = Channel<ByteArray>(capacity = 128)
+            rxFrameChannel = ch
+            rxWriterJob = scope.launch(Dispatchers.IO) {
+                for (raw in ch) {
+                    if (!isActive) break
+                    processBinaryFrame(raw)
+                }
+            }
             sendControlText(TransferProtocol.encodeFileAccept(offer.transferId, acceptedIds))
         }
     }
@@ -597,6 +612,7 @@ class TransferCoordinator(
         relayWsOpen = false
         pendingRemoteJwk = null
         pendingRemoteOffer = null
+        synchronized(pendingIceLock) { pendingRemoteIce.clear() }
         currentSessionId = ""
         currentRelayToken = ""
         rtc?.close()
@@ -705,7 +721,18 @@ class TransferCoordinator(
                 }
             }
             "SDP_ANSWER" -> msg.optJSONObject("payload")?.let { webRtcEngine?.onRemoteAnswer(it) }
-            "ICE_CANDIDATE" -> msg.optJSONObject("payload")?.let { webRtcEngine?.onRemoteIce(it) }
+            "ICE_CANDIDATE" -> msg.optJSONObject("payload")?.let { cand ->
+                val rtc = webRtcEngine
+                if (rtc != null && currentSessionId == msgSid) {
+                    rtc.onRemoteIce(cand)
+                } else {
+                    synchronized(pendingIceLock) {
+                        if (pendingRemoteIce.size < 64) {
+                            pendingRemoteIce.add(msgSid to cand)
+                        }
+                    }
+                }
+            }
             "ECDH_PUBKEY" -> msg.optJSONObject("payload")?.let { onRemoteEcdhKey(msgSid, it) }
             "RELAY_FALLBACK" -> activateRelayFallback(notifyPeer = false)
             "ERROR" -> _uiState.update { it.copy(statusMessage = msg.optString("message", "信令错误")) }
@@ -817,6 +844,12 @@ class TransferCoordinator(
                     rtc.onRemoteOffer(offer)
                 }
             }
+            val queuedIce = synchronized(pendingIceLock) {
+                val matching = pendingRemoteIce.filter { it.first == sessionId }.map { it.second }
+                pendingRemoteIce.removeAll { it.first == sessionId }
+                matching
+            }
+            queuedIce.forEach { rtc.onRemoteIce(it) }
         }.onFailure {
             handleLanFailure()
             return
@@ -824,7 +857,7 @@ class TransferCoordinator(
 
         iceTimeoutJob?.cancel()
         iceTimeoutJob = scope.launch {
-            delay(10_000L)
+            delay(15_000L)
             if (_uiState.value.channelMode == AndroidChannelMode.CONNECTING) {
                 handleLanFailure()
             }
@@ -1118,6 +1151,18 @@ class TransferCoordinator(
     }
 
     private fun handleBinaryFrame(raw: ByteArray) {
+        val ch = rxFrameChannel
+        if (ch != null) {
+            val res = ch.trySend(raw)
+            if (res.isFailure && !res.isClosed) {
+                runCatching { runBlocking { ch.send(raw) } }
+            }
+            return
+        }
+        processBinaryFrame(raw)
+    }
+
+    private fun processBinaryFrame(raw: ByteArray) {
         val frame = runCatching { TransferFrameCodec.decode(raw) }.getOrNull() ?: return
         if (frame.transferHash != rxTransferHash) return
 
@@ -1260,6 +1305,8 @@ class TransferCoordinator(
             )
         }
         if (allDone) {
+            rxFrameChannel?.close()
+            rxFrameChannel = null
             TransferForegroundService.stop(context)
             if (endpointStore.isAutoCleanTempEnabled()) {
                 cleanTransferOwnedTempFiles(keepOfflineShares = _uiState.value.offlineLanUrl != null)
@@ -1268,6 +1315,10 @@ class TransferCoordinator(
     }
 
     private fun closeAllRxStreams() {
+        rxFrameChannel?.close()
+        rxFrameChannel = null
+        rxWriterJob?.cancel()
+        rxWriterJob = null
         synchronized(rxWriteLock) {
             rxStreams.keys.toList().forEach { fid ->
                 runCatching { rxStreams.remove(fid)?.close() }

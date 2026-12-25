@@ -118,11 +118,11 @@ interface PendingReceiveState {
   usedNames: Set<string>;
 }
 
-const ICE_TIMEOUT_MS = 10_000;
-// 4 parallel SCTP DataChannels × 4 MB high-water = 16 MB in-flight Gigabit LAN pipeline
-const EXTRA_DATA_LANE_COUNT = 3;
-const LANE_HIGH_WATER_BYTES = 4 * 1024 * 1024;
-const LANE_LOW_WATER_BYTES = 1 * 1024 * 1024;
+const ICE_TIMEOUT_MS = 15_000;
+// Dedicated bulk SCTP binary lane (separate from control channel) with 2 MB window stays safely below Chrome's 16 MB SCTP cap
+const EXTRA_DATA_LANE_COUNT = 1;
+const LANE_HIGH_WATER_BYTES = 2 * 1024 * 1024;
+const LANE_LOW_WATER_BYTES = 512 * 1024;
 const DISK_READ_BATCH_BYTES = 4 * 1024 * 1024;
 const DISK_WRITE_BATCH_BYTES = 4 * 1024 * 1024;
 const HARDWARE_HASH_MAX_BYTES = 256 * 1024 * 1024;
@@ -620,9 +620,10 @@ export class TransferClient {
     this.emitSessionState(false);
 
     if (typeof RTCPeerConnection !== 'undefined') {
-      // Pure LAN host-only ICE when strictLanOnly is enabled -> avoids NAT/proxy hairpin throttling!
+      // Always include domestic STUN for pure P2P discovery (0 B server relay traffic).
+      // ICE RFC 8445 prioritizes LAN host candidates first, while STUN resolves Chrome mDNS (.local) & NAT hairpinning.
       const pc = new RTCPeerConnection({
-        iceServers: this.strictLanOnly ? [] : DOMESTIC_ICE_SERVERS
+        iceServers: DOMESTIC_ICE_SERVERS
       });
       this.pc = pc;
 
@@ -898,8 +899,8 @@ export class TransferClient {
   }
 
   private getOpenLanes(): RTCDataChannel[] {
-    const open = this.dataLanes.filter((l) => l.readyState === 'open');
-    if (open.length > 0) return open;
+    const bulkOpen = this.dataLanes.filter((l) => l !== this.dc && l.readyState === 'open');
+    if (bulkOpen.length > 0) return bulkOpen;
     if (this.dc && this.dc.readyState === 'open') return [this.dc];
     return [];
   }
@@ -1031,7 +1032,7 @@ export class TransferClient {
           for (const l of lanes) {
             l.addEventListener('bufferedamountlow', finish, { once: true });
           }
-          window.setTimeout(finish, 18);
+          window.setTimeout(finish, 60);
         });
         const freshLanes = this.getOpenLanes();
         if (freshLanes.length === 0) return;
@@ -1131,23 +1132,21 @@ export class TransferClient {
     const entry = this.pendingSendOffers.get(transferId);
     if (!entry) return;
     const tHash = hashTransferId(transferId);
-    const hasNativeSubtle = typeof crypto !== 'undefined' && Boolean(crypto.subtle);
 
     for (const [fileId, file] of entry.files.entries()) {
       if (!acceptedIds.has(fileId) || entry.cancelled) continue;
       const startTime = performance.now();
       let lastUiUpdate = 0;
       const safeName = sanitizeFileName(file.name);
-      const useHardwareHash = hasNativeSubtle && file.size <= HARDWARE_HASH_MAX_BYTES;
-      const hwHashPromise = useHardwareHash ? sha256Hex(file) : null;
-      const streamHasher = useHardwareHash ? null : new StreamingSha256();
+      // Single-pass streaming SHA-256 avoids reading large files twice from disk while sending
+      const streamHasher = new StreamingSha256();
       let offset = 0;
       let chunkIndex = 0;
 
       while (offset < file.size && !entry.cancelled) {
         const batchEnd = Math.min(offset + DISK_READ_BATCH_BYTES, file.size);
         const batchBytes = new Uint8Array(await file.slice(offset, batchEnd).arrayBuffer());
-        streamHasher?.update(batchBytes);
+        streamHasher.update(batchBytes);
 
         let localOff = 0;
         while (localOff < batchBytes.byteLength && !entry.cancelled) {
@@ -1190,7 +1189,7 @@ export class TransferClient {
         break;
       }
 
-      const sha = hwHashPromise ? await hwHashPromise : (streamHasher?.hex() ?? '');
+      const sha = streamHasher.hex();
       await this.sendAppControl({
         type: 'FILE_DONE',
         transferId,

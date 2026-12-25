@@ -1,6 +1,6 @@
 export const CHUNK_HEADER_BYTES = 12;
-// 64 KB payload hits the Chrome/Android libwebrtc SCTP sweet spot across 4 parallel DataChannels
-export const DEFAULT_CHUNK_SIZE = 64 * 1024;
+// Exact 65536-byte (64 KB) aligned SCTP frame (65524 payload + 12 header) avoids 12-byte trailing fragment stalls
+export const DEFAULT_CHUNK_SIZE = 64 * 1024 - CHUNK_HEADER_BYTES;
 
 export interface ChunkFrame {
   transferHash: number;

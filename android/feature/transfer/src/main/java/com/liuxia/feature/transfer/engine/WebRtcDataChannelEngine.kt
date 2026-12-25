@@ -55,18 +55,17 @@ class WebRtcDataChannelEngine(
         ensureFactoryInitialized(context.applicationContext)
         factory = PeerConnectionFactory.builder().createPeerConnectionFactory()
 
-        // Pure host-only ICE on LAN avoids NAT/Clash-TUN hairpin throttling; domestic STUN only when cross-network
-        val iceServers = if (strictLanOnly) {
-            emptyList()
-        } else {
-            listOf(
-                PeerConnection.IceServer.builder("stun:stun.miwifi.com:3478").createIceServer(),
-                PeerConnection.IceServer.builder("stun:stun.qq.com:3478").createIceServer(),
-                PeerConnection.IceServer.builder("stun:stun.chat.bilibili.com:3478").createIceServer()
-            )
-        }
+        // Always include domestic STUN for pure P2P discovery (0 B server relay traffic).
+        // ICE RFC 8445 prioritizes LAN host candidates first, while STUN bridges Chrome mDNS (.local) & router hairpinning.
+        val iceServers = listOf(
+            PeerConnection.IceServer.builder("stun:stun.miwifi.com:3478").createIceServer(),
+            PeerConnection.IceServer.builder("stun:stun.qq.com:3478").createIceServer(),
+            PeerConnection.IceServer.builder("stun:stun.chat.bilibili.com:3478").createIceServer()
+        )
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
         }
 
         peerConnection = factory?.createPeerConnection(
@@ -224,8 +223,10 @@ class WebRtcDataChannelEngine(
 
     private fun openLanes(): List<DataChannel> {
         if (closed.get()) return emptyList()
-        val open = dataLanes.filter { runCatching { it.state() == DataChannel.State.OPEN }.getOrDefault(false) }
-        if (open.isNotEmpty()) return open
+        val bulkOpen = dataLanes.filter {
+            it !== primaryChannel && runCatching { it.state() == DataChannel.State.OPEN }.getOrDefault(false)
+        }
+        if (bulkOpen.isNotEmpty()) return bulkOpen
         val p = primaryChannel
         return if (p != null && runCatching { p.state() == DataChannel.State.OPEN }.getOrDefault(false)) listOf(p) else emptyList()
     }
@@ -366,9 +367,9 @@ class WebRtcDataChannelEngine(
 
     companion object {
         private val factoryInitialized = AtomicBoolean(false)
-        private const val EXTRA_DATA_LANES = 3
-        private const val LANE_HIGH_WATER_BYTES = 4L * 1024L * 1024L
-        private const val LANE_LOW_WATER_BYTES = 1L * 1024L * 1024L
+        private const val EXTRA_DATA_LANES = 1
+        private const val LANE_HIGH_WATER_BYTES = 2L * 1024L * 1024L
+        private const val LANE_LOW_WATER_BYTES = 512L * 1024L
         private val VIRTUAL_PROXY_CANDIDATE_REGEX = Regex("""\b198\.(18|19)\.\d{1,3}\.\d{1,3}\b""")
 
         private fun isVirtualProxyCandidate(sdp: String): Boolean =

@@ -399,8 +399,8 @@ async function uploadAll(list){
     }
 
     companion object {
-        private const val SOCKET_BUF_BYTES = 1024 * 1024
-        private const val STREAM_BUF_BYTES = 512 * 1024
+        private const val SOCKET_BUF_BYTES = 2 * 1024 * 1024
+        private const val STREAM_BUF_BYTES = 1024 * 1024
         private const val CLIENT_TIMEOUT_MS = 30_000
         private const val MAX_WORKERS = 8
 
