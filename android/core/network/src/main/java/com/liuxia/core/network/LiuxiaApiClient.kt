@@ -1,15 +1,24 @@
 package com.liuxia.core.network
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.RandomAccessFile
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 data class ReleaseDto(
     val id: Long,
@@ -43,8 +52,12 @@ data class AnnouncementDto(
     val id: Long,
     val title: String,
     val content: String,
-    val level: String
-)
+    val level: String,
+    val targetVersion: String = "",
+    val updatedAt: String = ""
+) {
+    val signature: String get() = "$id:${updatedAt.ifBlank { "$title|$content" }}"
+}
 
 data class DiagnosticUploadResult(
     val reportId: Long,
@@ -55,13 +68,21 @@ data class DiagnosticUploadResult(
     val suggestedFix: String
 )
 
+data class DownloadProgress(
+    val progress: Float,
+    val downloadedBytes: Long,
+    val totalBytes: Long,
+    val speedBytesPerSec: Long
+)
+
 class LiuxiaApiClient(
     private val trustBoundaryProvider: () -> ServerTrustBoundary
 ) {
     val http: OkHttpClient = OkHttpClient.Builder()
-        .addInterceptor(LanSafeCleartextInterceptor())
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .addNetworkInterceptor(LanSafeCleartextInterceptor())
+        .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
@@ -147,7 +168,7 @@ class LiuxiaApiClient(
                     CloudConfigDto(
                         matchedRules = rules,
                         disableHevcHardware = cfg.optBoolean("disableHevcHardware", false),
-                        maxVideoHeight = if (cfg.has("maxVideoHeight")) cfg.optInt("maxVideoHeight") else null
+                        maxVideoHeight = if (!cfg.isNull("maxVideoHeight")) cfg.optInt("maxVideoHeight").takeIf { it > 0 } else null
                     )
                 }
             }
@@ -157,36 +178,195 @@ class LiuxiaApiClient(
         url: String,
         destFile: File,
         onProgress: (Float) -> Unit
+    ): Result<File> = downloadFileWithStats(url, destFile) { onProgress(it.progress) }
+
+    /**
+     * High-throughput file downloader using 4-way parallel HTTP Range segments when the server
+     * advertises `Accept-Ranges: bytes` (for files >= 2 MB), with automatic single-stream
+     * 512 KB buffered fallback, throttled 80 ms UI progress updates, and guaranteed temp cleanup on error.
+     */
+    suspend fun downloadFileWithStats(
+        url: String,
+        destFile: File,
+        onProgress: (DownloadProgress) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            val req = Request.Builder().url(url).get().build()
-            http.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("下载失败（${resp.code}）")
-                val body = resp.body ?: error("响应体为空")
-                val total = body.contentLength()
-                destFile.parentFile?.mkdirs()
-                val tmp = File(destFile.parentFile, "${destFile.name}.downloading")
-                body.byteStream().use { input ->
-                    tmp.outputStream().use { output ->
-                        val buf = ByteArray(64 * 1024)
-                        var copied = 0L
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                            copied += n
-                            if (total > 0L) onProgress((copied.toFloat() / total).coerceIn(0f, 1f))
+        destFile.parentFile?.mkdirs()
+        val tmp = File(destFile.parentFile, "${destFile.name}.downloading")
+        val result = runCatching {
+            val probe = probeRemoteRangeSupport(url)
+            val completedParallel = if (probe != null && probe.acceptRanges && probe.contentLength >= MIN_PARALLEL_BYTES) {
+                try {
+                    downloadParallelRanges(url, tmp, probe.contentLength, onProgress)
+                    true
+                } catch (ce: CancellationException) {
+                    tmp.delete()
+                    throw ce
+                } catch (_: Throwable) {
+                    tmp.delete()
+                    false
+                }
+            } else {
+                false
+            }
+
+            if (!completedParallel) {
+                downloadSingleStream(url, tmp, onProgress)
+            }
+
+            if (destFile.exists()) destFile.delete()
+            if (!tmp.renameTo(destFile)) {
+                tmp.copyTo(destFile, overwrite = true)
+                tmp.delete()
+            }
+            destFile
+        }
+        if (result.isFailure) {
+            runCatching { tmp.delete() }
+        }
+        result
+    }
+
+    private data class HeadProbe(val contentLength: Long, val acceptRanges: Boolean)
+
+    private fun probeRemoteRangeSupport(url: String): HeadProbe? = runCatching {
+        val req = Request.Builder()
+            .url(url)
+            .head()
+            .header("Accept-Encoding", "identity")
+            .build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val len = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+            val acceptRanges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
+            if (len > 0L) HeadProbe(len, acceptRanges) else null
+        }
+    }.getOrNull()
+
+    private suspend fun downloadParallelRanges(
+        url: String,
+        tmp: File,
+        totalBytes: Long,
+        onProgress: (DownloadProgress) -> Unit
+    ) = coroutineScope {
+        RandomAccessFile(tmp, "rw").use { raf -> raf.setLength(totalBytes) }
+
+        val chunkSize = (totalBytes + PARALLEL_SEGMENTS - 1) / PARALLEL_SEGMENTS
+        val copiedTotal = AtomicLong(0L)
+        val lastEmitMs = AtomicLong(0L)
+        val startedMs = System.currentTimeMillis()
+
+        val jobs = (0 until PARALLEL_SEGMENTS).mapNotNull { idx ->
+            val start = idx * chunkSize
+            if (start >= totalBytes) return@mapNotNull null
+            val end = minOf(totalBytes - 1, start + chunkSize - 1)
+            async(Dispatchers.IO) {
+                val req = Request.Builder()
+                    .url(url)
+                    .get()
+                    .header("Range", "bytes=$start-$end")
+                    .header("Accept-Encoding", "identity")
+                    .build()
+                http.newCall(req).execute().use { resp ->
+                    if (resp.code != 206) error("服务器未返回分段响应（${resp.code}）")
+                    val body = resp.body ?: error("分段响应体为空")
+                    RandomAccessFile(tmp, "rw").use { raf ->
+                        raf.seek(start)
+                        body.byteStream().use { input ->
+                            val buf = ByteArray(IO_READ_BUFFER_BYTES)
+                            var remaining = end - start + 1
+                            while (remaining > 0 && isActive) {
+                                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                                val n = input.read(buf, 0, toRead)
+                                if (n <= 0) break
+                                raf.write(buf, 0, n)
+                                remaining -= n
+                                val done = copiedTotal.addAndGet(n.toLong())
+                                emitThrottledProgress(done, totalBytes, startedMs, lastEmitMs, onProgress)
+                            }
+                            if (remaining != 0L) error("分段下载提前中断")
                         }
                     }
                 }
-                if (destFile.exists()) destFile.delete()
-                if (!tmp.renameTo(destFile)) {
-                    tmp.copyTo(destFile, overwrite = true)
-                    tmp.delete()
-                }
-                destFile
             }
         }
+        jobs.awaitAll()
+        val elapsedMs = maxOf(1L, System.currentTimeMillis() - startedMs)
+        onProgress(
+            DownloadProgress(
+                progress = 1f,
+                downloadedBytes = totalBytes,
+                totalBytes = totalBytes,
+                speedBytesPerSec = (totalBytes * 1000L) / elapsedMs
+            )
+        )
+    }
+
+    private suspend fun downloadSingleStream(
+        url: String,
+        tmp: File,
+        onProgress: (DownloadProgress) -> Unit
+    ) = coroutineScope {
+        val req = Request.Builder()
+            .url(url)
+            .get()
+            .header("Accept-Encoding", "identity")
+            .build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("下载失败（${resp.code}）")
+            val body = resp.body ?: error("响应体为空")
+            val total = body.contentLength()
+            val startedMs = System.currentTimeMillis()
+            val lastEmitMs = AtomicLong(0L)
+            var copied = 0L
+            body.byteStream().use { input ->
+                BufferedOutputStream(tmp.outputStream(), IO_WRITE_BUFFER_BYTES).use { output ->
+                    val buf = ByteArray(IO_READ_BUFFER_BYTES)
+                    while (isActive) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        copied += n
+                        if (total > 0L) {
+                            emitThrottledProgress(copied, total, startedMs, lastEmitMs, onProgress)
+                        }
+                    }
+                    if (!isActive) throw CancellationException("下载已取消")
+                    output.flush()
+                }
+            }
+            val elapsedMs = maxOf(1L, System.currentTimeMillis() - startedMs)
+            val finalTotal = if (total > 0L) total else copied
+            onProgress(
+                DownloadProgress(
+                    progress = 1f,
+                    downloadedBytes = copied,
+                    totalBytes = finalTotal,
+                    speedBytesPerSec = (copied * 1000L) / elapsedMs
+                )
+            )
+        }
+    }
+
+    private fun emitThrottledProgress(
+        done: Long,
+        total: Long,
+        startedMs: Long,
+        lastEmitMs: AtomicLong,
+        onProgress: (DownloadProgress) -> Unit
+    ) {
+        val now = System.currentTimeMillis()
+        val prev = lastEmitMs.get()
+        if (done < total && now - prev < PROGRESS_EMIT_INTERVAL_MS) return
+        if (!lastEmitMs.compareAndSet(prev, now) && done < total) return
+        val elapsedMs = maxOf(50L, now - startedMs)
+        onProgress(
+            DownloadProgress(
+                progress = (done.toFloat() / total).coerceIn(0f, 1f),
+                downloadedBytes = done,
+                totalBytes = total,
+                speedBytesPerSec = (done * 1000L) / elapsedMs
+            )
+        )
     }
 
     suspend fun fetchActiveAnnouncements(): Result<List<AnnouncementDto>> = withContext(Dispatchers.IO) {
@@ -205,7 +385,9 @@ class LiuxiaApiClient(
                                 id = o.getLong("id"),
                                 title = o.optString("title", ""),
                                 content = o.optString("content", ""),
-                                level = o.optString("level", "info")
+                                level = o.optString("level", "info"),
+                                targetVersion = o.optString("targetVersion", ""),
+                                updatedAt = o.optString("updatedAt", o.optString("createdAt", ""))
                             )
                         )
                     }
@@ -239,7 +421,7 @@ class LiuxiaApiClient(
                 put("module", module)
                 put("errorType", errorType)
                 put("severity", severity)
-                put("userNote", userNote.take(800))
+                put("userNote", PiiScrubber.scrubStackTrace(userNote).take(800))
                 put("stackTrace", PiiScrubber.scrubStackTrace(rawStackTrace))
                 put("durationMs", durationMs)
             }.toString()
@@ -270,5 +452,13 @@ class LiuxiaApiClient(
         } else {
             origin.trimEnd('/') + "/" + pathOrUrl.trimStart('/')
         }
+    }
+
+    companion object {
+        private const val PARALLEL_SEGMENTS = 4
+        private const val MIN_PARALLEL_BYTES = 2L * 1024 * 1024
+        private const val IO_READ_BUFFER_BYTES = 256 * 1024
+        private const val IO_WRITE_BUFFER_BYTES = 512 * 1024
+        private const val PROGRESS_EMIT_INTERVAL_MS = 80L
     }
 }

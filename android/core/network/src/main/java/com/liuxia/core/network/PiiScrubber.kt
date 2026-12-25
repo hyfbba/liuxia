@@ -1,7 +1,7 @@
 package com.liuxia.core.network
 
 object PiiScrubber {
-    private val androidStoragePath = Regex("""/(?:storage|sdcard|data/user/\d+|mnt)/[^\s:,'"]+""")
+    private val androidStoragePath = Regex("""/(?:storage|sdcard|data/user/\d+|data/data|mnt)/[^\s:,'"]+""")
     private val windowsPath = Regex("""[A-Za-z]:\\[^\s:,'"]+""")
     private val cnPhone = Regex("""(?<!\d)1[3-9]\d{9}(?!\d)""")
     private val emailRegex = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")

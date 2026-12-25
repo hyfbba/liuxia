@@ -3,8 +3,10 @@ package analytics
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,6 +16,18 @@ import (
 
 	"github.com/liuxia/server/internal/store"
 )
+
+var (
+	ErrNotFound         = errors.New("visit record not found")
+	ErrInvalidClearMode = errors.New("invalid cleanup mode")
+)
+
+type ClearOptions struct {
+	Mode          string `json:"mode"`
+	OlderThanDays int    `json:"olderThanDays"`
+	IP            string `json:"ip"`
+	ClearGeoCache bool   `json:"clearGeoCache"`
+}
 
 type GeoInfo struct {
 	Country  string `json:"country"`
@@ -218,7 +232,7 @@ func (s *Service) GetOverview(ctx context.Context, days int) (Overview, error) {
 		LIMIT 35;`)
 	if err == nil {
 		var totalProvUV int64
-		var temp []ProvinceStat
+		temp := make([]ProvinceStat, 0)
 		for pRows.Next() {
 			var p ProvinceStat
 			if err := pRows.Scan(&p.Province, &p.UniqueVisitors, &p.Events); err == nil {
@@ -297,6 +311,72 @@ func (s *Service) GetOverview(ctx context.Context, days int) (Overview, error) {
 	}
 
 	return ov, nil
+}
+
+func (s *Service) DeleteVisit(ctx context.Context, id int64) error {
+	if s == nil || s.db == nil || id <= 0 {
+		return ErrNotFound
+	}
+	res, err := s.db.SQL().ExecContext(ctx, `DELETE FROM usage_events WHERE id = ?;`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Service) ClearVisits(ctx context.Context, opts ClearOptions) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	mode := strings.TrimSpace(strings.ToLower(opts.Mode))
+	if mode == "" {
+		mode = "all"
+	}
+
+	var res sql.Result
+	var err error
+	switch mode {
+	case "all":
+		res, err = s.db.SQL().ExecContext(ctx, `DELETE FROM usage_events;`)
+	case "older_than":
+		if opts.OlderThanDays <= 0 || opts.OlderThanDays > 3650 {
+			return 0, ErrInvalidClearMode
+		}
+		cutoff := time.Now().UTC().AddDate(0, 0, -opts.OlderThanDays).Format(time.RFC3339)
+		res, err = s.db.SQL().ExecContext(ctx, `DELETE FROM usage_events WHERE created_at < ?;`, cutoff)
+	case "ip":
+		cleanIP := strings.TrimSpace(opts.IP)
+		if cleanIP == "" {
+			return 0, ErrInvalidClearMode
+		}
+		res, err = s.db.SQL().ExecContext(ctx, `DELETE FROM usage_events WHERE ip = ?;`, cleanIP)
+	default:
+		return 0, ErrInvalidClearMode
+	}
+	if err != nil {
+		return 0, err
+	}
+	deleted, _ := res.RowsAffected()
+
+	if opts.ClearGeoCache {
+		if mode == "ip" {
+			cleanIP := strings.TrimSpace(opts.IP)
+			_, _ = s.db.SQL().ExecContext(ctx, `DELETE FROM ip_geo_cache WHERE ip = ?;`, cleanIP)
+			s.mu.Lock()
+			delete(s.memCache, cleanIP)
+			s.mu.Unlock()
+		} else {
+			_, _ = s.db.SQL().ExecContext(ctx, `DELETE FROM ip_geo_cache;`)
+			s.mu.Lock()
+			s.memCache = make(map[string]GeoInfo)
+			s.mu.Unlock()
+		}
+	}
+	return deleted, nil
 }
 
 func (s *Service) lookupCachedGeo(ip string) (GeoInfo, bool) {

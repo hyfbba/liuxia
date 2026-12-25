@@ -285,6 +285,19 @@ export const api = {
     }),
   adminDashboard: () => requestJSON<DashboardData>('/api/v1/admin/dashboard'),
   adminAnalytics: (days = 14) => requestJSON<AnalyticsOverview>(`/api/v1/admin/analytics?days=${days}`),
+  adminDeleteVisit: (id: number) =>
+    requestJSON<{ status: string }>(`/api/v1/admin/analytics/visits/${id}`, { method: 'DELETE' }),
+  adminClearAnalytics: (body: {
+    mode: 'all' | 'older_than' | 'ip';
+    olderThanDays?: number;
+    ip?: string;
+    clearGeoCache?: boolean;
+  }) =>
+    requestJSON<{ status: string; deleted: number }>('/api/v1/admin/analytics/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }),
   adminUpdateRelaySettings: (settings: RelaySettingsInfo) =>
     requestJSON<RelaySettingsInfo>('/api/v1/admin/relay-settings', {
       method: 'PUT',

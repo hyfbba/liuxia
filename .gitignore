@@ -1,6 +1,10 @@
 # Superpowers scratch
 .superpowers/
 
+# Local release packaging artifacts (publish APKs via GitHub Releases, never commit)
+dist-release/
+*.tar.gz
+
 # OS & Editors
 .DS_Store
 Thumbs.db

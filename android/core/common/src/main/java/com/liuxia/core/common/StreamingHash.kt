@@ -21,8 +21,8 @@ object StreamingHash {
         val buf = ByteArray(64 * 1024)
         while (true) {
             val read = input.read(buf)
-            if (read <= 0) break
-            md.update(buf, 0, read)
+            if (read < 0) break
+            if (read > 0) md.update(buf, 0, read)
         }
         return md.digest().toHexString()
     }

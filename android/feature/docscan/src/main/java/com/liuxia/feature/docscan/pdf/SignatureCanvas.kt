@@ -18,6 +18,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,8 +36,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 
 /**
- * Paper-white signature pad that consumes pointer down/move immediately in the Initial pass
- * so parent HorizontalPager / LazyColumn never hijack horizontal handwriting strokes.
+ * Paper-white signature pad that consumes ALL pointer changes immediately in the Initial pass
+ * so parent HorizontalPager / LazyColumn never hijack strokes or palm touch.
  */
 @Composable
 fun SignatureCanvas(
@@ -45,6 +47,9 @@ fun SignatureCanvas(
     onCanvasSizeChanged: (IntSize) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val currentOnStart by rememberUpdatedState(onStrokeStart)
+    val currentOnMove by rememberUpdatedState(onStrokeMove)
+
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -69,19 +74,26 @@ fun SignatureCanvas(
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                         down.consume()
-                        onStrokeStart(down.position)
+                        val w = size.width.toFloat().coerceAtLeast(1f)
+                        val h = size.height.toFloat().coerceAtLeast(1f)
+                        fun clamp(p: Offset) = Offset(p.x.coerceIn(0f, w), p.y.coerceIn(0f, h))
+                        currentOnStart(clamp(down.position))
                         while (true) {
                             val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                            event.changes.forEach { it.consume() }
                             val change = event.changes.firstOrNull { it.id == down.id } ?: break
                             if (!change.pressed) break
-                            change.consume()
-                            onStrokeMove(change.position)
+                            currentOnMove(clamp(change.position))
                         }
                     }
                 }
         ) {
             for (stroke in strokes) {
-                if (stroke.size < 2) continue
+                if (stroke.isEmpty()) continue
+                if (stroke.size == 1) {
+                    drawCircle(color = Color(0xFF141413), radius = 3.2f, center = stroke.first())
+                    continue
+                }
                 val path = Path().apply {
                     moveTo(stroke.first().x, stroke.first().y)
                     for (i in 1 until stroke.size) {
@@ -89,6 +101,7 @@ fun SignatureCanvas(
                         val cur = stroke[i]
                         quadraticTo(prev.x, prev.y, (prev.x + cur.x) / 2f, (prev.y + cur.y) / 2f)
                     }
+                    lineTo(stroke.last().x, stroke.last().y)
                 }
                 drawPath(
                     path = path,
@@ -107,23 +120,35 @@ fun renderSignatureBitmap(
     widthPx: Int = 600,
     heightPx: Int = 240
 ): Bitmap {
-    val bmp = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+    val srcW = sourceWidthPx.coerceAtLeast(1)
+    val srcH = sourceHeightPx.coerceAtLeast(1)
+    // Preserve canvas aspect ratio to avoid squashing or stretching user handwriting
+    val outW = widthPx.coerceAtLeast(64)
+    val outH = (outW * (srcH.toFloat() / srcW.toFloat())).toInt().coerceIn(64, maxOf(heightPx, 480))
+    val scale = outW.toFloat() / srcW.toFloat()
+
+    val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bmp)
-    val scaleX = widthPx.toFloat() / sourceWidthPx.coerceAtLeast(1)
-    val scaleY = heightPx.toFloat() / sourceHeightPx.coerceAtLeast(1)
     val paint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
         color = AndroidColor.rgb(29, 29, 31)
         style = AndroidPaint.Style.STROKE
-        strokeWidth = 7f
+        strokeWidth = (6.5f * scale).coerceIn(4f, 10f)
         strokeCap = AndroidPaint.Cap.ROUND
         strokeJoin = AndroidPaint.Join.ROUND
     }
+    val dotPaint = AndroidPaint(paint).apply { style = AndroidPaint.Style.FILL }
+
     for (stroke in strokes) {
-        if (stroke.size < 2) continue
+        if (stroke.isEmpty()) continue
+        if (stroke.size == 1) {
+            val pt = stroke.first()
+            canvas.drawCircle(pt.x * scale, pt.y * scale, paint.strokeWidth / 2f, dotPaint)
+            continue
+        }
         val path = AndroidPath().apply {
-            moveTo(stroke.first().x * scaleX, stroke.first().y * scaleY)
+            moveTo(stroke.first().x * scale, stroke.first().y * scale)
             for (i in 1 until stroke.size) {
-                lineTo(stroke[i].x * scaleX, stroke[i].y * scaleY)
+                lineTo(stroke[i].x * scale, stroke[i].y * scale)
             }
         }
         canvas.drawPath(path, paint)

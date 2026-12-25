@@ -9,6 +9,8 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,16 +21,20 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Campaign
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.CloudUpload
@@ -46,14 +52,18 @@ import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -61,6 +71,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -71,8 +82,10 @@ import com.liuxia.core.common.CrashLogStore
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.network.AnnouncementDto
 import com.liuxia.core.network.DiagnosticUploadResult
+import com.liuxia.core.network.DownloadProgress
 import com.liuxia.core.network.EndpointStore
 import com.liuxia.core.network.LiuxiaApiClient
+import com.liuxia.core.network.PiiScrubber
 import com.liuxia.core.network.ReleaseDto
 import com.liuxia.core.ui.LiuxiaCardDefaults
 import com.liuxia.core.ui.LiuxiaChoicePill
@@ -90,7 +103,13 @@ import com.liuxia.core.ui.LiuxiaSegmentedTabs
 import com.liuxia.core.ui.LiuxiaStatusPill
 import com.liuxia.core.ui.LiuxiaSwitchRow
 import com.liuxia.core.ui.LiuxiaTextField
+import com.liuxia.core.ui.LiuxiaThemePreset
+import com.liuxia.core.ui.colorToHsl
+import com.liuxia.core.ui.hslToArgb
+import com.liuxia.core.ui.hslToColor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private data class DiagnosticIssueCategory(val module: String, val label: String, val errorType: String)
 
@@ -116,7 +135,11 @@ fun ProfileScreen(
     lowPowerGlass: Boolean,
     hapticsEnabled: Boolean,
     themeMode: String,
+    themePreset: String = "obsidian",
+    customAccentArgb: Int = 0xFF1A5D47.toInt(),
     isVisible: Boolean = true,
+    announcements: List<AnnouncementDto> = emptyList(),
+    onRefreshAnnouncements: () -> Unit = {},
     onToggleStrictLanOnly: (Boolean) -> Unit,
     onUpdateSaveTreeUri: (Uri?) -> Unit,
     onToggleAutoCleanTemp: (Boolean) -> Unit,
@@ -124,6 +147,8 @@ fun ProfileScreen(
     onToggleLowPowerGlass: (Boolean) -> Unit,
     onToggleHaptics: (Boolean) -> Unit,
     onThemeModeChanged: (String) -> Unit,
+    onThemePresetChanged: (String) -> Unit = {},
+    onCustomAccentChanged: (Int) -> Unit = {},
     onTransferServerSaved: () -> Unit,
     onNavigateTab: (Int) -> Unit,
     contentPadding: PaddingValues,
@@ -137,11 +162,10 @@ fun ProfileScreen(
     var showUploadDialog by remember { mutableStateOf(false) }
     var expandedGuideId by remember { mutableStateOf<String?>("guide_transfer") }
     var feedbackBanner by remember { mutableStateOf<String?>(null) }
-    var announcements by remember { mutableStateOf<List<AnnouncementDto>>(emptyList()) }
 
-    var breakdown by remember { mutableStateOf(cacheGovernance.inspectBreakdown()) }
-    var installedPacks by remember { mutableStateOf(cacheGovernance.listOcrPacks()) }
-    var lastCrashLog by remember { mutableStateOf(CrashLogStore.readLastCrash(context)) }
+    var breakdown by remember { mutableStateOf(com.liuxia.core.common.StorageBreakdown(0L, 0L, 0L)) }
+    var installedPacks by remember { mutableStateOf<List<com.liuxia.core.common.InstalledPackEntry>>(emptyList()) }
+    var lastCrashLog by remember { mutableStateOf<String?>(null) }
 
     // Diagnostic log upload state
     var selectedCategory by remember { mutableStateOf(DIAGNOSTIC_CATEGORIES.first()) }
@@ -151,8 +175,9 @@ fun ProfileScreen(
     var uploadError by remember { mutableStateOf<String?>(null) }
 
     var updateInfo by remember { mutableStateOf<ReleaseDto?>(null) }
+    var checkingUpdate by remember { mutableStateOf(false) }
     var updateStatus by remember { mutableStateOf("当前版本 ${BuildConfig.VERSION_NAME} 正式版") }
-    var updateProgress by remember { mutableStateOf<Float?>(null) }
+    var updateProgress by remember { mutableStateOf<DownloadProgress?>(null) }
 
     var telemetryOptIn by remember { mutableStateOf(endpointStore.isTelemetryOptIn()) }
     var autoCheckUpdate by remember { mutableStateOf(endpointStore.isAutoCheckUpdateEnabled()) }
@@ -164,30 +189,41 @@ fun ProfileScreen(
     }
     var customTransferServer by remember { mutableStateOf(endpointStore.getCustomTransferOrigin().orEmpty()) }
     var serverTip by remember { mutableStateOf("") }
+    var serverTipIsError by remember { mutableStateOf(false) }
 
     val safTreeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
-            runCatching {
+            val ok = runCatching {
                 context.contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
+                true
+            }.getOrDefault(false)
+            if (ok) {
+                onUpdateSaveTreeUri(uri)
+                feedbackBanner = "默认接收目录已更新"
+            } else {
+                feedbackBanner = "该目录不支持长期写入授权，已保留原保存目录"
             }
-            onUpdateSaveTreeUri(uri)
-            feedbackBanner = "默认接收目录已更新"
         }
     }
 
-    fun refreshStorage() {
-        breakdown = cacheGovernance.inspectBreakdown()
-        installedPacks = cacheGovernance.listOcrPacks()
+    fun refreshStorageAsync() {
+        scope.launch {
+            val (nextBreakdown, nextPacks) = withContext(Dispatchers.IO) {
+                cacheGovernance.inspectBreakdown() to cacheGovernance.listOcrPacks()
+            }
+            breakdown = nextBreakdown
+            installedPacks = nextPacks
+        }
     }
 
     LaunchedEffect(isVisible) {
         if (isVisible) {
-            refreshStorage()
-            lastCrashLog = CrashLogStore.readLastCrash(context)
-            apiClient.fetchActiveAnnouncements().onSuccess { announcements = it }
+            refreshStorageAsync()
+            lastCrashLog = withContext(Dispatchers.IO) { CrashLogStore.readLastCrash(context) }
+            onRefreshAnnouncements()
         }
     }
 
@@ -218,20 +254,47 @@ fun ProfileScreen(
             )
         }
 
-        // Official Announcements pushed from Admin Console (if any active)
+        // Official Announcements pushed from Admin Console (shows all active notices)
         if (announcements.isNotEmpty()) {
             item {
                 val topNotice = announcements.first()
                 LiuxiaSectionCard(
-                    title = topNotice.title,
+                    title = topNotice.title.ifBlank { "官方公告" },
                     subtitle = topNotice.content,
                     leadingIcon = Icons.Rounded.Campaign,
-                    iconTint = when (topNotice.level) {
-                        "urgent" -> LiuxiaColors.Coral
-                        "warning" -> LiuxiaColors.Amber
-                        else -> LiuxiaColors.Azure
+                    iconTint = when (topNotice.level.lowercase()) {
+                        "urgent" -> MaterialTheme.colorScheme.error
+                        "warning" -> MaterialTheme.colorScheme.tertiary
+                        else -> MaterialTheme.colorScheme.primary
                     }
-                ) {}
+                ) {
+                    if (announcements.size > 1) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            announcements.drop(1).forEach { item ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainer
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        if (item.title.isNotBlank()) {
+                                            Text(item.title, style = MaterialTheme.typography.labelLarge)
+                                        }
+                                        Text(
+                                            item.content,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -282,15 +345,31 @@ fun ProfileScreen(
             }
         }
 
-        // 2. Appearance, Liquid Glass & Delicate Haptics Settings
+        // 2. Designer Theme Presets, Custom Color Studio, Liquid Glass & Haptics
         item {
+            val activePreset = remember(themePreset) { LiuxiaThemePreset.fromKey(themePreset) }
+            val initialHsl = remember { colorToHsl(Color(customAccentArgb)) }
+            var customHue by remember { mutableFloatStateOf(initialHsl.first) }
+            var customSat by remember { mutableFloatStateOf(initialHsl.second.coerceIn(0.18f, 0.78f)) }
+            val quickSwatches = remember {
+                listOf(
+                    0xFF1A5D47.toInt(), // 松烟绿
+                    0xFFB34D29.toInt(), // 赤陶铜
+                    0xFF8F6008.toInt(), // 琥珀金
+                    0xFF9F2436.toInt(), // 朱砂红
+                    0xFF475569.toInt(), // 钛岩灰
+                    0xFF5B3A70.toInt(), // 暮霭紫
+                    0xFF1E5B70.toInt(), // 远山青
+                    0xFF6B4F3B.toInt()  // 胡桃棕
+                )
+            }
+
             LiuxiaSectionCard(
-                title = "外观主题、液态玻璃与触感",
-                subtitle = "自由切换清透浅色与深空夜幕主题，自定义底栏渲染与轻震",
-                leadingIcon = Icons.Rounded.Palette,
-                iconTint = LiuxiaColors.Cyan
+                title = "主题风格、自定义配色与液态玻璃",
+                subtitle = "告别千篇一律的 AI 蓝，6 套质感主题 + 自由色相调色盘实时生效",
+                leadingIcon = Icons.Rounded.Palette
             ) {
-                Text("应用外观模式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("浅色 / 深色模式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 LiuxiaSegmentedTabs(
                     labels = listOf("跟随系统", "清透浅色", "深空夜幕"),
                     selectedIndex = themeIndex,
@@ -304,9 +383,169 @@ fun ProfileScreen(
                     }
                 )
 
+                Text("精选质感主题（点选即刻切换）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(LiuxiaThemePreset.entries) { preset ->
+                        val selected = activePreset == preset
+                        val dotColor = if (preset == LiuxiaThemePreset.CUSTOM) Color(customAccentArgb) else preset.swatchColor
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { onThemePresetChanged(preset.key) },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                            border = androidx.compose.foundation.BorderStroke(
+                                width = if (selected) 1.4.dp else 0.75.dp,
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor)
+                                        .border(1.dp, Color.White.copy(alpha = 0.7f), CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                    Text(
+                                        text = preset.label,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = preset.tagline,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (activePreset == LiuxiaThemePreset.CUSTOM) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = androidx.compose.foundation.BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("自定义主题色工作台", style = MaterialTheme.typography.labelLarge)
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(hslToColor(customHue, customSat, 0.36f))
+                                        .border(1.5.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                                )
+                            }
+
+                            // Quick curated swatches
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                quickSwatches.forEach { argb ->
+                                    Box(
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(argb))
+                                            .border(
+                                                width = if (customAccentArgb == argb) 2.dp else 1.dp,
+                                                color = if (customAccentArgb == argb) MaterialTheme.colorScheme.onSurface else Color.White.copy(alpha = 0.6f),
+                                                shape = CircleShape
+                                            )
+                                            .clickable {
+                                                val (nh, ns, _) = colorToHsl(Color(argb))
+                                                customHue = nh
+                                                customSat = ns.coerceIn(0.18f, 0.78f)
+                                                onCustomAccentChanged(argb)
+                                            }
+                                    )
+                                }
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("色相（Hue）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("${customHue.toInt()}°", style = MaterialTheme.typography.labelMedium)
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(8.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            Brush.horizontalGradient(
+                                                (0..6).map { i -> hslToColor(i * 60f, 0.68f, 0.44f) }
+                                            )
+                                        )
+                                )
+                                Slider(
+                                    value = customHue,
+                                    onValueChange = { customHue = it },
+                                    onValueChangeFinished = {
+                                        onCustomAccentChanged(hslToArgb(customHue, customSat, 0.38f))
+                                    },
+                                    valueRange = 0f..359f,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = MaterialTheme.colorScheme.primary,
+                                        activeTrackColor = MaterialTheme.colorScheme.primary
+                                    )
+                                )
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("高级灰饱和度（自动保持护眼对比度）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("${(customSat * 100).toInt()}%", style = MaterialTheme.typography.labelMedium)
+                                }
+                                Slider(
+                                    value = customSat,
+                                    onValueChange = { customSat = it },
+                                    onValueChangeFinished = {
+                                        onCustomAccentChanged(hslToArgb(customHue, customSat, 0.38f))
+                                    },
+                                    valueRange = 0.18f..0.78f,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = MaterialTheme.colorScheme.primary,
+                                        activeTrackColor = MaterialTheme.colorScheme.primary
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
                 LiuxiaSwitchRow(
                     title = "液态玻璃节能模式",
-                    subtitle = "关闭底部实时光学折射，改用轻盈天青浮雕胶囊底栏（更省电）",
+                    subtitle = "关闭底部实时光学折射，改用轻盈纯色浮雕胶囊底栏（更省电）",
                     checked = lowPowerGlass,
                     onCheckedChange = onToggleLowPowerGlass
                 )
@@ -532,8 +771,10 @@ fun ProfileScreen(
                             }
                             endpointStore.setCustomTransferOrigin(customTransferServer)
                             onTransferServerSaved()
+                            serverTipIsError = false
                             serverTip = "传输服务器已更新并重新连接（官方更新源保持独立锁定）"
                         }.onFailure { err ->
+                            serverTipIsError = true
                             serverTip = err.message ?: "地址格式无效"
                         }
                     },
@@ -541,16 +782,20 @@ fun ProfileScreen(
                 )
 
                 if (serverTip.isNotBlank()) {
-                    Text(serverTip, style = MaterialTheme.typography.labelMedium, color = LiuxiaColors.Azure)
+                    Text(
+                        text = serverTip,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (serverTipIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    )
                 }
             }
         }
 
         // 6. Visual Storage Governance Card ("软件不能越来越大")
         item {
-            LiuxiaSectionCard(
+                LiuxiaSectionCard(
                 title = "存储空间治理",
-                subtitle = "当前可清理缓存占用：${SafeFileNames.formatBytes(breakdown.totalBytes)}（不影响相册/下载正式文件）",
+                subtitle = "当前临时缓存：${SafeFileNames.formatBytes(breakdown.totalBytes)} · 更新包安装后自动清理，接收文件直存系统公共目录不膨胀",
                 leadingIcon = Icons.Rounded.Storage,
                 iconTint = LiuxiaColors.Success
             ) {
@@ -567,7 +812,7 @@ fun ProfileScreen(
                         .background(MaterialTheme.colorScheme.surfaceVariant)
                 ) {
                     if (procRatio > 0.01f) {
-                        Box(modifier = Modifier.weight(procRatio).height(8.dp).background(LiuxiaColors.Azure))
+                        Box(modifier = Modifier.weight(procRatio).height(8.dp).background(MaterialTheme.colorScheme.primary))
                     }
                     if (txRatio > 0.01f) {
                         Box(modifier = Modifier.weight(txRatio).height(8.dp).background(LiuxiaColors.Success))
@@ -599,9 +844,11 @@ fun ProfileScreen(
                                 modifier = Modifier.weight(1f)
                             )
                             TextButton(onClick = {
-                                cacheGovernance.deleteOcrPack(pack.fileName)
-                                refreshStorage()
-                            }) { Text("卸载", color = LiuxiaColors.Danger) }
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { cacheGovernance.deleteOcrPack(pack.fileName) }
+                                    refreshStorageAsync()
+                                }
+                            }) { Text("卸载", color = MaterialTheme.colorScheme.error) }
                         }
                     }
                 }
@@ -611,9 +858,11 @@ fun ProfileScreen(
                         text = "清理临时缓存",
                         icon = Icons.Rounded.CleaningServices,
                         onClick = {
-                            cacheGovernance.cleanTempCache()
-                            refreshStorage()
-                            feedbackBanner = "临时缓存已释放完成"
+                            scope.launch {
+                                withContext(Dispatchers.IO) { cacheGovernance.cleanTempCache() }
+                                refreshStorageAsync()
+                                feedbackBanner = "临时缓存已释放完成"
+                            }
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -621,9 +870,11 @@ fun ProfileScreen(
                         text = "一键彻底瘦身",
                         icon = Icons.Rounded.DeleteSweep,
                         onClick = {
-                            cacheGovernance.cleanAll()
-                            refreshStorage()
-                            feedbackBanner = "已完成全部缓存与语言包瘦身"
+                            scope.launch {
+                                withContext(Dispatchers.IO) { cacheGovernance.cleanAll() }
+                                refreshStorageAsync()
+                                feedbackBanner = "已完成全部缓存与语言包瘦身"
+                            }
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -641,37 +892,53 @@ fun ProfileScreen(
             ) {
                 updateProgress?.let { p ->
                     LinearProgressIndicator(
-                        progress = { p },
-                        color = LiuxiaColors.Azure,
+                        progress = { p.progress },
+                        color = MaterialTheme.colorScheme.primary,
                         trackColor = MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(CircleShape)
                     )
+                    val speedText = if (p.speedBytesPerSec > 0L) {
+                        " · ${SafeFileNames.formatBytes(p.speedBytesPerSec)}/s"
+                    } else {
+                        ""
+                    }
+                    Text(
+                        text = "4 线程加速下载 ${(p.progress * 100).toInt()}%（${SafeFileNames.formatBytes(p.downloadedBytes)} / ${SafeFileNames.formatBytes(p.totalBytes.coerceAtLeast(updateInfo?.fileSize ?: 0L))}$speedText）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     LiuxiaOutlineButton(
-                        text = "检查新版",
+                        text = if (checkingUpdate) "检查中..." else "检查新版",
+                        enabled = updateProgress == null && !checkingUpdate,
                         onClick = {
+                            checkingUpdate = true
                             scope.launch {
-                                updateStatus = "正在连接官方源检查更新..."
-                                val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
-                                apiClient.checkUpdate(
-                                    versionCode = BuildConfig.VERSION_CODE,
-                                    deviceHash = deviceHash,
-                                    model = Build.MODEL,
-                                    sdk = Build.VERSION.SDK_INT,
-                                    abi = primaryAbi
-                                ).onSuccess { rel ->
-                                    updateInfo = rel
-                                    updateStatus = if (rel == null) {
-                                        "当前已是最新版本（${BuildConfig.VERSION_NAME}）"
-                                    } else {
-                                        "发现新版 ${rel.versionName}（${SafeFileNames.formatBytes(rel.fileSize)}）"
+                                try {
+                                    updateStatus = "正在连接官方源检查更新..."
+                                    val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
+                                    apiClient.checkUpdate(
+                                        versionCode = BuildConfig.VERSION_CODE,
+                                        deviceHash = deviceHash,
+                                        model = Build.MODEL,
+                                        sdk = Build.VERSION.SDK_INT,
+                                        abi = primaryAbi
+                                    ).onSuccess { rel ->
+                                        updateInfo = rel
+                                        updateStatus = if (rel == null) {
+                                            "当前已是最新版本（${BuildConfig.VERSION_NAME}）"
+                                        } else {
+                                            "发现新版 ${rel.versionName}（${SafeFileNames.formatBytes(rel.fileSize)}）"
+                                        }
+                                    }.onFailure { err ->
+                                        updateStatus = "检查失败：${err.message}"
                                     }
-                                }.onFailure { err ->
-                                    updateStatus = "检查失败：${err.message}"
+                                } finally {
+                                    checkingUpdate = false
                                 }
                             }
                         },
@@ -680,15 +947,19 @@ fun ProfileScreen(
 
                     if (updateInfo != null) {
                         LiuxiaPrimaryButton(
-                            text = "下载并安装",
+                            text = if (updateProgress != null) "高速下载中..." else "下载并安装",
+                            enabled = updateProgress == null,
                             onClick = {
                                 val rel = updateInfo ?: return@LiuxiaPrimaryButton
                                 scope.launch {
-                                    updateProgress = 0.05f
-                                    updater.downloadVerifyAndInstall(rel) { updateProgress = it }
-                                        .onSuccess { updateStatus = "完整性校验通过，已调起系统安装" }
-                                        .onFailure { updateStatus = it.message ?: "更新失败" }
-                                    updateProgress = null
+                                    updateProgress = DownloadProgress(0.02f, 0L, rel.fileSize, 0L)
+                                    try {
+                                        updater.downloadVerifyAndInstall(rel) { updateProgress = it }
+                                            .onSuccess { updateStatus = "校验通过并已调起安装，升级后安装包将自动清理" }
+                                            .onFailure { updateStatus = it.message ?: "更新失败" }
+                                    } finally {
+                                        updateProgress = null
+                                    }
                                 }
                             },
                             modifier = Modifier.weight(1f)
@@ -716,8 +987,8 @@ fun ProfileScreen(
                     }
                 )
                 LiuxiaKeyValueRow("当前版本号", "${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）")
-                LiuxiaKeyValueRow("服务端文件留存", "0 字节（严禁保存用户文件）", valueColor = LiuxiaColors.Success)
-                LiuxiaKeyValueRow("默认传输通道", "局域网点对点直连 · 0 云端流量", valueColor = LiuxiaColors.Azure)
+                LiuxiaKeyValueRow("服务端文件留存", "0 字节（严禁保存用户文件）", valueColor = MaterialTheme.colorScheme.secondary)
+                LiuxiaKeyValueRow("默认传输通道", "局域网点对点直连 · 0 云端流量", valueColor = MaterialTheme.colorScheme.primary)
             }
         }
     }
@@ -739,7 +1010,12 @@ fun ProfileScreen(
             containerColor = MaterialTheme.colorScheme.surface,
             title = { Text("上传诊断日志（自动脱敏解析）") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(11.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(11.dp)
+                ) {
                     Text(
                         text = if (lastCrashLog != null) {
                             "已自动捕获最近一次异常堆栈与运行轨迹，上传前会自动脱敏路径、手机号与邮箱。"
@@ -762,9 +1038,24 @@ fun ProfileScreen(
 
                     LiuxiaTextField(
                         value = issueNote,
-                        onValueChange = { issueNote = it },
+                        onValueChange = { issueNote = it.take(400) },
                         placeholder = "可选：简要描述您遇到的问题（如“局域网连不上”）",
                         singleLine = false
+                    )
+
+                    LiuxiaOutlineButton(
+                        text = "复制已脱敏本地日志",
+                        onClick = {
+                            scope.launch {
+                                val scrubbed = withContext(Dispatchers.IO) {
+                                    PiiScrubber.scrubStackTrace(CrashLogStore.buildDiagnosticBundle(context))
+                                }
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("流匣诊断日志", scrubbed))
+                                feedbackBanner = "已复制脱敏后的运行诊断日志"
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
                     )
 
                     uploadResult?.let { res ->
@@ -800,25 +1091,15 @@ fun ProfileScreen(
                     }
 
                     uploadError?.let { err ->
-                        Text(err, style = MaterialTheme.typography.labelMedium, color = LiuxiaColors.Danger)
+                        Text(err, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
                     }
                 }
             },
             dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(
-                        onClick = {
-                            val bundle = CrashLogStore.buildDiagnosticBundle(context)
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("流匣诊断日志", bundle))
-                            feedbackBanner = "已复制完整运行诊断日志"
-                        }
-                    ) { Text("复制本地日志") }
-                    TextButton(
-                        enabled = !uploadingLog,
-                        onClick = { showUploadDialog = false }
-                    ) { Text("关闭") }
-                }
+                TextButton(
+                    enabled = !uploadingLog,
+                    onClick = { showUploadDialog = false }
+                ) { Text("关闭") }
             },
             confirmButton = {
                 LiuxiaPrimaryButton(
@@ -829,32 +1110,37 @@ fun ProfileScreen(
                         uploadingLog = true
                         uploadError = null
                         scope.launch {
-                            val bundle = CrashLogStore.buildDiagnosticBundle(context)
-                            val sev = if (lastCrashLog != null && selectedCategory.module == "crash") "fatal"
-                            else if (selectedCategory.module == "feedback") "info" else "error"
-                            apiClient.submitOptInTelemetry(
-                                appVersion = BuildConfig.VERSION_NAME,
-                                versionCode = BuildConfig.VERSION_CODE,
-                                brand = Build.BRAND,
-                                model = Build.MODEL,
-                                sdk = Build.VERSION.SDK_INT,
-                                module = selectedCategory.module,
-                                errorType = selectedCategory.errorType,
-                                rawStackTrace = bundle,
-                                durationMs = 0L,
-                                severity = sev,
-                                userNote = issueNote.trim()
-                            ).onSuccess { res ->
-                                uploadResult = res
-                                feedbackBanner = "诊断日志 #${res.reportId} 已上传并完成智能解析"
-                                if (lastCrashLog != null) {
-                                    CrashLogStore.clear(context)
-                                    lastCrashLog = null
+                            try {
+                                val bundle = withContext(Dispatchers.IO) {
+                                    CrashLogStore.buildDiagnosticBundle(context)
                                 }
-                            }.onFailure { err ->
-                                uploadError = err.message ?: "上传失败，请检查网络连接"
+                                val sev = if (lastCrashLog != null && selectedCategory.module == "crash") "fatal"
+                                else if (selectedCategory.module == "feedback") "info" else "error"
+                                apiClient.submitOptInTelemetry(
+                                    appVersion = BuildConfig.VERSION_NAME,
+                                    versionCode = BuildConfig.VERSION_CODE,
+                                    brand = Build.BRAND,
+                                    model = Build.MODEL,
+                                    sdk = Build.VERSION.SDK_INT,
+                                    module = selectedCategory.module,
+                                    errorType = selectedCategory.errorType,
+                                    rawStackTrace = bundle,
+                                    durationMs = 0L,
+                                    severity = sev,
+                                    userNote = issueNote.trim()
+                                ).onSuccess { res ->
+                                    uploadResult = res
+                                    feedbackBanner = "诊断日志 #${res.reportId} 已上传并完成智能解析"
+                                    if (lastCrashLog != null) {
+                                        withContext(Dispatchers.IO) { CrashLogStore.clear(context) }
+                                        lastCrashLog = null
+                                    }
+                                }.onFailure { err ->
+                                    uploadError = err.message ?: "上传失败，请检查网络连接"
+                                }
+                            } finally {
+                                uploadingLog = false
                             }
-                            uploadingLog = false
                         }
                     }
                 )

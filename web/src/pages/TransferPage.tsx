@@ -32,9 +32,37 @@ declare global {
   }
 }
 
+function detectRealDeviceName(isMobile: boolean): string {
+  if (typeof navigator === 'undefined') return isMobile ? '手机网页端' : '电脑网页端';
+  const ua = navigator.userAgent || '';
+  const os = /Windows/i.test(ua)
+    ? 'Windows'
+    : /Macintosh|Mac OS/i.test(ua)
+      ? 'macOS'
+      : /iPhone|iPad/i.test(ua)
+        ? 'iPhone'
+        : /Android/i.test(ua)
+          ? 'Android'
+          : /Linux/i.test(ua)
+            ? 'Linux'
+            : isMobile
+              ? '手机'
+              : '电脑';
+  const browser = /Edg\//i.test(ua)
+    ? 'Edge'
+    : /Chrome\//i.test(ua) && !/Edg\//i.test(ua)
+      ? 'Chrome'
+      : /Firefox\//i.test(ua)
+        ? 'Firefox'
+        : /Safari\//i.test(ua) && !/Chrome\//i.test(ua)
+          ? 'Safari'
+          : '浏览器';
+  return `${os} · ${browser}`;
+}
+
 export function TransferPage() {
   const isMobile = typeof window !== 'undefined' && window.innerWidth < 860;
-  const [deviceName] = useState(() => (isMobile ? '手机网页端' : '电脑网页端'));
+  const [deviceName] = useState(() => detectRealDeviceName(isMobile));
   const [pairCode, setPairCode] = useState('');
   const [qrSvg, setQrSvg] = useState('');
   const [inputCode, setInputCode] = useState('');
@@ -107,7 +135,15 @@ export function TransferPage() {
     clientRef.current = client;
     client.connect();
 
+    const handleUnload = () => {
+      client.disconnect();
+    };
+    window.addEventListener('beforeunload', handleUnload);
+    window.addEventListener('pagehide', handleUnload);
+
     return () => {
+      window.removeEventListener('beforeunload', handleUnload);
+      window.removeEventListener('pagehide', handleUnload);
       client.disconnect();
       clientRef.current = null;
     };
@@ -235,7 +271,7 @@ export function TransferPage() {
           }}
         >
           <div>
-            <h1 style={{ fontSize: 'clamp(26px, 3.2vw, 36px)', fontWeight: 400 }}>
+            <h1 style={{ fontSize: 'clamp(26px, 3.2vw, 36px)', fontWeight: 600 }}>
               网页跨端互传工作台
             </h1>
             <p style={{ margin: '8px 0 0', color: 'var(--ink-secondary)', fontSize: 15 }}>

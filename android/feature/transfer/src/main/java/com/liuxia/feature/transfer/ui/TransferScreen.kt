@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -68,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.liuxia.core.common.SafeFileNames
+import com.liuxia.core.network.AnnouncementDto
 import com.liuxia.core.ui.LiuxiaCardDefaults
 import com.liuxia.core.ui.LiuxiaColors
 import com.liuxia.core.ui.LiuxiaFeedbackBanner
@@ -90,6 +92,7 @@ fun TransferScreen(
     onConsumePendingShares: () -> Unit,
     onOpenQrScanner: () -> Unit,
     contentPadding: PaddingValues,
+    announcements: List<AnnouncementDto> = emptyList(),
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -102,13 +105,19 @@ fun TransferScreen(
 
     val safTreeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
-            runCatching {
+            val persisted = runCatching {
                 context.contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
+                true
+            }.getOrDefault(false)
+            if (persisted) {
+                coordinator.updateSaveTreeUri(uri)
+                copyFeedback = "默认接收目录已更新"
+            } else {
+                copyFeedback = "该目录不支持长期写入授权，已保留默认保存位置"
             }
-            coordinator.updateSaveTreeUri(uri)
         }
     }
 
@@ -121,6 +130,10 @@ fun TransferScreen(
     }
 
     val mediaPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
+        mediaPermTick++
+    }
+
+    val allFilesAccessLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { _ ->
         mediaPermTick++
     }
 
@@ -137,10 +150,13 @@ fun TransferScreen(
                 add(Manifest.permission.POST_NOTIFICATIONS)
             } else {
                 add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+                    add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                }
             }
         }
         mediaPermissionLauncher.launch(perms.toTypedArray())
-        coordinator.connectSignaling()
+        coordinator.connectSignalingIfNeeded()
     }
 
     LaunchedEffect(state.pendingMediaDeleteIntent) {
@@ -209,6 +225,62 @@ fun TransferScreen(
             )
         }
 
+        // Live Global Announcements pushed from Admin Console (auto-refreshed on resume & foreground)
+        if (announcements.isNotEmpty()) {
+            item {
+                val top = announcements.first()
+                val levelLabel = when (top.level.lowercase()) {
+                    "urgent" -> "紧急通知"
+                    "warning" -> "重要提醒"
+                    else -> "官方公告"
+                }
+                LiuxiaSectionCard(
+                    title = top.title.ifBlank { levelLabel },
+                    subtitle = top.content,
+                    leadingIcon = Icons.Rounded.Campaign,
+                    iconTint = when (top.level.lowercase()) {
+                        "urgent" -> MaterialTheme.colorScheme.error
+                        "warning" -> MaterialTheme.colorScheme.tertiary
+                        else -> MaterialTheme.colorScheme.primary
+                    },
+                    trailing = {
+                        LiuxiaStatusPill(
+                            text = if (announcements.size > 1) "$levelLabel · 共 ${announcements.size} 条" else levelLabel,
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                ) {
+                    if (announcements.size > 1) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            announcements.drop(1).take(3).forEach { extra ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainer
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        if (extra.title.isNotBlank()) {
+                                            Text(extra.title, style = MaterialTheme.typography.labelLarge)
+                                        }
+                                        Text(
+                                            extra.content,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Strict-LAN Failed Opt-In Recovery Card
         if (state.channelMode == AndroidChannelMode.LAN_FAILED) {
             item {
@@ -272,11 +344,15 @@ fun TransferScreen(
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (state.remotePeerName.isNotBlank()) "已连接 · ${state.remotePeerName}" else "本机临时配对码",
+                            text = when {
+                                isConnected && state.remotePeerName.isNotBlank() -> "已连接 · ${state.remotePeerName}"
+                                state.channelMode == AndroidChannelMode.CONNECTING && state.remotePeerName.isNotBlank() -> "正在连接 · ${state.remotePeerName}"
+                                else -> "本机临时配对码"
+                            },
                             color = Color.White.copy(alpha = 0.80f),
                             style = MaterialTheme.typography.labelMedium
                         )
-                        if (state.remotePeerName.isNotBlank()) {
+                        if (isConnected || state.channelMode == AndroidChannelMode.CONNECTING) {
                             Text(
                                 text = state.channelMode.label,
                                 color = Color.White,
@@ -314,9 +390,9 @@ fun TransferScreen(
                         }
                     }
 
-                    if (isConnected) {
+                    if (isConnected || state.channelMode == AndroidChannelMode.CONNECTING || state.channelMode == AndroidChannelMode.LAN_FAILED) {
                         LiuxiaOutlineButton(
-                            text = "断开",
+                            text = if (isConnected) "断开" else "取消",
                             icon = Icons.Rounded.LinkOff,
                             onClick = coordinator::disconnectSession,
                             onDarkSurface = true
@@ -486,7 +562,7 @@ fun TransferScreen(
                 LiuxiaSectionCard(title = "${state.activeLabel}$speedText") {
                     LinearProgressIndicator(
                         progress = { smoothProgress },
-                        color = LiuxiaColors.Sage,
+                        color = MaterialTheme.colorScheme.primary,
                         trackColor = MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -513,7 +589,7 @@ fun TransferScreen(
                                 val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
                                     data = Uri.parse("package:${context.packageName}")
                                 }
-                                context.startActivity(intent)
+                                allFilesAccessLauncher.launch(intent)
                             }
                         }
                     },
@@ -545,8 +621,9 @@ fun TransferScreen(
                         icon = Icons.AutoMirrored.Rounded.Send,
                         enabled = textDraft.isNotBlank() && isConnected,
                         onClick = {
-                            coordinator.sendTextMessage(textDraft)
-                            textDraft = ""
+                            if (coordinator.sendTextMessage(textDraft)) {
+                                textDraft = ""
+                            }
                         }
                     )
                 }

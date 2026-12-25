@@ -12,7 +12,11 @@ import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 interface DataTransportListener {
     fun onChannelOpen()
@@ -28,24 +32,39 @@ class WebRtcDataChannelEngine(
 ) {
     private var factory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
-    private var dataChannel: DataChannel? = null
+    @Volatile
+    private var primaryChannel: DataChannel? = null
+    private val dataLanes = CopyOnWriteArrayList<DataChannel>()
+    private val laneCursor = AtomicInteger(0)
 
-    private val pendingRemoteIce = CopyOnWriteArrayList<IceCandidate>()
-    private val bufferLock = Object()
+    private val pendingRemoteIce = mutableListOf<IceCandidate>()
+    private val iceLock = Any()
+    private val bufferLock = ReentrantLock()
+    private val bufferCondition = bufferLock.newCondition()
+    private val closed = AtomicBoolean(false)
+    private val activeSends = AtomicInteger(0)
     @Volatile
     private var remoteDescriptionSet = false
+    @Volatile
+    private var strictLanHostOnly = true
 
-    fun start(initiator: Boolean) {
+    fun start(initiator: Boolean, strictLanOnly: Boolean = true) {
         close()
+        closed.set(false)
+        strictLanHostOnly = strictLanOnly
         ensureFactoryInitialized(context.applicationContext)
         factory = PeerConnectionFactory.builder().createPeerConnectionFactory()
 
-        // Pure LAN host candidates work immediately; domestic STUN servers help NAT/dual-stack without GFW timeout
-        val iceServers = listOf(
-            PeerConnection.IceServer.builder("stun:stun.miwifi.com:3478").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun.qq.com:3478").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun.chat.bilibili.com:3478").createIceServer()
-        )
+        // Pure host-only ICE on LAN avoids NAT/Clash-TUN hairpin throttling; domestic STUN only when cross-network
+        val iceServers = if (strictLanOnly) {
+            emptyList()
+        } else {
+            listOf(
+                PeerConnection.IceServer.builder("stun:stun.miwifi.com:3478").createIceServer(),
+                PeerConnection.IceServer.builder("stun:stun.qq.com:3478").createIceServer(),
+                PeerConnection.IceServer.builder("stun:stun.chat.bilibili.com:3478").createIceServer()
+            )
+        }
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
         }
@@ -55,14 +74,18 @@ class WebRtcDataChannelEngine(
             object : PeerConnection.Observer {
                 override fun onSignalingChange(state: PeerConnection.SignalingState?) = Unit
                 override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
-                    if (state == PeerConnection.IceConnectionState.FAILED) {
-                        listener.onDisconnected("ICE_FAILED")
+                    if (closed.get()) return
+                    when (state) {
+                        PeerConnection.IceConnectionState.FAILED -> listener.onDisconnected("ICE_FAILED")
+                        PeerConnection.IceConnectionState.CLOSED -> listener.onDisconnected("CLOSED")
+                        else -> Unit
                     }
                 }
                 override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
                 override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) = Unit
                 override fun onIceCandidate(candidate: IceCandidate?) {
                     candidate ?: return
+                    if (strictLanHostOnly && isVirtualProxyCandidate(candidate.sdp)) return
                     val obj = JSONObject().apply {
                         put("candidate", candidate.sdp)
                         put("sdpMid", candidate.sdpMid)
@@ -84,6 +107,9 @@ class WebRtcDataChannelEngine(
         if (initiator) {
             val init = DataChannel.Init().apply { ordered = true }
             peerConnection?.createDataChannel("liuxia-transfer", init)?.let(::attachChannel)
+            for (i in 1..EXTRA_DATA_LANES) {
+                peerConnection?.createDataChannel("liuxia-data-$i", init)?.let(::attachChannel)
+            }
             peerConnection?.createOffer(
                 object : SimpleSdpObserver() {
                     override fun onCreateSuccess(sdp: SessionDescription?) {
@@ -112,14 +138,14 @@ class WebRtcDataChannelEngine(
                     flushPendingIce()
                     peerConnection?.createAnswer(
                         object : SimpleSdpObserver() {
-                            override fun onCreateSuccess(answer: SessionDescription?) {
-                                answer ?: return
-                                peerConnection?.setLocalDescription(SimpleSdpObserver(), answer)
+                            override fun onCreateSuccess(sdp: SessionDescription?) {
+                                sdp ?: return
+                                peerConnection?.setLocalDescription(SimpleSdpObserver(), sdp)
                                 onSendSignal(
                                     "SDP_ANSWER",
                                     JSONObject().apply {
-                                        put("type", answer.type.canonicalForm())
-                                        put("sdp", answer.description)
+                                        put("type", sdp.type.canonicalForm())
+                                        put("sdp", sdp.description)
                                     }
                                 )
                             }
@@ -146,87 +172,185 @@ class WebRtcDataChannelEngine(
     }
 
     fun onRemoteIce(payload: JSONObject) {
-        val cand = IceCandidate(
-            payload.optString("sdpMid", ""),
+        if (closed.get()) return
+        val sdp = payload.optString("candidate", "")
+        if (sdp.isBlank()) return
+        if (strictLanHostOnly && isVirtualProxyCandidate(sdp)) return
+        val candidate = IceCandidate(
+            payload.optString("sdpMid", "0"),
             payload.optInt("sdpMLineIndex", 0),
-            payload.getString("candidate")
+            sdp
         )
-        if (!remoteDescriptionSet || peerConnection == null) {
-            pendingRemoteIce.add(cand)
-        } else {
-            runCatching { peerConnection?.addIceCandidate(cand) }
+        val pcToAdd: PeerConnection? = synchronized(iceLock) {
+            if (!remoteDescriptionSet || peerConnection == null) {
+                pendingRemoteIce.add(candidate)
+                null
+            } else {
+                peerConnection
+            }
+        }
+        if (pcToAdd != null && !closed.get()) {
+            runCatching { pcToAdd.addIceCandidate(candidate) }
         }
     }
 
     private fun flushPendingIce() {
-        val pc = peerConnection ?: return
-        val snapshot = pendingRemoteIce.toList()
-        pendingRemoteIce.clear()
+        val snapshot: List<IceCandidate>
+        val pc: PeerConnection?
+        synchronized(iceLock) {
+            pc = peerConnection
+            snapshot = pendingRemoteIce.toList()
+            pendingRemoteIce.clear()
+        }
+        if (pc == null || closed.get()) return
         snapshot.forEach { c -> runCatching { pc.addIceCandidate(c) } }
     }
 
     fun sendText(text: String): Boolean {
-        val dc = dataChannel ?: return false
-        if (dc.state() != DataChannel.State.OPEN) return false
-        val buf = ByteBuffer.wrap(text.toByteArray(Charsets.UTF_8))
-        return dc.send(DataChannel.Buffer(buf, false))
+        if (closed.get()) return false
+        activeSends.incrementAndGet()
+        return try {
+            if (closed.get()) return false
+            val dc = primaryChannel ?: return false
+            if (dc.state() != DataChannel.State.OPEN) return false
+            val buf = ByteBuffer.wrap(text.toByteArray(Charsets.UTF_8))
+            dc.send(DataChannel.Buffer(buf, false))
+        } catch (_: Throwable) {
+            false
+        } finally {
+            activeSends.decrementAndGet()
+        }
+    }
+
+    private fun openLanes(): List<DataChannel> {
+        if (closed.get()) return emptyList()
+        val open = dataLanes.filter { runCatching { it.state() == DataChannel.State.OPEN }.getOrDefault(false) }
+        if (open.isNotEmpty()) return open
+        val p = primaryChannel
+        return if (p != null && runCatching { p.state() == DataChannel.State.OPEN }.getOrDefault(false)) listOf(p) else emptyList()
+    }
+
+    private fun pickLeastBufferedLane(lanes: List<DataChannel>): DataChannel {
+        if (lanes.size == 1) return lanes[0]
+        val start = laneCursor.getAndIncrement() and 0x7FFFFFFF
+        var best = lanes[start % lanes.size]
+        var bestBuf = runCatching { best.bufferedAmount() }.getOrDefault(Long.MAX_VALUE)
+        for (i in 1 until lanes.size) {
+            val c = lanes[(start + i) % lanes.size]
+            val b = runCatching { c.bufferedAmount() }.getOrDefault(Long.MAX_VALUE)
+            if (b < bestBuf) {
+                best = c
+                bestBuf = b
+            }
+        }
+        return best
     }
 
     fun sendBinary(bytes: ByteArray): Boolean {
-        val dc = dataChannel ?: return false
-        if (dc.state() != DataChannel.State.OPEN) return false
-        // Event-driven 8 MB high-water backpressure saturates Gigabit Wi-Fi without Thread.sleep stalls
-        if (dc.bufferedAmount() > HIGH_WATER_BYTES) {
-            synchronized(bufferLock) {
-                while (dc.state() == DataChannel.State.OPEN && dc.bufferedAmount() > LOW_WATER_BYTES) {
-                    bufferLock.wait(8)
+        if (closed.get()) return false
+        activeSends.incrementAndGet()
+        return try {
+            var lanes = openLanes()
+            if (lanes.isEmpty()) return false
+
+            var chosen = pickLeastBufferedLane(lanes)
+            val highWater = runCatching { chosen.bufferedAmount() > LANE_HIGH_WATER_BYTES }.getOrDefault(true)
+            if (highWater) {
+                val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+                bufferLock.withLock {
+                    while (!closed.get()) {
+                        lanes = openLanes()
+                        if (lanes.isEmpty()) return false
+                        chosen = pickLeastBufferedLane(lanes)
+                        val curBuf = runCatching { chosen.bufferedAmount() }.getOrDefault(Long.MAX_VALUE)
+                        if (curBuf <= LANE_LOW_WATER_BYTES) break
+                        if (System.nanoTime() >= deadlineNs || Thread.currentThread().isInterrupted) return false
+                        bufferCondition.await(6, TimeUnit.MILLISECONDS)
+                    }
                 }
             }
+            if (closed.get() || chosen.state() != DataChannel.State.OPEN) return false
+            chosen.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true))
+        } catch (_: Throwable) {
+            false
+        } finally {
+            activeSends.decrementAndGet()
         }
-        if (dc.state() != DataChannel.State.OPEN) return false
-        return dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true))
     }
 
     fun close() {
-        remoteDescriptionSet = false
-        pendingRemoteIce.clear()
-        synchronized(bufferLock) { bufferLock.notifyAll() }
-        runCatching { dataChannel?.close() }
-        runCatching { dataChannel?.dispose() }
-        runCatching { peerConnection?.close() }
-        runCatching { peerConnection?.dispose() }
-        runCatching { factory?.dispose() }
-        dataChannel = null
+        closed.set(true)
+        synchronized(iceLock) {
+            remoteDescriptionSet = false
+            pendingRemoteIce.clear()
+        }
+        val lanesSnapshot = dataLanes.toList()
+        dataLanes.clear()
+        primaryChannel = null
+        bufferLock.withLock { bufferCondition.signalAll() }
+
+        // Wait briefly for any in-flight sendBinary/sendText to exit before disposing native libwebrtc objects
+        val waitUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(400)
+        while (activeSends.get() > 0 && System.nanoTime() < waitUntil) {
+            runCatching { Thread.sleep(2) }
+        }
+
+        lanesSnapshot.forEach { lane ->
+            runCatching { lane.unregisterObserver() }
+            runCatching { lane.close() }
+            runCatching { lane.dispose() }
+        }
+        val pc = peerConnection
+        val f = factory
         peerConnection = null
         factory = null
+        runCatching { pc?.close() }
+        runCatching { pc?.dispose() }
+        runCatching { f?.dispose() }
     }
 
     private fun attachChannel(channel: DataChannel) {
-        dataChannel = channel
+        val label = channel.label().orEmpty()
+        val isPrimary = label == "liuxia-transfer" || (primaryChannel == null && !label.startsWith("liuxia-data-"))
+        if (isPrimary) {
+            primaryChannel = channel
+        }
+        if (!dataLanes.contains(channel)) {
+            dataLanes.add(channel)
+        }
         channel.registerObserver(
             object : DataChannel.Observer {
                 override fun onBufferedAmountChange(previousAmount: Long) {
-                    if (channel.bufferedAmount() <= LOW_WATER_BYTES) {
-                        synchronized(bufferLock) { bufferLock.notifyAll() }
+                    if (closed.get()) return
+                    if (runCatching { channel.bufferedAmount() <= LANE_LOW_WATER_BYTES }.getOrDefault(true)) {
+                        bufferLock.withLock { bufferCondition.signalAll() }
                     }
                 }
                 override fun onStateChange() {
-                    when (channel.state()) {
-                        DataChannel.State.OPEN -> listener.onChannelOpen()
+                    if (closed.get()) return
+                    when (runCatching { channel.state() }.getOrNull()) {
+                        DataChannel.State.OPEN -> {
+                            if (isPrimary) runCatching { listener.onChannelOpen() }
+                            bufferLock.withLock { bufferCondition.signalAll() }
+                        }
                         DataChannel.State.CLOSED -> {
-                            synchronized(bufferLock) { bufferLock.notifyAll() }
-                            listener.onDisconnected("CLOSED")
+                            dataLanes.remove(channel)
+                            bufferLock.withLock { bufferCondition.signalAll() }
+                            if (isPrimary) runCatching { listener.onDisconnected("CLOSED") }
                         }
                         else -> Unit
                     }
                 }
                 override fun onMessage(buffer: DataChannel.Buffer) {
-                    val data = ByteArray(buffer.data.remaining())
-                    buffer.data.get(data)
-                    if (buffer.binary) {
-                        listener.onBinaryFrame(data)
-                    } else {
-                        listener.onTextFrame(String(data, Charsets.UTF_8))
+                    if (closed.get()) return
+                    runCatching {
+                        val data = ByteArray(buffer.data.remaining())
+                        buffer.data.get(data)
+                        if (buffer.binary) {
+                            listener.onBinaryFrame(data)
+                        } else {
+                            listener.onTextFrame(String(data, Charsets.UTF_8))
+                        }
                     }
                 }
             }
@@ -241,16 +365,21 @@ class WebRtcDataChannelEngine(
     }
 
     companion object {
-        private const val HIGH_WATER_BYTES = 8L * 1024L * 1024L
-        private const val LOW_WATER_BYTES = 2L * 1024L * 1024L
         private val factoryInitialized = AtomicBoolean(false)
+        private const val EXTRA_DATA_LANES = 3
+        private const val LANE_HIGH_WATER_BYTES = 4L * 1024L * 1024L
+        private const val LANE_LOW_WATER_BYTES = 1L * 1024L * 1024L
+        private val VIRTUAL_PROXY_CANDIDATE_REGEX = Regex("""\b198\.(18|19)\.\d{1,3}\.\d{1,3}\b""")
+
+        private fun isVirtualProxyCandidate(sdp: String): Boolean =
+            VIRTUAL_PROXY_CANDIDATE_REGEX.containsMatchIn(sdp)
 
         private fun ensureFactoryInitialized(appContext: Context) {
             if (factoryInitialized.compareAndSet(false, true)) {
-                PeerConnectionFactory.initialize(
-                    PeerConnectionFactory.InitializationOptions.builder(appContext)
-                        .createInitializationOptions()
-                )
+                val opts = PeerConnectionFactory.InitializationOptions.builder(appContext)
+                    .setEnableInternalTracer(false)
+                    .createInitializationOptions()
+                PeerConnectionFactory.initialize(opts)
             }
         }
     }

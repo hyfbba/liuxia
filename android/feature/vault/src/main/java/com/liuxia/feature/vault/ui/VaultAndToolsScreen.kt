@@ -104,6 +104,7 @@ fun VaultAndToolsScreen(
     var showVaultPassword by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("端到端离线加密封包与网页互传工作台完全互通") }
     var lastOutput by remember { mutableStateOf<File?>(null) }
+    var batchOutputs by remember { mutableStateOf<List<File>>(emptyList()) }
     var shaDigest by remember { mutableStateOf("") }
     var md5Digest by remember { mutableStateOf("") }
     var qrInput by remember { mutableStateOf("") }
@@ -126,11 +127,12 @@ fun VaultAndToolsScreen(
             statusText = "正在流式加密封包..."
             runCatching {
                 withContext(Dispatchers.IO) {
+                    workDir.mkdirs()
                     val (name, size) = queryNameAndSize(context, uri)
-                    val dest = File(workDir, "${SafeFileNames.sanitize(name)}.lxvault")
+                    val tempOut = File(workDir, "enc_${System.currentTimeMillis()}.tmp")
                     try {
                         context.contentResolver.openInputStream(uri)?.use { input ->
-                            dest.outputStream().buffered().use { output ->
+                            tempOut.outputStream().buffered().use { output ->
                                 LxVaultCrypto.encrypt(
                                     input = input,
                                     output = output,
@@ -139,17 +141,25 @@ fun VaultAndToolsScreen(
                                 )
                             }
                         } ?: error("无法读取选中文件")
+                        val existing = workDir.listFiles()?.map { it.name }?.toSet().orEmpty()
+                        val uniqueName = SafeFileNames.resolveUnique("${SafeFileNames.sanitize(name)}.lxvault", existing)
+                        val dest = File(workDir, uniqueName)
+                        if (!tempOut.renameTo(dest)) {
+                            tempOut.copyTo(dest, overwrite = true)
+                            tempOut.delete()
+                        }
                         dest
                     } catch (t: Throwable) {
-                        dest.delete()
+                        tempOut.delete()
                         throw t
                     }
                 }
             }.onSuccess { out ->
+                batchOutputs = emptyList()
                 lastOutput = out
                 statusText = "已生成流匣加密包：${out.name}（${SafeFileNames.formatBytes(out.length())}）"
             }.onFailure { err ->
-                statusText = "加密失败：${err.message}"
+                statusText = "加密失败：${err.message ?: "请重试"}"
             }
         }
     }
@@ -164,6 +174,7 @@ fun VaultAndToolsScreen(
             statusText = "正在核验完整性并流式解密..."
             runCatching {
                 withContext(Dispatchers.IO) {
+                    workDir.mkdirs()
                     val tempOut = File(workDir, "decrypt_${System.currentTimeMillis()}.tmp")
                     try {
                         val meta = context.contentResolver.openInputStream(uri)?.use { input ->
@@ -185,10 +196,11 @@ fun VaultAndToolsScreen(
                     }
                 }
             }.onSuccess { file ->
+                batchOutputs = emptyList()
                 lastOutput = file
                 statusText = "解密成功并校验通过：${file.name}"
             }.onFailure { err ->
-                statusText = "解密失败（已自动清理残片）：${err.message}"
+                statusText = "解密失败（已自动清理残片）：${err.message ?: "口令错误或文件已损坏"}"
             }
         }
     }
@@ -199,16 +211,24 @@ fun VaultAndToolsScreen(
             statusText = "正在安全解压压缩包（内置恶意路径与炸弹拦截）..."
             runCatching {
                 withContext(Dispatchers.IO) {
-                    val outDir = File(workDir, "unzip_${System.currentTimeMillis()}")
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        SafeZipManager.unzipSafely(input, outDir)
-                    } ?: error("无法读取压缩包")
+                    workDir.mkdirs()
+                    val tmpZip = File(workDir, "src_${System.currentTimeMillis()}.zip")
+                    try {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            tmpZip.outputStream().buffered().use { it.write(input.readBytes()) }
+                        } ?: error("无法读取压缩包")
+                        val outDir = File(workDir, "unzip_${System.currentTimeMillis()}")
+                        SafeZipManager.unzipFileSafely(tmpZip, outDir)
+                    } finally {
+                        runCatching { tmpZip.delete() }
+                    }
                 }
             }.onSuccess { files ->
+                batchOutputs = files
                 lastOutput = files.firstOrNull()
                 statusText = "安全解压完成，共释放 ${files.size} 个文件"
             }.onFailure { err ->
-                statusText = "安全拦截：${err.message}"
+                statusText = "安全拦截：${err.message ?: "压缩包格式不受支持"}"
             }
         }
     }
@@ -216,21 +236,36 @@ fun VaultAndToolsScreen(
     val zipPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
-            val zipOut = withContext(Dispatchers.IO) {
-                val temps = uris.mapIndexedNotNull { idx, u ->
-                    val (name, _) = queryNameAndSize(context, u)
-                    val f = File(workDir, "${idx}_${SafeFileNames.sanitize(name)}")
-                    context.contentResolver.openInputStream(u)?.use { i -> f.outputStream().use { i.copyTo(it) } }
-                        ?: return@mapIndexedNotNull null
-                    f
+            statusText = "正在安全打包 ${uris.size} 个文件..."
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    workDir.mkdirs()
+                    val stagingDir = File(workDir, "zip_stage_${System.currentTimeMillis()}").apply { mkdirs() }
+                    try {
+                        val usedNames = mutableSetOf<String>()
+                        val temps = uris.mapNotNull { u ->
+                            val (name, _) = queryNameAndSize(context, u)
+                            val unique = SafeFileNames.resolveUnique(name, usedNames)
+                            usedNames.add(unique)
+                            val f = File(stagingDir, unique)
+                            context.contentResolver.openInputStream(u)?.use { i ->
+                                f.outputStream().buffered().use { i.copyTo(it, 64 * 1024) }
+                            } ?: return@mapNotNull null
+                            f
+                        }
+                        val out = File(workDir, "流匣打包_${System.currentTimeMillis()}.zip")
+                        SafeZipManager.zipFiles(temps, out)
+                    } finally {
+                        runCatching { stagingDir.deleteRecursively() }
+                    }
                 }
-                val out = File(workDir, "流匣打包_${System.currentTimeMillis()}.zip")
-                SafeZipManager.zipFiles(temps, out)
-                temps.forEach { it.delete() }
-                out
+            }.onSuccess { zipOut ->
+                batchOutputs = emptyList()
+                lastOutput = zipOut
+                statusText = "压缩打包完成：${zipOut.name}（${SafeFileNames.formatBytes(zipOut.length())}）"
+            }.onFailure { err ->
+                statusText = "打包失败：${err.message ?: "无法读取所选文件"}"
             }
-            lastOutput = zipOut
-            statusText = "压缩打包完成：${zipOut.name}（${SafeFileNames.formatBytes(zipOut.length())}）"
         }
     }
 
@@ -238,28 +273,49 @@ fun VaultAndToolsScreen(
         uri ?: return@rememberLauncherForActivityResult
         scope.launch {
             statusText = "正在流式计算大文件校验指纹..."
-            val (sha, md5) = withContext(Dispatchers.IO) {
-                val shaHex = context.contentResolver.openInputStream(uri)?.use { StreamingHash.sha256Hex(it) }.orEmpty()
-                val md5Hex = context.contentResolver.openInputStream(uri)?.use { StreamingHash.digestHex(it, "MD5") }.orEmpty()
-                shaHex to md5Hex
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val shaMd = java.security.MessageDigest.getInstance("SHA-256")
+                    val md5Md = java.security.MessageDigest.getInstance("MD5")
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        val buf = ByteArray(128 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            if (n > 0) {
+                                shaMd.update(buf, 0, n)
+                                md5Md.update(buf, 0, n)
+                            }
+                        }
+                    } ?: error("无法读取选中文件")
+                    val shaHex = shaMd.digest().joinToString("") { "%02x".format(it) }
+                    val md5Hex = md5Md.digest().joinToString("") { "%02x".format(it) }
+                    shaHex to md5Hex
+                }
+            }.onSuccess { (sha, md5) ->
+                shaDigest = sha
+                md5Digest = md5
+                statusText = "文件指纹计算完成，可一键复制核对"
+            }.onFailure { err ->
+                statusText = "计算指纹失败：${err.message ?: "无法读取文件"}"
             }
-            shaDigest = sha
-            md5Digest = md5
-            statusText = "文件指纹计算完成，可一键复制核对"
         }
     }
 
     val qrDecodePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         scope.launch {
-            val text = withContext(Dispatchers.IO) {
-                val bmp = decodeSampledBitmap(context, uri, maxSide = 1600) ?: return@withContext null
-                try {
-                    QrToolEngine.decodeFromBitmap(bmp).getOrNull()
-                } finally {
-                    bmp.recycle()
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val bmp = decodeSampledBitmap(context, uri, maxSide = 1600) ?: return@withContext null
+                    try {
+                        QrToolEngine.decodeFromBitmap(bmp).getOrNull()
+                    } finally {
+                        bmp.recycle()
+                    }
                 }
             }
+            val text = result.getOrNull()
             if (text != null) {
                 if (text.trim().startsWith("{") && text.contains("\"code\"")) {
                     onTransferQrScanned(text)
@@ -268,7 +324,7 @@ fun VaultAndToolsScreen(
                     statusText = "已从图片识别出二维码内容"
                 }
             } else {
-                statusText = "未在选中图片中识别到有效二维码"
+                statusText = result.exceptionOrNull()?.message?.let { "读取图片失败：$it" } ?: "未在选中图片中识别到有效二维码"
             }
         }
     }
@@ -351,24 +407,40 @@ fun VaultAndToolsScreen(
         }
 
         // Latest Output Card (Save Locally without transfer + Send to PC + Share)
-        lastOutput?.let { out ->
+        lastOutput?.takeIf { it.exists() }?.let { out ->
             item {
+                val multiFiles = batchOutputs.filter { it.exists() }
                 LiuxiaSectionCard(
-                    title = "处理结果已就绪",
-                    subtitle = "${out.name} · ${SafeFileNames.formatBytes(out.length())}"
+                    title = if (multiFiles.size > 1) "安全解压已就绪（共 ${multiFiles.size} 个文件）" else "处理结果已就绪",
+                    subtitle = if (multiFiles.size > 1) {
+                        "首文件：${out.name} 等 ${multiFiles.size} 项"
+                    } else {
+                        "${out.name} · ${SafeFileNames.formatBytes(out.length())}"
+                    }
                 ) {
                     LiuxiaPrimaryButton(
-                        text = "不传输，直接保存到本地目录",
+                        text = if (multiFiles.size > 1) "不传输，保存全部 ${multiFiles.size} 个文件到本地" else "不传输，直接保存到本地目录",
                         icon = Icons.Rounded.SaveAlt,
                         onClick = {
                             scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    LocalMediaSaver.saveToPublicStorage(context, out)
+                                val targets = if (multiFiles.size > 1) multiFiles else listOf(out)
+                                var okCount = 0
+                                var lastPath = ""
+                                var lastErr: String? = null
+                                withContext(Dispatchers.IO) {
+                                    targets.forEach { file ->
+                                        LocalMediaSaver.saveToPublicStorage(context, file)
+                                            .onSuccess { saved ->
+                                                okCount++
+                                                lastPath = saved.displayPath
+                                            }
+                                            .onFailure { err -> lastErr = err.message }
+                                    }
                                 }
-                                res.onSuccess { saved ->
-                                    statusText = "已永久保存到本地：${saved.displayPath}"
-                                }.onFailure { err ->
-                                    statusText = "保存本地失败：${err.message}"
+                                statusText = if (okCount == targets.size) {
+                                    if (okCount > 1) "已永久保存全部 $okCount 个文件到系统下载 / 流匣" else "已永久保存到本地：$lastPath"
+                                } else {
+                                    "已保存 $okCount/${targets.size} 个文件（${lastErr ?: "部分写入失败"}）"
                                 }
                             }
                         },
@@ -379,15 +451,30 @@ fun VaultAndToolsScreen(
                             text = "传给电脑",
                             icon = Icons.AutoMirrored.Rounded.Send,
                             onClick = {
-                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", out)
-                                onSendToComputer(listOf(uri))
+                                val targets = (if (multiFiles.size > 1) multiFiles else listOf(out)).filter { it.exists() }
+                                if (targets.isEmpty()) {
+                                    lastOutput = null
+                                    statusText = "临时结果文件已被清理，请重新生成"
+                                } else {
+                                    val uris = targets.mapNotNull { f ->
+                                        runCatching { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f) }.getOrNull()
+                                    }
+                                    if (uris.isNotEmpty()) onSendToComputer(uris)
+                                }
                             },
                             modifier = Modifier.weight(1f)
                         )
                         LiuxiaOutlineButton(
                             text = "系统分享",
                             icon = Icons.Rounded.Share,
-                            onClick = { shareVaultFile(context, out) },
+                            onClick = {
+                                if (!out.exists()) {
+                                    lastOutput = null
+                                    statusText = "临时结果文件已被清理，请重新生成"
+                                } else if (!shareVaultFile(context, out)) {
+                                    statusText = "调用系统分享失败，请先保存到本地目录"
+                                }
+                            },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -489,9 +576,20 @@ fun VaultAndToolsScreen(
                         text = "生成二维码",
                         enabled = qrInput.isNotBlank(),
                         onClick = {
-                            if (qrInput.isNotBlank()) {
-                                qrPreview = QrToolEngine.generateQrBitmap(qrInput.trim())
-                                statusText = "离线二维码已生成"
+                            val clean = qrInput.trim()
+                            if (clean.isNotEmpty()) {
+                                scope.launch {
+                                    runCatching {
+                                        withContext(Dispatchers.Default) {
+                                            QrToolEngine.generateQrBitmap(clean)
+                                        }
+                                    }.onSuccess { bmp ->
+                                        qrPreview = bmp
+                                        statusText = "离线二维码已生成"
+                                    }.onFailure { err ->
+                                        statusText = "生成二维码失败：${err.message ?: "内容超出容量上限"}"
+                                    }
+                                }
                             }
                         },
                         modifier = Modifier.weight(1f)
@@ -545,18 +643,32 @@ fun VaultAndToolsScreen(
 private suspend fun saveBitmapToGallery(context: Context, bmp: Bitmap, fileName: String): Boolean =
     withContext(Dispatchers.IO) {
         runCatching {
+            val resolver = context.contentResolver
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/png")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/流匣")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
             }
-            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 ?: return@runCatching false
-            context.contentResolver.openOutputStream(uri)?.use { out ->
-                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-            } ?: false
+            val ok = try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                } ?: false
+            } catch (t: Throwable) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw t
+            }
+            if (ok && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+            } else if (!ok) {
+                runCatching { resolver.delete(uri, null, null) }
+            }
+            ok
         }.getOrDefault(false)
     }
 
@@ -585,14 +697,16 @@ private fun queryNameAndSize(context: Context, uri: Uri): Pair<String, Long> {
     return name to size
 }
 
-private fun shareVaultFile(context: Context, file: File) {
-    runCatching {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "*/*"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(intent, "分享文件"))
+private fun shareVaultFile(context: Context, file: File): Boolean = runCatching {
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = LocalMediaSaver.inferMimeType(file.name)
+        putExtra(Intent.EXTRA_STREAM, uri)
+        clipData = ClipData.newRawUri(file.name, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-}
+    val chooser = Intent.createChooser(intent, "分享文件")
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    context.startActivity(chooser)
+    true
+}.getOrDefault(false)

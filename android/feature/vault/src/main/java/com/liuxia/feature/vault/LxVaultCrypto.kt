@@ -10,6 +10,7 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -31,6 +32,7 @@ object LxVaultCrypto {
     private const val VERSION: Byte = 1
     private const val PBKDF2_ITERATIONS = 200_000
     const val DEFAULT_CHUNK_SIZE = 64 * 1024
+    private const val MAX_CHUNK_SIZE = 16 * 1024 * 1024
     private val META_AAD = "LXV1:META".toByteArray(Charsets.US_ASCII)
 
     fun encrypt(
@@ -100,21 +102,29 @@ object LxVaultCrypto {
         require(password.isNotEmpty()) { "解密口令不能为空" }
         val dis = DataInputStream(input)
         val magic = ByteArray(4)
-        dis.readFully(magic)
+        readFullyOrThrow(dis, magic)
         require(magic.contentEquals(MAGIC)) { "文件格式不匹配，不是流匣加密包（.lxvault）" }
 
-        val version = dis.readByte()
+        val version = try {
+            dis.readByte()
+        } catch (e: EOFException) {
+            throw SecurityException("加密包数据不完整（疑似被截断）", e)
+        }
         require(version == VERSION) { "不支持的加密包版本：$version" }
 
-        val salt = ByteArray(16).also { dis.readFully(it) }
-        val baseNonce = ByteArray(12).also { dis.readFully(it) }
-        val chunkSize = dis.readInt()
-        val metaLen = dis.readInt()
-        require(chunkSize >= 16 && metaLen in 16..(1024 * 1024)) { "加密包元信息长度异常" }
+        val salt = ByteArray(16).also { readFullyOrThrow(dis, it) }
+        val baseNonce = ByteArray(12).also { readFullyOrThrow(dis, it) }
+        val chunkSize = readIntOrThrow(dis)
+        val metaLen = readIntOrThrow(dis)
+        require(chunkSize in 16..MAX_CHUNK_SIZE && metaLen in 16..(1024 * 1024)) { "加密包元信息长度异常" }
 
         val key = deriveAesKey(password, salt)
-        val encMeta = ByteArray(metaLen).also { dis.readFully(it) }
-        val plainMeta = aesGcmDecrypt(key, deriveChunkNonce(baseNonce, 0), META_AAD, encMeta)
+        val encMeta = ByteArray(metaLen).also { readFullyOrThrow(dis, it) }
+        val plainMeta = try {
+            aesGcmDecrypt(key, deriveChunkNonce(baseNonce, 0), META_AAD, encMeta)
+        } catch (e: AEADBadTagException) {
+            throw SecurityException("解密口令错误或加密包头已被篡改", e)
+        }
         val metaJson = JSONObject(String(plainMeta, Charsets.UTF_8))
         val meta = LxVaultMeta(
             fileName = metaJson.getString("fileName"),
@@ -126,25 +136,35 @@ object LxVaultCrypto {
         require(currentLen > 0) { "加密包缺少数据块" }
         var chunkIndex = 0
         var writtenTotal = 0L
+        var sawFinalChunk = false
 
         while (currentLen > 0) {
             require(currentLen <= chunkSize + 64) { "分块密文长度越界" }
-            val cipherChunk = ByteArray(currentLen).also { dis.readFully(it) }
+            val cipherChunk = ByteArray(currentLen).also { readFullyOrThrow(dis, it) }
             val nextLen = readIntOrThrow(dis)
+            require(nextLen >= 0) { "加密包分块长度非法" }
             val isFinal = nextLen == 0
 
-            val plain = aesGcmDecrypt(
-                key,
-                deriveChunkNonce(baseNonce, chunkIndex + 1),
-                makeChunkAad(chunkIndex, isFinal),
-                cipherChunk
-            )
+            val plain = try {
+                aesGcmDecrypt(
+                    key,
+                    deriveChunkNonce(baseNonce, chunkIndex + 1),
+                    makeChunkAad(chunkIndex, isFinal),
+                    cipherChunk
+                )
+            } catch (e: AEADBadTagException) {
+                throw SecurityException("数据完整性校验失败：密文已被篡改或截断", e)
+            }
             output.write(plain)
             writtenTotal += plain.size
+            if (isFinal) sawFinalChunk = true
             chunkIndex++
             currentLen = nextLen
         }
 
+        if (currentLen != 0 || !sawFinalChunk) {
+            throw SecurityException("加密包缺少合法结束标记")
+        }
         // Ensure no unexpected trailing bytes after 0x00000000 end marker
         if (dis.read() != -1) {
             throw SecurityException("加密包尾部存在多余字节")
@@ -191,6 +211,14 @@ object LxVaultCrypto {
         } catch (t: Throwable) {
             dest.delete()
             throw t
+        }
+    }
+
+    private fun readFullyOrThrow(dis: DataInputStream, dst: ByteArray) {
+        try {
+            dis.readFully(dst)
+        } catch (e: EOFException) {
+            throw SecurityException("加密包数据不完整（疑似被截断）", e)
         }
     }
 

@@ -2,8 +2,10 @@ package analytics
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/liuxia/server/internal/store"
 )
@@ -54,5 +56,62 @@ func TestAnalyticsRecordingAndProvinceNormalization(t *testing.T) {
 	}
 	if len(ov.RecentVisits) != 4 {
 		t.Fatalf("expected 4 recent visits, got %d", len(ov.RecentVisits))
+	}
+
+	// Single visit delete
+	targetID := ov.RecentVisits[0].ID
+	if err := svc.DeleteVisit(context.Background(), targetID); err != nil {
+		t.Fatalf("DeleteVisit: %v", err)
+	}
+	if err := svc.DeleteVisit(context.Background(), targetID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound deleting same id twice, got %v", err)
+	}
+
+	// Delete by IP
+	deletedByIP, err := svc.ClearVisits(context.Background(), ClearOptions{Mode: "ip", IP: "113.108.1.1"})
+	if err != nil {
+		t.Fatalf("ClearVisits ip: %v", err)
+	}
+	if deletedByIP != 2 {
+		t.Fatalf("expected 2 deleted for 113.108.1.1, got %d", deletedByIP)
+	}
+
+	// Delete older_than
+	oldTS := time.Now().UTC().AddDate(0, 0, -20).Format(time.RFC3339)
+	_, _ = db.SQL().Exec(`INSERT INTO usage_events (visitor_hash, ip, country, province, city, isp, event_type, client_type, app_version, path, created_at) VALUES ('oldv', '8.8.8.8', '美国', '未知地区', '', '', 'web_visit', 'desktop', '', '/', ?);`, oldTS)
+	deletedOld, err := svc.ClearVisits(context.Background(), ClearOptions{Mode: "older_than", OlderThanDays: 7})
+	if err != nil {
+		t.Fatalf("ClearVisits older_than: %v", err)
+	}
+	if deletedOld != 1 {
+		t.Fatalf("expected 1 old visit deleted, got %d", deletedOld)
+	}
+
+	// Clear all + geo cache
+	deletedAll, err := svc.ClearVisits(context.Background(), ClearOptions{Mode: "all", ClearGeoCache: true})
+	if err != nil {
+		t.Fatalf("ClearVisits all: %v", err)
+	}
+	if deletedAll != 1 {
+		t.Fatalf("expected 1 remaining visit deleted, got %d", deletedAll)
+	}
+
+	afterOv, err := svc.GetOverview(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("get overview after clear: %v", err)
+	}
+	if afterOv.Summary.TotalEvents != 0 || afterOv.Summary.TotalUniqueUsers != 0 || len(afterOv.RecentVisits) != 0 {
+		t.Fatalf("expected empty analytics after clear all, got %+v", afterOv.Summary)
+	}
+	if afterOv.ProvinceStats == nil {
+		t.Fatalf("expected non-nil empty ProvinceStats slice")
+	}
+
+	// Invalid clear mode should error
+	if _, err := svc.ClearVisits(context.Background(), ClearOptions{Mode: "older_than", OlderThanDays: 0}); !errors.Is(err, ErrInvalidClearMode) {
+		t.Fatalf("expected ErrInvalidClearMode for 0 days, got %v", err)
+	}
+	if _, err := svc.ClearVisits(context.Background(), ClearOptions{Mode: "ip", IP: "   "}); !errors.Is(err, ErrInvalidClearMode) {
+		t.Fatalf("expected ErrInvalidClearMode for blank IP, got %v", err)
 	}
 }

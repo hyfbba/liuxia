@@ -135,31 +135,36 @@ fun LiuxiaPageHeader(
 }
 
 /**
- * Vibrant Telegram / iOS Settings squircle icon badge (crisp solid gradient tint + pure white glyph).
+ * Crisp architectural hairline icon tile (zero toy rainbow gradient squircles).
  */
 @Composable
 fun LiuxiaIconBadge(
     icon: ImageVector,
-    tint: Color,
+    tint: Color = Color.Unspecified,
     modifier: Modifier = Modifier,
     sizeDp: Int = 36
 ) {
-    val bgBrush = remember(tint) {
-        Brush.linearGradient(
-            listOf(tint, tint.copy(alpha = 0.82f))
-        )
+    val resolvedGlyphTint = if (tint == Color.Unspecified || tint == LiuxiaColors.Azure || tint == LiuxiaColors.Indigo || tint == LiuxiaColors.Cyan || tint == LiuxiaColors.Violet) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        tint
     }
     Box(
         modifier = modifier
             .size(sizeDp.dp)
-            .clip(RoundedCornerShape((sizeDp * 0.30f).dp))
-            .background(bgBrush),
+            .clip(RoundedCornerShape((sizeDp * 0.28f).dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .border(
+                width = 0.75.dp,
+                color = MaterialTheme.colorScheme.outline,
+                shape = RoundedCornerShape((sizeDp * 0.28f).dp)
+            ),
         contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = Color.White,
+            tint = resolvedGlyphTint,
             modifier = Modifier.size((sizeDp * 0.52f).dp)
         )
     }
@@ -207,7 +212,8 @@ fun LiuxiaFeedbackBanner(
 }
 
 /**
- * Luminous Telegram / iOS Flagship Gradient Hero Card with optional live radar ripple animation.
+ * Anodized Architectural Hero Card driven dynamically by the active `LiuxiaThemePalette`
+ * (zero loud AI-blue/rainbow gradients). Supports optional subtle radar ripple while discovering LAN peers.
  */
 @Composable
 fun LiuxiaHeroCard(
@@ -217,33 +223,12 @@ fun LiuxiaHeroCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val isDark = LocalLiuxiaDarkTheme.current
-    val gradientColors = remember(isDark, tone) {
-        when (tone) {
-            LiuxiaHeroTone.OCEAN -> if (isDark) {
-                listOf(Color(0xFF14355C), Color(0xFF1A4B82), Color(0xFF2064AD))
-            } else {
-                listOf(Color(0xFF1672F0), Color(0xFF2491FF), Color(0xFF39AEFF))
-            }
-            LiuxiaHeroTone.INDIGO -> if (isDark) {
-                listOf(Color(0xFF1E2A5C), Color(0xFF2A3D82), Color(0xFF3651A8))
-            } else {
-                listOf(Color(0xFF3B5BDB), Color(0xFF4C6EF5), Color(0xFF5C7CFA))
-            }
-            LiuxiaHeroTone.CYAN -> if (isDark) {
-                listOf(Color(0xFF103747), Color(0xFF145066), Color(0xFF196885))
-            } else {
-                listOf(Color(0xFF0E7490), Color(0xFF0891B2), Color(0xFF06B6D4))
-            }
-            LiuxiaHeroTone.VIOLET -> if (isDark) {
-                listOf(Color(0xFF2B1F5E), Color(0xFF3C2B85), Color(0xFF4F3AAD))
-            } else {
-                listOf(Color(0xFF5A45F5), Color(0xFF725BFF), Color(0xFF8B74FF))
-            }
-            LiuxiaHeroTone.EMERALD -> if (isDark) {
-                listOf(Color(0xFF0E3D31), Color(0xFF135946), Color(0xFF18735B))
-            } else {
-                listOf(Color(0xFF059669), Color(0xFF10B981), Color(0xFF22C59B))
-            }
+    val palette = LocalLiuxiaPalette.current
+    val gradientColors = remember(palette, tone) {
+        if (tone == LiuxiaHeroTone.EMERALD) {
+            palette.connectedHeroGradient
+        } else {
+            palette.heroGradient
         }
     }
     val bgBrush = remember(gradientColors) { Brush.linearGradient(gradientColors) }
@@ -253,16 +238,16 @@ fun LiuxiaHeroCard(
         modifier = modifier
             .fillMaxWidth()
             .shadow(
-                elevation = if (isDark) 16.dp else 18.dp,
+                elevation = if (isDark) 14.dp else 16.dp,
                 shape = LiuxiaCardDefaults.CardShape,
-                ambientColor = glowColor.copy(alpha = if (isDark) 0.35f else 0.24f),
-                spotColor = glowColor.copy(alpha = if (isDark) 0.42f else 0.30f)
+                ambientColor = glowColor.copy(alpha = if (isDark) 0.36f else 0.18f),
+                spotColor = glowColor.copy(alpha = if (isDark) 0.44f else 0.24f)
             )
             .clip(LiuxiaCardDefaults.CardShape)
             .background(bgBrush)
             .border(
                 width = 1.dp,
-                color = Color.White.copy(alpha = if (isDark) 0.16f else 0.28f),
+                color = Color.White.copy(alpha = if (isDark) 0.14f else 0.18f),
                 shape = LiuxiaCardDefaults.CardShape
             )
             .animateContentSize(spring(dampingRatio = 0.72f, stiffness = 440f))
@@ -530,8 +515,9 @@ fun LiuxiaPrimaryButton(
         animationSpec = spring(dampingRatio = 0.58f, stiffness = 540f),
         label = "tg_primary_btn_scale"
     )
+    val palette = LocalLiuxiaPalette.current
     val container = if (onDarkSurface) Color.White else MaterialTheme.colorScheme.primary
-    val content = if (onDarkSurface) Color(0xFF0A5AC8) else MaterialTheme.colorScheme.onPrimary
+    val content = if (onDarkSurface) palette.heroPrimaryButtonText else MaterialTheme.colorScheme.onPrimary
 
     Button(
         onClick = onClick,
@@ -624,8 +610,8 @@ fun LiuxiaSegmentedTabs(
     val hapticsEnabled = LocalLiuxiaHapticsEnabled.current
     val density = LocalDensity.current
     val trackColor = MaterialTheme.colorScheme.surfaceVariant
-    val thumbColor = if (isDark) Color(0xFF283A4E) else Color.White
-    val thumbBorder = if (isDark) Color(0xFF40A7E3).copy(alpha = 0.25f) else Color(0xFF0F172A).copy(alpha = 0.05f)
+    val thumbColor = if (isDark) MaterialTheme.colorScheme.surfaceContainer else Color.White
+    val thumbBorder = if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.06f)
 
     BoxWithConstraints(
         modifier = modifier
@@ -887,7 +873,7 @@ fun LiuxiaSwitchRow(
                     onCheckedChange(next)
                 },
                 colors = SwitchDefaults.colors(
-                    checkedThumbColor = Color.White,
+                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
                     checkedTrackColor = MaterialTheme.colorScheme.primary,
                     uncheckedThumbColor = Color.White,
                     uncheckedTrackColor = MaterialTheme.colorScheme.outlineVariant,
@@ -990,15 +976,29 @@ fun LiuxiaKeyValueRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 13.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = valueColor)
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = valueColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
                 trailing?.invoke(this)
             }
         }

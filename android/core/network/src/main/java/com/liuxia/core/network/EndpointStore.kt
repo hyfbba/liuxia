@@ -58,6 +58,19 @@ class EndpointStore(context: Context, private val defaultOfficialOrigin: String)
         prefs.edit().putString(KEY_THEME_MODE, valid).apply()
     }
 
+    fun getThemePreset(): String = prefs.getString(KEY_THEME_PRESET, "obsidian") ?: "obsidian"
+
+    fun setThemePreset(preset: String) {
+        val valid = if (preset in VALID_THEME_PRESETS) preset else "obsidian"
+        prefs.edit().putString(KEY_THEME_PRESET, valid).apply()
+    }
+
+    fun getCustomAccentArgb(): Int = prefs.getInt(KEY_CUSTOM_ACCENT_ARGB, DEFAULT_CUSTOM_ACCENT_ARGB)
+
+    fun setCustomAccentArgb(argb: Int) {
+        prefs.edit().putInt(KEY_CUSTOM_ACCENT_ARGB, argb).apply()
+    }
+
     fun isHapticsEnabled(): Boolean = prefs.getBoolean(KEY_HAPTICS_ENABLED, true)
 
     fun setHapticsEnabled(enabled: Boolean) {
@@ -100,6 +113,12 @@ class EndpointStore(context: Context, private val defaultOfficialOrigin: String)
         prefs.edit().putBoolean(KEY_DELETE_SOURCE_AFTER_SEND, enabled).apply()
     }
 
+    fun getLastDismissedAnnouncementSig(): String = prefs.getString(KEY_DISMISSED_ANNOUNCEMENT_SIG, "").orEmpty()
+
+    fun setLastDismissedAnnouncementSig(sig: String) {
+        prefs.edit().putString(KEY_DISMISSED_ANNOUNCEMENT_SIG, sig).apply()
+    }
+
     companion object {
         private const val KEY_DEVICE_HASH = "anon_device_hash"
         private const val KEY_TELEMETRY_OPT_IN = "telemetry_opt_in"
@@ -107,6 +126,12 @@ class EndpointStore(context: Context, private val defaultOfficialOrigin: String)
         private const val KEY_LOW_POWER_GLASS = "low_power_glass"
         private const val KEY_STRICT_LAN_ONLY = "strict_lan_only"
         private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_THEME_PRESET = "theme_preset"
+        private const val KEY_CUSTOM_ACCENT_ARGB = "custom_accent_argb"
+        private const val DEFAULT_CUSTOM_ACCENT_ARGB = 0xFF1A5D47.toInt()
+        private val VALID_THEME_PRESETS = setOf(
+            "obsidian", "pine", "terracotta", "bronze", "slate", "vermilion", "custom"
+        )
         private const val KEY_HAPTICS_ENABLED = "haptics_enabled"
         private const val KEY_DEVICE_NAME = "custom_device_name"
         private const val KEY_CUSTOM_TRANSFER_ORIGIN = "custom_transfer_origin"
@@ -114,5 +139,6 @@ class EndpointStore(context: Context, private val defaultOfficialOrigin: String)
         private const val KEY_SAVE_TREE_URI = "save_tree_uri"
         private const val KEY_AUTO_CLEAN_TEMP = "auto_clean_temp"
         private const val KEY_DELETE_SOURCE_AFTER_SEND = "delete_source_after_send"
+        private const val KEY_DISMISSED_ANNOUNCEMENT_SIG = "dismissed_announcement_sig"
     }
 }

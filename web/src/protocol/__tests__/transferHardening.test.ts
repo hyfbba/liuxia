@@ -205,4 +205,58 @@ describe('TransferClient receive safety: unique filename, serial queue, and corr
     expect(states[states.length - 1]).toEqual({ channelMode: 'lan_failed', serverRelayBytes: 0 });
     expect(errors.some((e) => e.includes('严格阻止消耗服务器流量'))).toBe(true);
   });
+
+  it('reassembles out-of-order 4-lane chunks and defers FILE_DONE until all totalChunks arrive', async () => {
+    const received: ReceivedFileRecord[] = [];
+    const client = new TransferClient('多通道测试', 'desktop', {
+      onFileReceived: (rec) => received.push(rec)
+    });
+    const internal = client as unknown as {
+      sendAppControl: (obj: Record<string, unknown>) => Promise<void>;
+      enqueueIncomingBinary: (raw: Uint8Array) => Promise<void>;
+      enqueueIncomingControl: (msg: Record<string, unknown>) => Promise<void>;
+    };
+    internal.sendAppControl = async () => {};
+
+    const c0 = new TextEncoder().encode('CHUNK-0-FIRST-PART|');
+    const c1 = new TextEncoder().encode('CHUNK-1-SECOND-PART|');
+    const c2 = new TextEncoder().encode('CHUNK-2-THIRD-PART');
+    const full = new Uint8Array(c0.byteLength + c1.byteLength + c2.byteLength);
+    full.set(c0, 0);
+    full.set(c1, c0.byteLength);
+    full.set(c2, c0.byteLength + c1.byteLength);
+    const fullSha = await sha256Hex(full);
+
+    await client.acceptOffer(
+      {
+        transferId: 'tx_multilane',
+        senderName: 'Redmi',
+        totalSize: full.byteLength,
+        items: [{ fileId: 1, name: 'parallel.bin', size: full.byteLength, mime: 'application/octet-stream' }]
+      },
+      null
+    );
+
+    const tHash = hashTransferId('tx_multilane');
+    // Deliver chunk 2 first, then FILE_DONE early, then chunk 0, then chunk 1
+    await internal.enqueueIncomingBinary(encodeChunkFrame(tHash, 1, 2, c2));
+    await internal.enqueueIncomingControl({
+      type: 'FILE_DONE',
+      transferId: 'tx_multilane',
+      fileId: 1,
+      sha256: fullSha,
+      totalChunks: 3
+    });
+    expect(received.length).toBe(0);
+
+    await internal.enqueueIncomingBinary(encodeChunkFrame(tHash, 1, 0, c0));
+    expect(received.length).toBe(0);
+
+    await internal.enqueueIncomingBinary(encodeChunkFrame(tHash, 1, 1, c1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(received.length).toBe(1);
+    expect(received[0].verified).toBe(true);
+    expect(received[0].sha256).toBe(fullSha);
+    expect(received[0].size).toBe(full.byteLength);
+  });
 });

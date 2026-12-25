@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -37,7 +39,6 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.liuxia.core.common.CacheGovernance
 import com.liuxia.core.ui.LiuxiaCardDefaults
-import com.liuxia.core.ui.LiuxiaColors
 import com.liuxia.core.ui.LiuxiaOutlineButton
 import com.liuxia.core.ui.LiuxiaPrimaryButton
 import com.liuxia.feature.vault.QrToolEngine
@@ -77,9 +78,10 @@ fun ShareAppDialog(
         ShareAppLinkBuilder.buildSharePayload(officialOrigin, offlineLanUrl)
     }
     val qrBitmap = remember(payload.downloadUrl) {
-        QrToolEngine.generateQrBitmap(payload.downloadUrl, 420)
+        runCatching { QrToolEngine.generateQrBitmap(payload.downloadUrl, 420) }.getOrNull()
     }
-    var copiedTip by remember { mutableStateOf(false) }
+    var statusTip by remember { mutableStateOf<String?>(null) }
+    var statusIsError by remember { mutableStateOf(false) }
     var copyingApk by remember { mutableStateOf(false) }
 
     AlertDialog(
@@ -89,29 +91,33 @@ fun ShareAppDialog(
         title = { Text("分享流匣给好友", style = MaterialTheme.typography.titleLarge) },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Image(
-                    bitmap = qrBitmap.asImageBitmap(),
-                    contentDescription = "官方下载二维码",
-                    modifier = Modifier
-                        .size(188.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color.White)
-                        .padding(8.dp)
-                )
+                if (qrBitmap != null) {
+                    Image(
+                        bitmap = qrBitmap.asImageBitmap(),
+                        contentDescription = "官方下载二维码",
+                        modifier = Modifier
+                            .size(188.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color.White)
+                            .padding(8.dp)
+                    )
+                }
                 Text(
                     text = payload.downloadUrl,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.secondary
                 )
-                if (copiedTip) {
+                statusTip?.let { tip ->
                     Text(
-                        "已复制官方下载链接，发给好友即可打开下载",
+                        text = tip,
                         style = MaterialTheme.typography.labelMedium,
-                        color = LiuxiaColors.Success
+                        color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
                     )
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -121,7 +127,8 @@ fun ShareAppDialog(
                         onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cm.setPrimaryClip(ClipData.newPlainText("流匣下载链接", payload.downloadUrl))
-                            copiedTip = true
+                            statusIsError = false
+                            statusTip = "已复制官方下载链接，发给好友即可打开下载"
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -133,7 +140,12 @@ fun ShareAppDialog(
                                 type = "text/plain"
                                 putExtra(Intent.EXTRA_TEXT, payload.shareText)
                             }
-                            context.startActivity(Intent.createChooser(shareIntent, "分享流匣下载链接"))
+                            runCatching {
+                                context.startActivity(Intent.createChooser(shareIntent, "分享流匣下载链接"))
+                            }.onFailure { err ->
+                                statusIsError = true
+                                statusTip = "调用系统分享失败：${err.message ?: "未找到可用分享应用"}"
+                            }
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -145,25 +157,31 @@ fun ShareAppDialog(
                     onClick = {
                         copyingApk = true
                         scope.launch {
-                            val copied = withContext(Dispatchers.IO) {
-                                runCatching {
+                            try {
+                                val copied = withContext(Dispatchers.IO) {
+                                    cacheGovernance.tempWorkDir.mkdirs()
                                     val apkFile = File(context.applicationInfo.sourceDir)
                                     val dest = File(cacheGovernance.tempWorkDir, "流匣_分享安装包.apk")
                                     apkFile.copyTo(dest, overwrite = true)
                                     dest
-                                }.getOrNull()
-                            }
-                            copyingApk = false
-                            if (copied != null) {
-                                runCatching {
-                                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", copied)
-                                    val apkIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "application/vnd.android.package-archive"
-                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    context.startActivity(Intent.createChooser(apkIntent, "直接发送流匣安装包"))
                                 }
+                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", copied)
+                                val apkIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "application/vnd.android.package-archive"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    clipData = ClipData.newRawUri(copied.name, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                val chooser = Intent.createChooser(apkIntent, "直接发送流匣安装包")
+                                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                context.startActivity(chooser)
+                                statusIsError = false
+                                statusTip = "已调起安装包分享"
+                            } catch (t: Throwable) {
+                                statusIsError = true
+                                statusTip = "准备安装包失败：${t.message ?: "请尝试复制链接分享"}"
+                            } finally {
+                                copyingApk = false
                             }
                         }
                     },

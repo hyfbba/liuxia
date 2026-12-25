@@ -5,7 +5,9 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.BufferedOutputStream
 import java.io.File
@@ -33,40 +35,64 @@ object GifEncoder {
             retriever.setDataSource(context, sourceUri)
             val safeEnd = endMs.coerceAtMost(startMs + 10_000L).coerceAtLeast(startMs + 500L)
             val stepMs = (1000L / fps.coerceIn(4, 12)).coerceAtLeast(80L)
-            val frames = mutableListOf<Bitmap>()
-            var t = startMs
-            while (t <= safeEnd && frames.size < 80) {
-                val raw = retriever.getFrameAtTime(t * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                if (raw != null) {
-                    val scale = if (raw.width > maxWidth) maxWidth.toFloat() / raw.width else 1f
-                    val scaled = Bitmap.createScaledBitmap(
-                        raw,
-                        (raw.width * scale).toInt().coerceAtLeast(32),
-                        (raw.height * scale).toInt().coerceAtLeast(32),
-                        true
-                    )
-                    if (scaled !== raw) raw.recycle()
-                    frames.add(scaled)
-                }
-                t += stepMs
-                onProgress(((t - startMs).toFloat() / (safeEnd - startMs).coerceAtLeast(1L)).coerceIn(0f, 0.7f))
-            }
-            require(frames.isNotEmpty()) { "无法从视频中抽取关键帧" }
-
-            val w = frames.first().width
-            val h = frames.first().height
             val delayCs = (stepMs / 10L).toInt().coerceAtLeast(5)
-            BufferedOutputStream(outputFile.outputStream()).use { out ->
-                writeHeaderAndPalette(out, w, h)
-                frames.forEachIndexed { idx, bmp ->
-                    writeFrame(out, bmp, delayCs)
-                    bmp.recycle()
-                    onProgress(0.7f + 0.3f * ((idx + 1).toFloat() / frames.size))
+            val totalSteps = (((safeEnd - startMs) / stepMs).toInt() + 1).coerceIn(1, 80)
+
+            var writtenFrames = 0
+            var targetW = 0
+            var targetH = 0
+            BufferedOutputStream(outputFile.outputStream(), 64 * 1024).use { out ->
+                var t = startMs
+                while (t <= safeEnd && writtenFrames < 80) {
+                    coroutineContext.ensureActive()
+                    val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                        retriever.getScaledFrameAtTime(
+                            t * 1000L,
+                            MediaMetadataRetriever.OPTION_CLOSEST,
+                            maxWidth,
+                            maxWidth
+                        )
+                    } else {
+                        retriever.getFrameAtTime(t * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                    }
+                    if (raw != null) {
+                        val frame = try {
+                            if (targetW == 0) {
+                                val scale = if (raw.width > maxWidth) maxWidth.toFloat() / raw.width else 1f
+                                targetW = (raw.width * scale).toInt().coerceAtLeast(32)
+                                targetH = (raw.height * scale).toInt().coerceAtLeast(32)
+                                writeHeaderAndPalette(out, targetW, targetH)
+                            }
+                            if (raw.width == targetW && raw.height == targetH) {
+                                raw
+                            } else {
+                                Bitmap.createScaledBitmap(raw, targetW, targetH, true).also {
+                                    if (it !== raw) raw.recycle()
+                                }
+                            }
+                        } catch (e: Throwable) {
+                            raw.recycle()
+                            throw e
+                        }
+                        try {
+                            writeFrame(out, frame, delayCs)
+                            writtenFrames++
+                        } finally {
+                            frame.recycle()
+                        }
+                    }
+                    t += stepMs
+                    onProgress((writtenFrames.toFloat() / totalSteps).coerceIn(0f, 0.98f))
                 }
+                require(writtenFrames > 0) { "无法从视频中抽取画面帧" }
                 out.write(0x3B) // GIF trailer
                 out.flush()
             }
+            onProgress(1f)
             outputFile
+        } catch (t: Throwable) {
+            runCatching { outputFile.delete() }
+            throw t
         } finally {
             runCatching { retriever.release() }
         }

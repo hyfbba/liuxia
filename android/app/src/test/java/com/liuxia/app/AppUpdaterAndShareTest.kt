@@ -3,6 +3,10 @@ package com.liuxia.app
 import com.liuxia.app.profile.AppUpdateIntegrityVerifier
 import com.liuxia.app.profile.ShareAppLinkBuilder
 import com.liuxia.core.common.StreamingHash
+import com.liuxia.core.ui.LiuxiaThemePreset
+import com.liuxia.core.ui.colorToHsl
+import com.liuxia.core.ui.hslToArgb
+import com.liuxia.core.ui.hslToColor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -43,5 +47,21 @@ class AppUpdaterAndShareTest {
 
         assertFalse(AppUpdateIntegrityVerifier.verifyOrDelete(apk, "0000deadbeef"))
         assertFalse("corrupt APK must be deleted immediately on hash mismatch", apk.exists())
+    }
+
+    @Test
+    fun themePresetsResolveDefaultsAndHslCustomColorRoundTrips() {
+        assertEquals(LiuxiaThemePreset.OBSIDIAN, LiuxiaThemePreset.fromKey(null))
+        assertEquals(LiuxiaThemePreset.OBSIDIAN, LiuxiaThemePreset.fromKey("unknown"))
+        assertEquals(LiuxiaThemePreset.PINE, LiuxiaThemePreset.fromKey("pine"))
+        assertEquals(LiuxiaThemePreset.CUSTOM, LiuxiaThemePreset.fromKey("custom"))
+        assertEquals(7, LiuxiaThemePreset.entries.size)
+
+        val color = hslToColor(156f, 0.56f, 0.36f)
+        val (h, s, l) = colorToHsl(color)
+        assertEquals(156f, h, 2f)
+        assertEquals(0.56f, s, 0.03f)
+        assertEquals(0.36f, l, 0.03f)
+        assertTrue(hslToArgb(28f, 0.62f, 0.38f) != 0)
     }
 }

@@ -44,9 +44,17 @@ object EdgeAndQuadDetector {
             return defaultInsetQuad(max(width, 1), max(height, 1))
         }
 
-        // 1. Grayscale conversion
-        val gray = IntArray(width * height) { i ->
-            val c = pixels[i]
+        // Downsample large scans to <= 360px for edge detection (cuts peak RAM by >95%)
+        val maxDim = max(width, height)
+        val scale = if (maxDim > 360) 360.0 / maxDim else 1.0
+        val dw = max(16, (width * scale).toInt())
+        val dh = max(16, (height * scale).toInt())
+
+        // 1. Grayscale conversion on downsampled grid
+        val gray = IntArray(dw * dh) { idx ->
+            val sx = min(width - 1, ((idx % dw) / scale).toInt())
+            val sy = min(height - 1, ((idx / dw) / scale).toInt())
+            val c = pixels[sy * width + sx]
             val r = (c ushr 16) and 0xFF
             val g = (c ushr 8) and 0xFF
             val b = c and 0xFF
@@ -54,28 +62,28 @@ object EdgeAndQuadDetector {
         }
 
         // 2. 3x3 Gaussian blur to suppress sensor noise
-        val blurred = IntArray(width * height)
-        for (y in 1 until height - 1) {
-            val row = y * width
-            for (x in 1 until width - 1) {
-                val sum = gray[row - width + x - 1] + 2 * gray[row - width + x] + gray[row - width + x + 1] +
+        val blurred = IntArray(dw * dh)
+        for (y in 1 until dh - 1) {
+            val row = y * dw
+            for (x in 1 until dw - 1) {
+                val sum = gray[row - dw + x - 1] + 2 * gray[row - dw + x] + gray[row - dw + x + 1] +
                     2 * gray[row + x - 1] + 4 * gray[row + x] + 2 * gray[row + x + 1] +
-                    gray[row + width + x - 1] + 2 * gray[row + width + x] + gray[row + width + x + 1]
+                    gray[row + dw + x - 1] + 2 * gray[row + dw + x] + gray[row + dw + x + 1]
                 blurred[row + x] = sum ushr 4
             }
         }
 
         // 3. Sobel gradient magnitude
-        val mag = IntArray(width * height)
+        val mag = IntArray(dw * dh)
         var maxMag = 0
-        for (y in 2 until height - 2) {
-            val row = y * width
-            for (x in 2 until width - 2) {
-                val gx = -blurred[row - width + x - 1] + blurred[row - width + x + 1] -
+        for (y in 2 until dh - 2) {
+            val row = y * dw
+            for (x in 2 until dw - 2) {
+                val gx = -blurred[row - dw + x - 1] + blurred[row - dw + x + 1] -
                     2 * blurred[row + x - 1] + 2 * blurred[row + x + 1] -
-                    blurred[row + width + x - 1] + blurred[row + width + x + 1]
-                val gy = -blurred[row - width + x - 1] - 2 * blurred[row - width + x] - blurred[row - width + x + 1] +
-                    blurred[row + width + x - 1] + 2 * blurred[row + width + x] + blurred[row + width + x + 1]
+                    blurred[row + dw + x - 1] + blurred[row + dw + x + 1]
+                val gy = -blurred[row - dw + x - 1] - 2 * blurred[row - dw + x] - blurred[row - dw + x + 1] +
+                    blurred[row + dw + x - 1] + 2 * blurred[row + dw + x] + blurred[row + dw + x + 1]
                 val m = min(255, sqrt((gx * gx + gy * gy).toDouble()).toInt())
                 mag[row + x] = m
                 if (m > maxMag) maxMag = m
@@ -99,9 +107,9 @@ object EdgeAndQuadDetector {
         var minDiff = Double.POSITIVE_INFINITY
         var edgeCount = 0
 
-        for (y in 2 until height - 2) {
-            val row = y * width
-            for (x in 2 until width - 2) {
+        for (y in 2 until dh - 2) {
+            val row = y * dw
+            for (x in 2 until dw - 2) {
                 if (mag[row + x] >= threshold) {
                     edgeCount++
                     val xd = x.toDouble()
@@ -132,15 +140,43 @@ object EdgeAndQuadDetector {
             return defaultInsetQuad(width, height)
         }
 
-        val candidate = Quad(tl, tr, br, bl)
+        val invScaleX = width.toDouble() / dw.toDouble()
+        val invScaleY = height.toDouble() / dh.toDouble()
+        val candidate = Quad(
+            topLeft = Point2D((tl.x * invScaleX).coerceIn(0.0, width - 1.0), (tl.y * invScaleY).coerceIn(0.0, height - 1.0)),
+            topRight = Point2D((tr.x * invScaleX).coerceIn(0.0, width - 1.0), (tr.y * invScaleY).coerceIn(0.0, height - 1.0)),
+            bottomRight = Point2D((br.x * invScaleX).coerceIn(0.0, width - 1.0), (br.y * invScaleY).coerceIn(0.0, height - 1.0)),
+            bottomLeft = Point2D((bl.x * invScaleX).coerceIn(0.0, width - 1.0), (bl.y * invScaleY).coerceIn(0.0, height - 1.0))
+        )
         val totalArea = width.toDouble() * height.toDouble()
         val areaRatio = candidate.area() / totalArea
-        val topEdge = hypot(tr.x - tl.x, tr.y - tl.y)
-        val leftEdge = hypot(bl.x - tl.x, bl.y - tl.y)
-        if (areaRatio < 0.08 || topEdge < width * 0.15 || leftEdge < height * 0.15) {
+        val topEdge = hypot(candidate.topRight.x - candidate.topLeft.x, candidate.topRight.y - candidate.topLeft.y)
+        val bottomEdge = hypot(candidate.bottomRight.x - candidate.bottomLeft.x, candidate.bottomRight.y - candidate.bottomLeft.y)
+        val leftEdge = hypot(candidate.bottomLeft.x - candidate.topLeft.x, candidate.bottomLeft.y - candidate.topLeft.y)
+        val rightEdge = hypot(candidate.bottomRight.x - candidate.topRight.x, candidate.bottomRight.y - candidate.topRight.y)
+        if (areaRatio < 0.08 ||
+            topEdge < width * 0.15 || bottomEdge < width * 0.15 ||
+            leftEdge < height * 0.15 || rightEdge < height * 0.15 ||
+            !isStrictlyConvex(candidate)
+        ) {
             return defaultInsetQuad(width, height)
         }
         return candidate
+    }
+
+    private fun isStrictlyConvex(q: Quad): Boolean {
+        val pts = arrayOf(q.topLeft, q.topRight, q.bottomRight, q.bottomLeft)
+        var sign = 0
+        for (i in 0 until 4) {
+            val a = pts[i]
+            val b = pts[(i + 1) % 4]
+            val c = pts[(i + 2) % 4]
+            val cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+            if (abs(cross) < 1e-3) return false
+            val s = if (cross > 0) 1 else -1
+            if (sign == 0) sign = s else if (sign != s) return false
+        }
+        return true
     }
 
     private fun otsuThreshold(values: IntArray): Int {

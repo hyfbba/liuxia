@@ -65,4 +65,56 @@ class TaskPipelineAndCacheTest {
         assertTrue(gov.deleteOcrPack("chi_sim.traineddata"))
         assertEquals(0L, gov.inspectBreakdown().totalBytes)
     }
+
+    @Test
+    fun purgeInstalledUpdateApksImmediatelyReclaimsInstalledAndPartialApksOnly() {
+        val tempDir = tempFolder.newFolder("temp_apk")
+        val transferDir = tempFolder.newFolder("transfer_apk")
+        val ocrDir = tempFolder.newFolder("ocr_apk")
+
+        val installedApk = File(transferDir, "liuxia-update-103-arm64-v8a.apk").apply { writeBytes(ByteArray(4096)) }
+        val olderApk = File(transferDir, "liuxia-update-101-arm64-v8a.apk").apply { writeBytes(ByteArray(2048)) }
+        val newerPendingApk = File(transferDir, "liuxia-update-104-arm64-v8a.apk").apply { writeBytes(ByteArray(3072)) }
+        val brokenPartial = File(transferDir, "liuxia-update-104-arm64-v8a.apk.downloading").apply { writeBytes(ByteArray(1024)) }
+        val sharedCopy = File(tempDir, "流匣_分享安装包.apk").apply { writeBytes(ByteArray(2048)) }
+
+        val gov = CacheGovernance(tempDir, transferDir, ocrDir)
+        val reclaimed = gov.purgeInstalledUpdateApks(currentVersionCode = 103)
+
+        assertEquals(4096L + 2048L + 1024L + 2048L, reclaimed)
+        assertFalse(installedApk.exists())
+        assertFalse(olderApk.exists())
+        assertFalse(brokenPartial.exists())
+        assertFalse(sharedCopy.exists())
+        assertTrue("newer pending update APK should be preserved until installed", newerPendingApk.exists())
+    }
+
+    @Test
+    fun sweepStaleFilesEnforcesMaxCacheByteCeilingByEvictingOldestFirst() {
+        val tempDir = tempFolder.newFolder("temp_cap")
+        val transferDir = tempFolder.newFolder("transfer_cap")
+        val ocrDir = tempFolder.newFolder("ocr_cap")
+
+        val now = System.currentTimeMillis()
+        val f1 = File(tempDir, "oldest.mp4").apply {
+            writeBytes(ByteArray(4000))
+            setLastModified(now - 30_000L)
+        }
+        val f2 = File(tempDir, "middle.mp4").apply {
+            writeBytes(ByteArray(4000))
+            setLastModified(now - 20_000L)
+        }
+        val f3 = File(transferDir, "newest.mp4").apply {
+            writeBytes(ByteArray(4000))
+            setLastModified(now - 10_000L)
+        }
+
+        val gov = CacheGovernance(tempDir, transferDir, ocrDir)
+        gov.sweepStaleFiles(maxAgeMs = 60L * 60 * 1000, maxCacheBytes = 5000L)
+
+        assertFalse(f1.exists())
+        assertFalse(f2.exists())
+        assertTrue(f3.exists())
+        assertTrue(gov.inspectBreakdown().totalBytes <= 5000L)
+    }
 }

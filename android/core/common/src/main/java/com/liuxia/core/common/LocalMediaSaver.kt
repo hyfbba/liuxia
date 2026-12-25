@@ -2,6 +2,7 @@ package com.liuxia.core.common
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -82,11 +83,15 @@ object LocalMediaSaver {
                 mimeType.startsWith("audio/") -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
                 else -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             }
-            val targetDir = File(baseDir, "流匣").apply { mkdirs() }
+            val targetDir = runCatching {
+                File(baseDir, "流匣").apply { mkdirs() }
+            }.getOrNull()?.takeIf { it.exists() && it.canWrite() }
+                ?: File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir, "流匣").apply { mkdirs() }
             val existing = targetDir.listFiles()?.map { it.name }?.toSet().orEmpty()
             val unique = SafeFileNames.resolveUnique(safeName, existing)
             val dest = File(targetDir, unique)
             sourceFile.copyTo(dest, overwrite = false)
+            runCatching { MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(mimeType), null) }
             LocalSaveResult(displayPath = dest.absolutePath, file = dest)
         }
     }

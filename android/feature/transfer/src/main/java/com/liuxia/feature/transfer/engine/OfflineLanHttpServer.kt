@@ -9,11 +9,16 @@ import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /**
@@ -21,15 +26,22 @@ import kotlin.concurrent.thread
  * - 100% direct local Wi-Fi transfer consuming 0 bytes of cloud server bandwidth.
  * - Supports BOTH downloading multiple shared phone files AND drag-and-drop uploading
  *   computer/other-phone files straight into the phone over LAN.
- * - Constant-time PIN check, per-IP brute-force throttle, safe header & HTML escaping.
+ * - Constant-time PIN check, per-IP brute-force throttle, RFC 5987 UTF-8 filenames,
+ *   stable per-file tokens, Wi-Fi interface preference, and strict truncation rollback.
  */
 class OfflineLanHttpServer(
     private val uploadSinkFactory: ((fileName: String, contentLength: Long) -> Pair<OutputStream?, String>)? = null,
-    private val onUploadCompleted: ((fileName: String, sizeBytes: Long, locationRef: String) -> Unit)? = null
+    private val onUploadCompleted: ((fileName: String, sizeBytes: Long, locationRef: String) -> Unit)? = null,
+    private val onUploadFailed: ((locationRef: String) -> Unit)? = null
 ) {
+    private data class SharedEntry(val id: String, val file: File)
+
     private var serverSocket: ServerSocket? = null
+    private var workerPool: ExecutorService? = null
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val failedAttempts = ConcurrentHashMap<String, MutableList<Long>>()
-    private val sharedFiles = CopyOnWriteArrayList<File>()
+    private val sharedEntries = CopyOnWriteArrayList<SharedEntry>()
+    private val entrySeq = AtomicLong(0L)
 
     @Volatile
     private var running = false
@@ -39,19 +51,19 @@ class OfflineLanHttpServer(
 
     @Volatile
     var sharedFile: File? = null
-        get() = sharedFiles.lastOrNull() ?: field
+        get() = sharedEntries.lastOrNull()?.file ?: field
 
-    fun listSharedFiles(): List<File> = sharedFiles.filter { it.exists() && it.isFile }
+    fun listSharedFiles(): List<File> = sharedEntries.map { it.file }.filter { it.exists() && it.isFile }
 
     fun addSharedFile(file: File) {
-        sharedFiles.removeAll { it.absolutePath == file.absolutePath }
-        sharedFiles.add(file)
+        sharedEntries.removeAll { it.file.absolutePath == file.absolutePath }
+        sharedEntries.add(SharedEntry("f${entrySeq.incrementAndGet()}", file))
         sharedFile = file
     }
 
     fun updateSharedFile(file: File?) {
         if (file == null) {
-            sharedFiles.clear()
+            sharedEntries.clear()
             sharedFile = null
         } else {
             addSharedFile(file)
@@ -60,9 +72,9 @@ class OfflineLanHttpServer(
 
     fun start(fileToShare: File? = null): String? {
         stop()
-        sharedFiles.clear()
+        sharedEntries.clear()
         if (fileToShare != null) {
-            sharedFiles.add(fileToShare)
+            sharedEntries.add(SharedEntry("f${entrySeq.incrementAndGet()}", fileToShare))
         }
         sharedFile = fileToShare
         failedAttempts.clear()
@@ -71,6 +83,8 @@ class OfflineLanHttpServer(
         runCatching { ss.receiveBufferSize = SOCKET_BUF_BYTES }
         ss.bind(null)
         serverSocket = ss
+        val pool = Executors.newFixedThreadPool(MAX_WORKERS)
+        workerPool = pool
         running = true
         val ip = resolveLanIpv4() ?: "127.0.0.1"
         val url = "http://$ip:${ss.localPort}/?pin=$pinCode"
@@ -78,72 +92,89 @@ class OfflineLanHttpServer(
         thread(name = "liuxia-offline-http", isDaemon = true) {
             while (running) {
                 val sock = runCatching { ss.accept() }.getOrNull() ?: break
-                thread(isDaemon = true) {
-                    sock.use { client ->
-                        runCatching {
-                            runCatching {
-                                client.tcpNoDelay = true
-                                client.sendBufferSize = SOCKET_BUF_BYTES
-                                client.receiveBufferSize = SOCKET_BUF_BYTES
+                activeSockets.add(sock)
+                runCatching {
+                    pool.execute {
+                        try {
+                            sock.use { client ->
+                                handleClientSocket(client)
                             }
-                            val remoteIp = client.inetAddress?.hostAddress ?: "unknown"
-                            val input = BufferedInputStream(client.getInputStream(), STREAM_BUF_BYTES)
-                            val requestLine = readHttpLine(input) ?: return@runCatching
-                            val headers = readHttpHeaders(input)
-                            val out = BufferedOutputStream(client.getOutputStream(), STREAM_BUF_BYTES)
-
-                            val parts = requestLine.split(" ")
-                            val method = parts.getOrNull(0).orEmpty().uppercase()
-                            val path = parts.getOrNull(1).orEmpty()
-
-                            if (isRateLimited(remoteIp)) {
-                                writeSimpleResponse(out, "429 Too Many Requests", "text/plain; charset=utf-8", "尝试次数过多，请稍后再试")
-                                return@runCatching
-                            }
-
-                            if (!verifyPinQuery(path, pinCode)) {
-                                recordFailure(remoteIp)
-                                writeSimpleResponse(out, "403 Forbidden", "text/plain; charset=utf-8", "访问码无效")
-                                return@runCatching
-                            }
-
-                            val cleanPath = path.substringBefore('?')
-                            when {
-                                method == "GET" && cleanPath == "/download" -> {
-                                    handleDownload(path, out)
-                                }
-                                method == "POST" && cleanPath == "/upload" -> {
-                                    handleUpload(path, headers, input, out)
-                                }
-                                else -> {
-                                    writeSimpleResponse(out, "200 OK", "text/html; charset=utf-8", renderWorkbenchHtml())
-                                }
-                            }
+                        } finally {
+                            activeSockets.remove(sock)
                         }
                     }
+                }.onFailure {
+                    activeSockets.remove(sock)
+                    runCatching { sock.close() }
                 }
             }
         }
         return url
     }
 
+    private fun handleClientSocket(client: Socket) {
+        runCatching {
+            runCatching {
+                client.soTimeout = CLIENT_TIMEOUT_MS
+                client.tcpNoDelay = true
+                client.sendBufferSize = SOCKET_BUF_BYTES
+                client.receiveBufferSize = SOCKET_BUF_BYTES
+            }
+            val remoteIp = client.inetAddress?.hostAddress ?: "unknown"
+            val input = BufferedInputStream(client.getInputStream(), STREAM_BUF_BYTES)
+            val requestLine = readHttpLine(input) ?: return@runCatching
+            val headers = readHttpHeaders(input)
+            val out = BufferedOutputStream(client.getOutputStream(), STREAM_BUF_BYTES)
+
+            val parts = requestLine.split(" ")
+            val method = parts.getOrNull(0).orEmpty().uppercase()
+            val path = parts.getOrNull(1).orEmpty()
+
+            if (isRateLimited(remoteIp)) {
+                writeSimpleResponse(out, "429 Too Many Requests", "text/plain; charset=utf-8", "尝试次数过多，请稍后再试")
+                return@runCatching
+            }
+
+            if (!verifyPinQuery(path, pinCode)) {
+                recordFailure(remoteIp)
+                writeSimpleResponse(out, "403 Forbidden", "text/plain; charset=utf-8", "访问码无效")
+                return@runCatching
+            }
+
+            val cleanPath = path.substringBefore('?')
+            when {
+                method == "GET" && cleanPath == "/download" -> {
+                    handleDownload(path, out)
+                }
+                method == "POST" && cleanPath == "/upload" -> {
+                    handleUpload(path, headers, input, out)
+                }
+                else -> {
+                    writeSimpleResponse(out, "200 OK", "text/html; charset=utf-8", renderWorkbenchHtml())
+                }
+            }
+        }
+    }
+
     private fun handleDownload(path: String, out: OutputStream) {
-        val activeList = listSharedFiles()
-        val idParam = parseQueryParam(path, "id")?.toIntOrNull()
+        val active = sharedEntries.filter { it.file.exists() && it.file.isFile }
+        val idParam = parseQueryParam(path, "id")
         val file = when {
-            idParam != null && idParam in activeList.indices -> activeList[idParam]
-            else -> activeList.lastOrNull()
+            !idParam.isNullOrBlank() -> active.firstOrNull { it.id == idParam }?.file
+                ?: idParam.toIntOrNull()?.let { idx -> active.getOrNull(idx)?.file }
+            else -> active.lastOrNull()?.file
         }
         if (file == null || !file.exists()) {
             writeSimpleResponse(out, "404 Not Found", "text/plain; charset=utf-8", "文件不存在或已被移除")
             return
         }
-        val safeHeader = sanitizeHeaderFileName(file.name)
+        val safeAscii = sanitizeAsciiFallbackName(file.name)
+        val utf8Encoded = URLEncoder.encode(sanitizeHeaderFileName(file.name), "UTF-8").replace("+", "%20")
         val header = buildString {
             append("HTTP/1.1 200 OK\r\n")
             append("Content-Type: application/octet-stream\r\n")
             append("Content-Length: ${file.length()}\r\n")
-            append("Content-Disposition: attachment; filename=\"$safeHeader\"\r\n")
+            append("Content-Disposition: attachment; filename=\"$safeAscii\"; filename*=UTF-8''$utf8Encoded\r\n")
             append("X-Content-Type-Options: nosniff\r\n")
             append("Connection: close\r\n\r\n")
         }
@@ -177,36 +208,51 @@ class OfflineLanHttpServer(
         }
         var remaining = contentLength
         var written = 0L
-        val buf = ByteArray(STREAM_BUF_BYTES)
-        BufferedOutputStream(sink, STREAM_BUF_BYTES).use { os ->
-            while (remaining > 0L) {
-                val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                val n = input.read(buf, 0, toRead)
-                if (n <= 0) break
-                os.write(buf, 0, n)
-                remaining -= n
-                written += n
+        var committed = false
+        try {
+            val buf = ByteArray(STREAM_BUF_BYTES)
+            BufferedOutputStream(sink, STREAM_BUF_BYTES).use { os ->
+                while (remaining > 0L && running) {
+                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                    val n = input.read(buf, 0, toRead)
+                    if (n <= 0) break
+                    os.write(buf, 0, n)
+                    remaining -= n
+                    written += n
+                }
+                os.flush()
             }
-            os.flush()
+            if (remaining != 0L) {
+                onUploadFailed?.invoke(ref)
+                writeSimpleResponse(out, "400 Bad Request", "application/json; charset=utf-8", """{"error":"传输中断，未接收完整文件"}""")
+                return
+            }
+            committed = true
+            onUploadCompleted?.invoke(cleanName, written, ref)
+            writeSimpleResponse(
+                out,
+                "200 OK",
+                "application/json; charset=utf-8",
+                """{"status":"ok","name":"${escapeHtml(cleanName)}","size":$written}"""
+            )
+        } catch (t: Throwable) {
+            if (!committed) {
+                runCatching { onUploadFailed?.invoke(ref) }
+            }
+            throw t
         }
-        onUploadCompleted?.invoke(cleanName, written, ref)
-        writeSimpleResponse(
-            out,
-            "200 OK",
-            "application/json; charset=utf-8",
-            """{"status":"ok","name":"${escapeHtml(cleanName)}","size":$written}"""
-        )
     }
 
     private fun renderWorkbenchHtml(): String {
-        val files = listSharedFiles()
-        val filesHtml = if (files.isEmpty()) {
+        val entries = sharedEntries.filter { it.file.exists() && it.file.isFile }
+        val filesHtml = if (entries.isEmpty()) {
             """<p class="muted">手机端暂未添加待下载文件，你也可以直接在下方拖拽电脑文件发给手机。</p>"""
         } else {
-            files.mapIndexed { idx, f ->
+            entries.joinToString("") { entry ->
+                val f = entry.file
                 val sizeStr = formatBytes(f.length())
-                """<div class="row"><div><b>${escapeHtml(f.name)}</b><div class="muted">$sizeStr</div></div><a class="btn" href="/download?id=$idx&pin=$pinCode">保存下载</a></div>"""
-            }.joinToString("")
+                """<div class="row"><div><b>${escapeHtml(f.name)}</b><div class="muted">$sizeStr</div></div><a class="btn" href="/download?id=${entry.id}&pin=$pinCode">保存下载</a></div>"""
+            }
         }
         return """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>流匣 · 千兆纯内网满速互传</title>
@@ -228,7 +274,7 @@ body{margin:0;background:#fafafa;color:#0a0a0a;font-family:-apple-system,"PingFa
 <div class="card"><h3 style="margin:0;font-size:16px">从电脑发送文件到手机</h3>
 <div id="drop" class="drop"><input id="fi" type="file" multiple hidden><div style="font-weight:600">拖拽文件到这里，或点击选择电脑文件</div><div class="muted">支持多选原图、大视频、文档、安装包，发完直存手机流匣目录</div></div>
 <div class="bar"><div id="fill" class="fill"></div></div><div id="tip" class="muted">就绪</div></div>
-<div class="card"><h3 style="margin:0;font-size:16px">从手机下载文件到电脑（${files.size}）</h3>$filesHtml</div>
+<div class="card"><h3 style="margin:0;font-size:16px">从手机下载文件到电脑（${entries.size}）</h3>$filesHtml</div>
 </div><script>
 const pin="$pinCode",drop=document.getElementById("drop"),fi=document.getElementById("fi"),tip=document.getElementById("tip"),fill=document.getElementById("fill");
 drop.onclick=()=>fi.click();
@@ -238,18 +284,24 @@ drop.ondrop=e=>{e.preventDefault();drop.classList.remove("over");uploadAll(e.dat
 fi.onchange=()=>uploadAll(fi.files);
 async function uploadAll(list){
   if(!list||!list.length)return;
-  for(let i=0;i<list.length;i++){
-    const f=list[i],t0=performance.now();tip.textContent="正在发送 "+(i+1)+"/"+list.length+"："+f.name;
-    await new Promise((res,rej)=>{
-      const xhr=new XMLHttpRequest();
-      xhr.open("POST","/upload?pin="+encodeURIComponent(pin)+"&name="+encodeURIComponent(f.name));
-      xhr.upload.onprogress=e=>{if(e.lengthComputable){const pct=Math.round(e.loaded/e.total*100);const mbps=(e.loaded/1048576/Math.max(0.05,(performance.now()-t0)/1000)).toFixed(1);fill.style.width=pct+"%";tip.textContent="正在发送 "+(i+1)+"/"+list.length+"："+f.name+"（"+pct+"% · "+mbps+" MB/s）";}};
-      xhr.onload=()=>xhr.status===200?res():rej(new Error("上传失败"));
-      xhr.onerror=()=>rej(new Error("网络中断"));
-      xhr.send(f);
-    });
+  try{
+    for(let i=0;i<list.length;i++){
+      const f=list[i],t0=performance.now();tip.textContent="正在发送 "+(i+1)+"/"+list.length+"："+f.name;
+      await new Promise((res,rej)=>{
+        const xhr=new XMLHttpRequest();
+        xhr.open("POST","/upload?pin="+encodeURIComponent(pin)+"&name="+encodeURIComponent(f.name));
+        xhr.upload.onprogress=e=>{if(e.lengthComputable){const pct=Math.round(e.loaded/e.total*100);const mbps=(e.loaded/1048576/Math.max(0.05,(performance.now()-t0)/1000)).toFixed(1);fill.style.width=pct+"%";tip.textContent="正在发送 "+(i+1)+"/"+list.length+"："+f.name+"（"+pct+"% · "+mbps+" MB/s）";}};
+        xhr.onload=()=>xhr.status===200?res():rej(new Error("上传失败（HTTP "+xhr.status+"）"));
+        xhr.onerror=()=>rej(new Error("网络连接中断，请检查同局域网连接"));
+        xhr.send(f);
+      });
+    }
+    fill.style.width="100%";tip.textContent="全部 "+list.length+" 个文件已极速送达手机！";
+  }catch(err){
+    fill.style.width="0%";tip.textContent="传输失败："+(err&&err.message?err.message:"请重新尝试");
+  }finally{
+    fi.value="";
   }
-  fill.style.width="100%";tip.textContent="全部 "+list.length+" 个文件已极速送达手机！";fi.value="";
 }
 </script></body></html>"""
     }
@@ -258,6 +310,10 @@ async function uploadAll(list){
         running = false
         runCatching { serverSocket?.close() }
         serverSocket = null
+        activeSockets.forEach { sock -> runCatching { sock.close() } }
+        activeSockets.clear()
+        runCatching { workerPool?.shutdownNow() }
+        workerPool = null
     }
 
     private fun readHttpLine(input: InputStream): String? {
@@ -311,9 +367,27 @@ async function uploadAll(list){
 
     private fun resolveLanIpv4(): String? {
         return runCatching {
-            NetworkInterface.getNetworkInterfaces()?.toList()?.flatMap { it.inetAddresses.toList() }
-                ?.firstOrNull { addr -> !addr.isLoopbackAddress && addr is Inet4Address && addr.isSiteLocalAddress }
-                ?.hostAddress
+            val candidates = mutableListOf<Pair<Int, String>>()
+            val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            for (iface in ifaces) {
+                if (!runCatching { iface.isUp && !iface.isLoopback && !iface.isVirtual }.getOrDefault(false)) continue
+                val n = iface.name.lowercase()
+                val priority = when {
+                    n.startsWith("wlan") || n.startsWith("swlan") || n.startsWith("ap") -> 0
+                    n.startsWith("eth") || n.startsWith("en") -> 1
+                    n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("tun") || n.startsWith("ppp") || n.startsWith("dummy") -> 9
+                    else -> 4
+                }
+                for (addr in iface.inetAddresses.toList()) {
+                    if (!addr.isLoopbackAddress && addr is Inet4Address && addr.isSiteLocalAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (!ip.startsWith("198.18.") && !ip.startsWith("198.19.")) {
+                            candidates.add(priority to ip)
+                        }
+                    }
+                }
+            }
+            candidates.minByOrNull { it.first }?.second
         }.getOrNull()
     }
 
@@ -327,6 +401,8 @@ async function uploadAll(list){
     companion object {
         private const val SOCKET_BUF_BYTES = 1024 * 1024
         private const val STREAM_BUF_BYTES = 512 * 1024
+        private const val CLIENT_TIMEOUT_MS = 30_000
+        private const val MAX_WORKERS = 8
 
         fun parseQueryParam(requestTarget: String, paramName: String): String? {
             val query = requestTarget.substringAfter('?', missingDelimiterValue = "")
@@ -368,6 +444,13 @@ async function uploadAll(list){
                 .replace(Regex("[\\r\\n\"\\\\/;]"), "_")
                 .trim()
                 .ifBlank { "liuxia_file.bin" }
+        }
+
+        private fun sanitizeAsciiFallbackName(name: String): String {
+            val ascii = sanitizeHeaderFileName(name).map { ch ->
+                if (ch.code in 0x20..0x7E) ch else '_'
+            }.joinToString("").trim('_')
+            return ascii.ifBlank { "liuxia_file.bin" }
         }
     }
 }

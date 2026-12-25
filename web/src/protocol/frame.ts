@@ -1,6 +1,6 @@
 export const CHUNK_HEADER_BYTES = 12;
-// 128 KB payload (+12 B header) stays safely below WebRTC's universal 256 KB SCTP limit while maximizing Gigabit LAN throughput
-export const DEFAULT_CHUNK_SIZE = 128 * 1024;
+// 64 KB payload hits the Chrome/Android libwebrtc SCTP sweet spot across 4 parallel DataChannels
+export const DEFAULT_CHUNK_SIZE = 64 * 1024;
 
 export interface ChunkFrame {
   transferHash: number;
@@ -46,8 +46,20 @@ export function decodeChunkFrame(raw: Uint8Array): ChunkFrame {
   };
 }
 
+async function readBlobArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
+  if (typeof blob.arrayBuffer === 'function') {
+    return blob.arrayBuffer();
+  }
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () => reject(reader.error ?? new Error('读取文件数据失败'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
 export async function sha256Hex(data: Uint8Array | Blob): Promise<string> {
-  const buf = data instanceof Blob ? await data.arrayBuffer() : toArrayBuffer(data);
+  const buf = data instanceof Blob ? await readBlobArrayBuffer(data) : toArrayBuffer(data);
   const digest = await crypto.subtle.digest('SHA-256', buf);
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, '0'))

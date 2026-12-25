@@ -6,6 +6,7 @@ import com.liuxia.core.common.CacheGovernance
 import com.liuxia.core.common.CrashLogStore
 import com.liuxia.core.network.EndpointStore
 import com.liuxia.core.network.LiuxiaApiClient
+import com.liuxia.feature.transfer.engine.TransferCoordinator
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +20,8 @@ class LiuxiaApplication : Application() {
     lateinit var cacheGovernance: CacheGovernance
         private set
     lateinit var apiClient: LiuxiaApiClient
+        private set
+    lateinit var transferCoordinator: TransferCoordinator
         private set
 
     lateinit var processingWorkDir: File
@@ -40,17 +43,20 @@ class LiuxiaApplication : Application() {
         endpointStore = EndpointStore(this, BuildConfig.DEFAULT_SERVER_ORIGIN)
         cacheGovernance = CacheGovernance(processingWorkDir, transferTempDir, File(ocrRootDir, "tessdata"))
         apiClient = LiuxiaApiClient { endpointStore.trustBoundary }
+        // App-scoped coordinator survives configuration changes (rotation, dark-mode toggle, split-screen)
+        transferCoordinator = TransferCoordinator(applicationContext, endpointStore, cacheGovernance)
 
-        if (endpointStore.isAutoCleanTempEnabled()) {
-            cacheGovernance.sweepStaleFiles()
-        }
-
-        // If user opted into automatic crash diagnostics, upload pending crash bundle cleanly in background
-        if (endpointStore.isTelemetryOptIn()) {
-            val pendingCrash = CrashLogStore.readLastCrash(this)
-            if (!pendingCrash.isNullOrBlank()) {
-                val bundle = CrashLogStore.buildDiagnosticBundle(this)
-                appScope.launch {
+        // Always purge already-installed update APKs, broken partials, and share copies on launch;
+        // enforce 2h TTL + 64 MB auto-shrink cache ceiling when auto-clean is enabled.
+        appScope.launch {
+            cacheGovernance.purgeInstalledUpdateApks(BuildConfig.VERSION_CODE)
+            if (endpointStore.isAutoCleanTempEnabled()) {
+                cacheGovernance.sweepStaleFiles()
+            }
+            if (endpointStore.isTelemetryOptIn()) {
+                val pendingCrash = CrashLogStore.readLastCrash(this@LiuxiaApplication)
+                if (!pendingCrash.isNullOrBlank()) {
+                    val bundle = CrashLogStore.buildDiagnosticBundle(this@LiuxiaApplication)
                     apiClient.submitOptInTelemetry(
                         appVersion = BuildConfig.VERSION_NAME,
                         versionCode = BuildConfig.VERSION_CODE,

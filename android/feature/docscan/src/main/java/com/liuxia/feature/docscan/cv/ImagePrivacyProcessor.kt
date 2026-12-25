@@ -125,16 +125,21 @@ enum class TargetImageFormat(val ext: String, val label: String) {
 object ImagePrivacyProcessor {
 
     /**
-     * Applies block mosaic redaction over sensitive regions (ID numbers, phone numbers, faces).
+     * Applies fast bulk block mosaic redaction over sensitive regions (ID numbers, phone numbers, faces).
      */
     fun applyMosaicRedaction(source: Bitmap, regions: List<Rect>, blockSize: Int = 24): Bitmap {
-        val out = source.copy(Bitmap.Config.ARGB_8888, true)
+        val out = source.copy(Bitmap.Config.ARGB_8888, true) ?: error("内存不足，无法处理图片")
+        if (regions.isEmpty()) return out
+        val w = out.width
+        val h = out.height
+        val pixels = IntArray(w * h)
+        out.getPixels(pixels, 0, w, 0, 0, w, h)
         val step = blockSize.coerceAtLeast(8)
         for (rawRect in regions) {
-            val left = rawRect.left.coerceIn(0, out.width - 1)
-            val top = rawRect.top.coerceIn(0, out.height - 1)
-            val right = rawRect.right.coerceIn(left + 1, out.width)
-            val bottom = rawRect.bottom.coerceIn(top + 1, out.height)
+            val left = rawRect.left.coerceIn(0, w - 1)
+            val top = rawRect.top.coerceIn(0, h - 1)
+            val right = rawRect.right.coerceIn(left + 1, w)
+            val bottom = rawRect.bottom.coerceIn(top + 1, h)
 
             var y = top
             while (y < bottom) {
@@ -144,18 +149,20 @@ object ImagePrivacyProcessor {
                     val by1 = min(y + step, bottom)
                     var rSum = 0L; var gSum = 0L; var bSum = 0L; var count = 0
                     for (py in y until by1) {
+                        val row = py * w
                         for (px in x until bx1) {
-                            val c = out.getPixel(px, py)
-                            rSum += Color.red(c)
-                            gSum += Color.green(c)
-                            bSum += Color.blue(c)
+                            val c = pixels[row + px]
+                            rSum += (c ushr 16) and 0xFF
+                            gSum += (c ushr 8) and 0xFF
+                            bSum += c and 0xFF
                             count++
                         }
                     }
                     val avg = Color.rgb((rSum / max(1, count)).toInt(), (gSum / max(1, count)).toInt(), (bSum / max(1, count)).toInt())
                     for (py in y until by1) {
+                        val row = py * w
                         for (px in x until bx1) {
-                            out.setPixel(px, py, avg)
+                            pixels[row + px] = avg
                         }
                     }
                     x += step
@@ -163,6 +170,7 @@ object ImagePrivacyProcessor {
                 y += step
             }
         }
+        out.setPixels(pixels, 0, w, 0, 0, w, h)
         return out
     }
 
@@ -170,7 +178,7 @@ object ImagePrivacyProcessor {
      * Renders watermark across the image according to chosen style (tiled diagonal, centered stamp, or corner badge).
      */
     fun applyTiledWatermark(source: Bitmap, cfg: WatermarkConfig): Bitmap {
-        val out = source.copy(Bitmap.Config.ARGB_8888, true)
+        val out = source.copy(Bitmap.Config.ARGB_8888, true) ?: error("内存不足，无法绘制水印")
         val content = cfg.text.trim()
         if (content.isBlank()) return out
 
@@ -211,10 +219,15 @@ object ImagePrivacyProcessor {
             }
 
             WatermarkStyle.STAMP -> {
-                val textW = paint.measureText(content)
-                val padX = paint.textSize * 0.9f
+                var textW = paint.measureText(content)
+                val maxStampWidth = out.width * 0.78f
+                if (textW > maxStampWidth && textW > 1f) {
+                    paint.textSize = (paint.textSize * (maxStampWidth / textW)).coerceAtLeast(14f)
+                    textW = paint.measureText(content)
+                }
+                val padX = paint.textSize * 0.85f
                 val padY = paint.textSize * 0.65f
-                val halfW = textW / 2f + padX
+                val halfW = (textW / 2f + padX).coerceAtMost(out.width * 0.46f)
                 val halfH = paint.textSize / 2f + padY
                 val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = colorWithAlpha
@@ -299,38 +312,51 @@ object ImagePrivacyProcessor {
 
         var working = source
         var bestBytes: ByteArray? = null
-        repeat(4) {
-            if (format == TargetImageFormat.PNG) {
-                val baos = ByteArrayOutputStream()
-                working.compress(compressFmt, 100, baos)
-                val pngBytes = baos.toByteArray()
-                bestBytes = pngBytes
-                if (pngBytes.size <= targetBytes) return writeResult(pngBytes, output)
-            } else {
-                var lo = 20
-                var hi = 95
-                while (lo <= hi) {
-                    val mid = (lo + hi) / 2
+        try {
+            repeat(4) {
+                if (format == TargetImageFormat.PNG) {
                     val baos = ByteArrayOutputStream()
-                    working.compress(compressFmt, mid, baos)
-                    val arr = baos.toByteArray()
-                    if (arr.size <= targetBytes) {
-                        bestBytes = arr
-                        lo = mid + 1
-                    } else {
-                        hi = mid - 1
+                    working.compress(compressFmt, 100, baos)
+                    val pngBytes = baos.toByteArray()
+                    bestBytes = pngBytes
+                    if (pngBytes.size <= targetBytes) return writeResult(pngBytes, output)
+                } else {
+                    var lo = 20
+                    var hi = 95
+                    while (lo <= hi) {
+                        val mid = (lo + hi) / 2
+                        val baos = ByteArrayOutputStream()
+                        working.compress(compressFmt, mid, baos)
+                        val arr = baos.toByteArray()
+                        if (arr.size <= targetBytes) {
+                            bestBytes = arr
+                            lo = mid + 1
+                        } else {
+                            hi = mid - 1
+                        }
                     }
+                    bestBytes?.let { return writeResult(it, output) }
                 }
-                bestBytes?.let { return writeResult(it, output) }
+                val maxSide = max(working.width, working.height)
+                if (maxSide <= 360) return@repeat
+                val factor = 0.78f
+                val nextW = (working.width * factor).toInt().coerceAtLeast(1)
+                val nextH = (working.height * factor).toInt().coerceAtLeast(1)
+                val scaled = Bitmap.createScaledBitmap(working, nextW, nextH, true)
+                if (working !== source && working !== scaled) {
+                    working.recycle()
+                }
+                working = scaled
             }
-            val nextW = (working.width * 0.78f).toInt().coerceAtLeast(320)
-            val nextH = (working.height * 0.78f).toInt().coerceAtLeast(320)
-            working = Bitmap.createScaledBitmap(working, nextW, nextH, true)
-        }
 
-        val fallback = ByteArrayOutputStream()
-        working.compress(compressFmt, 60, fallback)
-        return writeResult(fallback.toByteArray(), output)
+            val fallback = ByteArrayOutputStream()
+            working.compress(compressFmt, 60, fallback)
+            return writeResult(fallback.toByteArray(), output)
+        } finally {
+            if (working !== source && !working.isRecycled) {
+                working.recycle()
+            }
+        }
     }
 
     private fun writeResult(bytes: ByteArray, output: File): File {

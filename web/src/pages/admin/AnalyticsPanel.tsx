@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { api, type AnalyticsOverview } from '../../api/client';
 
 const DONUT_COLORS = ['#0a0a0a', '#52525b', '#15803d', '#a1a1aa', '#d4d4d8'];
@@ -17,14 +17,30 @@ const CLIENT_LABELS: Record<string, string> = {
   desktop: '电脑网页端'
 };
 
+type CleanupMode = 'all' | 'older_7' | 'older_30' | 'ip';
+
 export function AnalyticsPanel() {
   const [days, setDays] = useState<number>(14);
   const [data, setData] = useState<AnalyticsOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [selectedProvince, setSelectedProvince] = useState<string>('');
   const [searchIp, setSearchIp] = useState('');
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
+
+  const [clearDialogOpen, setClearDialogOpen] = useState(false);
+  const [cleanupMode, setCleanupMode] = useState<CleanupMode>('all');
+  const [targetIp, setTargetIp] = useState('');
+  const [clearGeoCache, setClearGeoCache] = useState(false);
+  const [clearing, setClearing] = useState(false);
+
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const pressedOutsideRef = useRef(false);
+  const dialogTitleId = useId();
+  const clearGeoSwitchId = useId();
+  const targetIpInputId = useId();
 
   const load = (d = days) => {
     setLoading(true);
@@ -40,6 +56,29 @@ export function AnalyticsPanel() {
     load(days);
   }, [days]);
 
+  useEffect(() => {
+    const el = dialogRef.current;
+    if (!el) return;
+    if (clearDialogOpen && !el.open && typeof el.showModal === 'function') {
+      el.showModal();
+    } else if (!clearDialogOpen && el.open) {
+      el.close();
+    }
+  }, [clearDialogOpen]);
+
+  const distinctRecentIps = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const v of data?.recentVisits || []) {
+      if (v.ip && !seen.has(v.ip)) {
+        seen.add(v.ip);
+        out.push(v.ip);
+        if (out.length >= 6) break;
+      }
+    }
+    return out;
+  }, [data]);
+
   const filteredVisits = useMemo(() => {
     const list = data?.recentVisits || [];
     const q = searchIp.trim().toLowerCase();
@@ -54,6 +93,72 @@ export function AnalyticsPanel() {
       );
     });
   }, [data, selectedProvince, searchIp]);
+
+  const openClearDialog = (presetMode: CleanupMode = 'all', presetIp = '') => {
+    setCleanupMode(presetMode);
+    setTargetIp(presetIp || (presetMode === 'ip' ? distinctRecentIps[0] || '' : ''));
+    setClearGeoCache(false);
+    setError('');
+    setClearDialogOpen(true);
+  };
+
+  const handleDeleteSingle = async (id: number) => {
+    setDeletingId(id);
+    setError('');
+    setNotice('');
+    try {
+      await api.adminDeleteVisit(id);
+      setNotice(`已删除访问记录 #${id}`);
+      load(days);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '删除访问记录失败');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const handleConfirmClear = async () => {
+    if (cleanupMode === 'ip' && !targetIp.trim()) {
+      setError('请先填写或选择一个要清理的 IP 地址');
+      return;
+    }
+    setClearing(true);
+    setError('');
+    setNotice('');
+    try {
+      const payload =
+        cleanupMode === 'older_7'
+          ? { mode: 'older_than' as const, olderThanDays: 7, clearGeoCache }
+          : cleanupMode === 'older_30'
+            ? { mode: 'older_than' as const, olderThanDays: 30, clearGeoCache }
+            : cleanupMode === 'ip'
+              ? { mode: 'ip' as const, ip: targetIp.trim(), clearGeoCache }
+              : { mode: 'all' as const, clearGeoCache };
+      const res = await api.adminClearAnalytics(payload);
+      setClearDialogOpen(false);
+      if (cleanupMode === 'all') {
+        setSelectedProvince('');
+        setSearchIp('');
+      }
+      setNotice(
+        res.deleted > 0
+          ? `已成功清理 ${res.deleted} 条访问与 IP 记录${clearGeoCache ? '（并刷新归属地缓存）' : ''}`
+          : '没有符合条件的记录需要清理'
+      );
+      load(days);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '清理访问记录失败');
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  const isPointerOutsideDialog = (e: React.PointerEvent<HTMLDialogElement>) => {
+    const el = dialogRef.current;
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
 
   const trend = data?.dailyTrend || [];
   const maxTrendVal = Math.max(1, ...trend.map((p) => Math.max(p.uniqueVisitors, p.totalEvents)));
@@ -110,10 +215,19 @@ export function AnalyticsPanel() {
           <button type="button" className="btn btn-outline btn-sm" onClick={() => load(days)}>
             刷新
           </button>
+          <button
+            type="button"
+            className="btn btn-danger btn-sm"
+            disabled={(data?.summary.totalEvents ?? 0) === 0}
+            onClick={() => openClearDialog('all')}
+          >
+            清理记录
+          </button>
         </div>
       </div>
 
-      {error && <div className="badge badge-danger" style={{ padding: '8px 14px' }}>{error}</div>}
+      {error && <div className="badge badge-danger" style={{ padding: '8px 14px', justifySelf: 'start' }}>{error}</div>}
+      {notice && <div className="badge badge-success" style={{ padding: '8px 14px', justifySelf: 'start' }}>{notice}</div>}
 
       {/* Balanced 3x2 Architectural Hairline KPI Strip */}
       <div className="metric-strip metric-strip-3" role="region" aria-label="用户规模指标">
@@ -399,14 +513,24 @@ export function AnalyticsPanel() {
             实时访问 IP 与归属地明细（{filteredVisits.length}）
             {selectedProvince ? ` · ${selectedProvince}` : ''}
           </h2>
-          <input
-            type="search"
-            className="input"
-            style={{ maxInlineSize: 280 }}
-            placeholder="搜索 IP、省份、城市或运营商..."
-            value={searchIp}
-            onChange={(e) => setSearchIp(e.target.value)}
-          />
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <input
+              type="search"
+              className="input"
+              style={{ inlineSize: 240, maxInlineSize: '100%' }}
+              placeholder="搜索 IP、省份、城市或运营商..."
+              value={searchIp}
+              onChange={(e) => setSearchIp(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn btn-outline btn-sm"
+              disabled={(data?.summary.totalEvents ?? 0) === 0}
+              onClick={() => openClearDialog('ip', searchIp.trim())}
+            >
+              按 IP 清理
+            </button>
+          </div>
         </div>
 
         <div tabIndex={0} role="region" aria-label="实时访问 IP 与归属地明细表" className="table-wrapper">
@@ -420,6 +544,7 @@ export function AnalyticsPanel() {
                 <th>终端</th>
                 <th>行为事件</th>
                 <th>版本</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
@@ -443,11 +568,32 @@ export function AnalyticsPanel() {
                   <td data-label="版本" className="mono">
                     {v.appVersion ? `v${v.appVersion}` : '网页'}
                   </td>
+                  <td data-label="操作">
+                    <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        style={{ minBlockSize: 30, padding: '0 10px', fontSize: 12 }}
+                        disabled={deletingId === v.id}
+                        onClick={() => void handleDeleteSingle(v.id)}
+                      >
+                        {deletingId === v.id ? '删除中' : '删除'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ minBlockSize: 30, padding: '0 8px', fontSize: 12 }}
+                        onClick={() => openClearDialog('ip', v.ip)}
+                      >
+                        清同 IP
+                      </button>
+                    </div>
+                  </td>
                 </tr>
               ))}
               {filteredVisits.length === 0 && (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 26 }}>
+                  <td colSpan={8} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 26 }}>
                     暂无匹配的访问记录
                   </td>
                 </tr>
@@ -456,6 +602,135 @@ export function AnalyticsPanel() {
           </table>
         </div>
       </section>
+
+      {/* Native Top-Layer Cleanup Confirmation Dialog (with light-dismiss + fallback) */}
+      <dialog
+        ref={dialogRef}
+        aria-labelledby={dialogTitleId}
+        {...({ closedby: 'any' } as Record<string, string>)}
+        onClose={() => {
+          if (dialogRef.current) dialogRef.current.returnValue = '';
+          setClearDialogOpen(false);
+        }}
+        onPointerDown={(e) => {
+          if (!('closedBy' in HTMLDialogElement.prototype)) {
+            pressedOutsideRef.current = isPointerOutsideDialog(e);
+          }
+        }}
+        onPointerUp={(e) => {
+          if (!('closedBy' in HTMLDialogElement.prototype) && pressedOutsideRef.current && isPointerOutsideDialog(e)) {
+            setClearDialogOpen(false);
+          }
+          pressedOutsideRef.current = false;
+        }}
+      >
+        <div className="modal-header">
+          <h1 id={dialogTitleId} style={{ fontSize: 18 }}>
+            清理访问与 IP 统计记录
+          </h1>
+          <p style={{ margin: '6px 0 0', fontSize: 13, color: 'var(--ink-secondary)' }}>
+            当前共存储 {data?.summary.totalEvents ?? 0} 条访问事件，清理后不可恢复并会写入后台操作审计。
+          </p>
+        </div>
+
+        <div className="modal-body">
+          <div style={{ display: 'grid', gap: 8 }}>
+            {[
+              { id: 'all' as CleanupMode, title: '清空全部访问与 IP 记录', desc: '将累计 UV、省份分布与明细表全部重置归零' },
+              { id: 'ip' as CleanupMode, title: '按指定 IP 清理全部记录', desc: '适合清除本机或测试环境产生的访问数据' },
+              { id: 'older_7' as CleanupMode, title: '清理 7 天前的历史记录', desc: '保留近 7 日活跃数据，仅移除更早的记录' },
+              { id: 'older_30' as CleanupMode, title: '清理 30 天前的历史记录', desc: '保留近 30 日数据，回收更早的历史访问明细' }
+            ].map((opt) => {
+              const selected = cleanupMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setCleanupMode(opt.id)}
+                  style={{
+                    textAlign: 'start',
+                    padding: '12px 14px',
+                    borderRadius: 'var(--radius-sm)',
+                    border: `1px solid ${selected ? 'var(--ink-primary)' : 'var(--border-hairline)'}`,
+                    background: selected ? 'var(--surface-console)' : '#ffffff',
+                    cursor: 'pointer',
+                    display: 'grid',
+                    gap: 3
+                  }}
+                >
+                  <span style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--ink-primary)' }}>{opt.title}</span>
+                  <span style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>{opt.desc}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {cleanupMode === 'ip' && (
+            <div className="field">
+              <label htmlFor={targetIpInputId}>要清理的来源 IP 地址</label>
+              <input
+                id={targetIpInputId}
+                type="text"
+                className="input mono"
+                placeholder="例如：113.108.1.1"
+                value={targetIp}
+                onChange={(e) => setTargetIp(e.target.value)}
+              />
+              {distinctRecentIps.length > 0 && (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBlockStart: 4 }}>
+                  {distinctRecentIps.map((ip) => (
+                    <button
+                      key={ip}
+                      type="button"
+                      className={`btn btn-sm mono ${targetIp.trim() === ip ? 'btn-primary' : 'btn-secondary'}`}
+                      style={{ minBlockSize: 28, padding: '0 9px', fontSize: 11.5 }}
+                      onClick={() => setTargetIp(ip)}
+                    >
+                      {ip}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="switch-row">
+            <label htmlFor={clearGeoSwitchId} style={{ cursor: 'pointer', display: 'grid', gap: 2 }}>
+              <span style={{ fontWeight: 500 }}>同时清空 IP 归属地缓存</span>
+              <span style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+                下次相同 IP 访问时会重新解析最新省份与运营商
+              </span>
+            </label>
+            <input
+              id={clearGeoSwitchId}
+              type="checkbox"
+              {...({ switch: '' } as Record<string, string>)}
+              checked={clearGeoCache}
+              onChange={(e) => setClearGeoCache(e.target.checked)}
+            />
+          </div>
+        </div>
+
+        <div className="modal-footer">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            autoFocus
+            disabled={clearing}
+            onClick={() => setClearDialogOpen(false)}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={clearing || (cleanupMode === 'ip' && !targetIp.trim())}
+            onClick={() => void handleConfirmClear()}
+          >
+            {clearing ? '正在清理...' : cleanupMode === 'all' ? '确认全部清空' : '确认清理'}
+          </button>
+        </div>
+      </dialog>
     </div>
   );
 }

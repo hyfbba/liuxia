@@ -213,3 +213,43 @@ func TestSignalOriginSpoofIPPendingPairAndRateLimit(t *testing.T) {
 		t.Fatalf("expected PAIR_REQUEST brute-force attempts to be rate limited")
 	}
 }
+
+func TestClientIdDeduplicationEvictsGhostPeer(t *testing.T) {
+	hub := signaling.NewHub([]byte("signal-salt-dedup-32-bytes-01234"), true)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/ws/signal", hub.ServeWS)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	dialWithClient := func(name, clientID string) *websocket.Conn {
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ws/signal?name=" + name + "&deviceType=desktop&clientId=" + clientID
+		hdr := http.Header{}
+		hdr.Set("X-Forwarded-For", "198.51.100.88")
+		c, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+		if err != nil {
+			t.Fatalf("dial %s: %v", name, err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+
+	phone := dialWithClient("Redmi", "android-phone-1")
+	_ = readUntilType(t, phone, "WELCOME")
+	_ = readUntilType(t, phone, "PEERS")
+
+	pcOld := dialWithClient("PC-Old", "browser-pc-1")
+	_ = readUntilType(t, pcOld, "WELCOME")
+	_ = readUntilType(t, phone, "PEERS")
+
+	// Second connection from same browser clientId must immediately evict pcOld (never show 2 PCs!)
+	pcNew := dialWithClient("PC-New", "browser-pc-1")
+	wNew := readUntilType(t, pcNew, "WELCOME")
+	peersOnPhone := readUntilType(t, phone, "PEERS")
+
+	if len(peersOnPhone.Peers) != 1 || peersOnPhone.Peers[0].PeerID != wNew.PeerID {
+		t.Fatalf("expected strictly 1 deduplicated PC peer (%s), got %+v", wNew.PeerID, peersOnPhone.Peers)
+	}
+	if stats := hub.Stats(); stats.OnlinePeers != 2 {
+		t.Fatalf("expected 2 total online peers (1 phone + 1 PC), got %+v", stats)
+	}
+}

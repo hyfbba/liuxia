@@ -28,7 +28,7 @@ object TransferProtocol {
 
         data class FileReject(val transferId: String, val reason: String) : Control
         data class TransferCancel(val transferId: String, val reason: String) : Control
-        data class FileDone(val transferId: String, val fileId: Int, val sha256: String) : Control
+        data class FileDone(val transferId: String, val fileId: Int, val sha256: String, val totalChunks: Int = 0) : Control
         data class FileAck(val transferId: String, val fileId: Int, val verified: Boolean) : Control
         data class TextMessage(val id: String, val text: String, val timestamp: Long) : Control
         data class Unknown(val type: String) : Control
@@ -85,12 +85,13 @@ object TransferProtocol {
             put("reason", reason)
         }.toString()
 
-    fun encodeFileDone(transferId: String, fileId: Int, sha256: String): String =
+    fun encodeFileDone(transferId: String, fileId: Int, sha256: String, totalChunks: Int = 0): String =
         JSONObject().apply {
             put("type", "FILE_DONE")
             put("transferId", transferId)
             put("fileId", fileId)
             put("sha256", sha256)
+            if (totalChunks > 0) put("totalChunks", totalChunks)
         }.toString()
 
     fun encodeFileAck(transferId: String, fileId: Int, verified: Boolean): String =
@@ -153,7 +154,8 @@ object TransferProtocol {
             "FILE_DONE" -> Control.FileDone(
                 obj.getString("transferId"),
                 obj.getInt("fileId"),
-                obj.optString("sha256", "")
+                obj.optString("sha256", ""),
+                obj.optInt("totalChunks", 0)
             )
             "FILE_ACK" -> Control.FileAck(
                 obj.getString("transferId"),

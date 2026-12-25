@@ -16,8 +16,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Android 14/15/16 (targetSdk 36) compliant dataSync foreground service for transfer keep-alive.
- * Avoids calling startForegroundService() per chunk by throttling updates via NotificationManager
- * once running, and uses stopService() cleanly so background restrictions never crash the app.
+ * Handles Android 15+ dataSync `onTimeout`, avoids start/stop notification races, and throttles
+ * progress refreshes via NotificationManager once running.
  */
 class TransferForegroundService : Service() {
 
@@ -27,15 +27,11 @@ class TransferForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            isRunning.set(false)
-            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
-            stopSelf()
-            return START_NOT_STICKY
-        }
         val title = intent?.getStringExtra(EXTRA_TITLE) ?: "流匣正在传输文件"
         val progress = intent?.getIntExtra(EXTRA_PROGRESS, 0) ?: 0
         val notification = buildNotification(this, title, progress)
+
+        // Always satisfy startForegroundService() contract first before deciding to stop
         val started = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceCompat.startForeground(
@@ -50,17 +46,36 @@ class TransferForegroundService : Service() {
             true
         }.getOrDefault(false)
 
-        if (started) {
-            isRunning.set(true)
-        } else {
+        if (!started || intent?.action == ACTION_STOP || !startRequested.get()) {
             isRunning.set(false)
-            stopSelf()
+            startRequested.set(false)
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
+
+        isRunning.set(true)
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int) {
+        handleFgsTimeout(startId)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleFgsTimeout(startId)
+    }
+
+    private fun handleFgsTimeout(startId: Int) {
+        isRunning.set(false)
+        startRequested.set(false)
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        stopSelf(startId)
     }
 
     override fun onDestroy() {
         isRunning.set(false)
+        startRequested.set(false)
         super.onDestroy()
     }
 
@@ -74,6 +89,7 @@ class TransferForegroundService : Service() {
         const val EXTRA_PROGRESS = "progress"
 
         private val isRunning = AtomicBoolean(false)
+        private val startRequested = AtomicBoolean(false)
         private val lastNotifyAtMs = AtomicLong(0L)
 
         private fun ensureChannel(context: Context) {
@@ -105,8 +121,7 @@ class TransferForegroundService : Service() {
         fun update(context: Context, title: String, progress: Int) {
             val now = System.currentTimeMillis()
             val prev = lastNotifyAtMs.get()
-            if (isRunning.get()) {
-                // Already foreground: throttle progress refreshes to <= 2.5 Hz using NotificationManager directly
+            if (isRunning.get() || !startRequested.compareAndSet(false, true)) {
                 if (progress in 1..99 && now - prev < 400L) return
                 lastNotifyAtMs.set(now)
                 runCatching {
@@ -118,7 +133,7 @@ class TransferForegroundService : Service() {
             }
 
             lastNotifyAtMs.set(now)
-            runCatching {
+            val launched = runCatching {
                 val i = Intent(context, TransferForegroundService::class.java).apply {
                     putExtra(EXTRA_TITLE, title)
                     putExtra(EXTRA_PROGRESS, progress)
@@ -128,11 +143,17 @@ class TransferForegroundService : Service() {
                 } else {
                     context.startService(i)
                 }
+                true
+            }.getOrDefault(false)
+            if (!launched) {
+                startRequested.set(false)
             }
         }
 
         fun stop(context: Context) {
-            if (!isRunning.getAndSet(false)) return
+            val wasRequested = startRequested.getAndSet(false)
+            val wasRunning = isRunning.getAndSet(false)
+            if (!wasRequested && !wasRunning) return
             runCatching {
                 context.stopService(Intent(context, TransferForegroundService::class.java))
             }

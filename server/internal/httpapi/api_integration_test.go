@@ -6,12 +6,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
+	"github.com/liuxia/server/internal/analytics"
 	"github.com/liuxia/server/internal/auth"
 	"github.com/liuxia/server/internal/cloudcfg"
 	"github.com/liuxia/server/internal/config"
@@ -43,6 +45,8 @@ func TestFullAdminAndClientLifecycle(t *testing.T) {
 	resSvc := resources.NewService(db, filepath.Join(dataDir, "resources"))
 	cfgSvc := cloudcfg.NewService(db)
 	telSvc := telemetry.NewService(db)
+	analyticsSvc := analytics.NewService(db)
+	analyticsSvc.DisableRemoteGeoLookup()
 
 	handler := httpapi.NewHandler(httpapi.Deps{
 		Config:    config.Config{DataDir: dataDir, AdminUser: "admin"},
@@ -54,6 +58,7 @@ func TestFullAdminAndClientLifecycle(t *testing.T) {
 		Resources: resSvc,
 		CloudCfg:  cfgSvc,
 		Telemetry: telSvc,
+		Analytics: analyticsSvc,
 	})
 
 	// Login as admin
@@ -229,6 +234,64 @@ func TestFullAdminAndClientLifecycle(t *testing.T) {
 	}
 	if dash.Relay.StoredUserBytes != 0 || dash.TotalDownloads < 1 || dash.CrashCount < 1 {
 		t.Fatalf("unexpected dashboard metrics: %+v", dash)
+	}
+
+	// 5. Verify admin analytics single-visit delete and bulk clear (and 401 when unauthenticated)
+	analyticsSvc.RecordEvent("113.108.1.99", "Mozilla/5.0", "web_visit", "desktop", "", "/", "")
+	analyticsSvc.RecordEvent("113.108.1.100", "Mozilla/5.0", "web_visit", "desktop", "", "/", "")
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/admin/analytics/clear", bytes.NewReader([]byte(`{"mode":"all"}`)))
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated analytics clear, got %d", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/admin/analytics?days=7", nil)
+	req.AddCookie(cookie)
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get analytics expected 200, got %d", rec.Code)
+	}
+	var ov analytics.Overview
+	if err := json.Unmarshal(rec.Body.Bytes(), &ov); err != nil {
+		t.Fatalf("decode analytics: %v", err)
+	}
+	if len(ov.RecentVisits) < 2 {
+		t.Fatalf("expected >= 2 recorded visits, got %d", len(ov.RecentVisits))
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/v1/admin/analytics/visits/%d", ov.RecentVisits[0].ID), nil)
+	req.AddCookie(cookie)
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete visit expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/admin/analytics/clear", bytes.NewReader([]byte(`{"mode":"all","clearGeoCache":true}`)))
+	req.AddCookie(cookie)
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear analytics expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var clearResp struct {
+		Deleted int64 `json:"deleted"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &clearResp); err != nil || clearResp.Deleted < 1 {
+		t.Fatalf("expected deleted >= 1, got %+v err=%v", clearResp, err)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/admin/analytics?days=7", nil)
+	req.AddCookie(cookie)
+	handler.ServeHTTP(rec, req)
+	var afterOv analytics.Overview
+	_ = json.Unmarshal(rec.Body.Bytes(), &afterOv)
+	if afterOv.Summary.TotalEvents != 0 || len(afterOv.RecentVisits) != 0 {
+		t.Fatalf("expected 0 events after clear, got %+v", afterOv.Summary)
 	}
 }
 

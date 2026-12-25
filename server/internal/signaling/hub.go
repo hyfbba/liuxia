@@ -23,10 +23,13 @@ const (
 	sessionTTL       = 2 * time.Hour
 	maxSignalSize    = 64 * 1024
 	pairReqMaxPerMin = 10
+	wsPongWait       = 35 * time.Second
+	wsPingPeriod     = 15 * time.Second
 )
 
 type peerConn struct {
 	id          string
+	clientID    string
 	name        string
 	deviceType  string
 	lanGroup    string
@@ -52,6 +55,13 @@ func (p *peerConn) send(m Message) error {
 	defer p.writeMu.Unlock()
 	_ = p.ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	return p.ws.WriteJSON(m)
+}
+
+func (p *peerConn) sendPing() error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	_ = p.ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	return p.ws.WriteMessage(websocket.PingMessage, nil)
 }
 
 type sessionRecord struct {
@@ -123,12 +133,17 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	default:
 		devType = "desktop"
 	}
+	clientID := strings.TrimSpace(r.URL.Query().Get("clientId"))
+	if len(clientID) > 64 {
+		clientID = clientID[:64]
+	}
 
 	clientIP := h.extractIP(r)
 	lanGroup := h.hashLAN(clientIP)
 
 	peer := &peerConn{
 		id:          randomHex(8),
+		clientID:    clientID,
 		name:        name,
 		deviceType:  devType,
 		lanGroup:    lanGroup,
@@ -136,8 +151,36 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		ws:          conn,
 	}
 
-	h.register(peer)
+	evicted := h.register(peer)
+	for _, old := range evicted {
+		_ = old.ws.Close()
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+		return nil
+	})
+
+	pingDone := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(wsPingPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if err := peer.sendPing(); err != nil {
+					_ = conn.Close()
+					return
+				}
+			case <-pingDone:
+				return
+			}
+		}
+	}()
+
 	defer func() {
+		close(pingDone)
 		h.unregister(peer)
 		_ = conn.Close()
 	}()
@@ -155,14 +198,31 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		if err := conn.ReadJSON(&msg); err != nil {
 			break
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
 		h.handleMessage(peer, msg)
 	}
 }
 
-func (h *Hub) register(p *peerConn) {
+func (h *Hub) register(p *peerConn) []*peerConn {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.pruneExpiredLocked(time.Now())
+
+	var evicted []*peerConn
+	if p.clientID != "" {
+		if grp := h.lanGroups[p.lanGroup]; grp != nil {
+			for oldID, oldPeer := range grp {
+				if oldPeer.clientID == p.clientID {
+					delete(grp, oldID)
+					delete(h.peers, oldID)
+					if oldPeer.pairCode != "" && h.pairCodes[oldPeer.pairCode] == oldID {
+						delete(h.pairCodes, oldPeer.pairCode)
+					}
+					evicted = append(evicted, oldPeer)
+				}
+			}
+		}
+	}
 
 	code := h.generateUniqueCodeLocked()
 	p.pairCode = code
@@ -174,10 +234,16 @@ func (h *Hub) register(p *peerConn) {
 		h.lanGroups[p.lanGroup] = make(map[string]*peerConn)
 	}
 	h.lanGroups[p.lanGroup][p.id] = p
+	return evicted
 }
 
 func (h *Hub) unregister(p *peerConn) {
 	h.mu.Lock()
+	cur, ok := h.peers[p.id]
+	if !ok || cur != p {
+		h.mu.Unlock()
+		return
+	}
 	delete(h.peers, p.id)
 	if p.pairCode != "" && h.pairCodes[p.pairCode] == p.id {
 		delete(h.pairCodes, p.pairCode)

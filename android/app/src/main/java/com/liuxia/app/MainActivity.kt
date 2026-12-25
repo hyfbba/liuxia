@@ -26,6 +26,8 @@ class MainActivity : ComponentActivity() {
         val app = application as LiuxiaApplication
         setContent {
             var themeMode by remember { mutableStateOf(app.endpointStore.getThemeMode()) }
+            var themePreset by remember { mutableStateOf(app.endpointStore.getThemePreset()) }
+            var customAccentArgb by remember { mutableStateOf(app.endpointStore.getCustomAccentArgb()) }
             var hapticsEnabled by remember { mutableStateOf(app.endpointStore.isHapticsEnabled()) }
             val systemDark = isSystemInDarkTheme()
             val resolvedDark = when (themeMode) {
@@ -53,14 +55,22 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LiuxiaTheme(darkTheme = resolvedDark, hapticsEnabled = hapticsEnabled) {
+            LiuxiaTheme(
+                darkTheme = resolvedDark,
+                presetKey = themePreset,
+                customAccentArgb = customAccentArgb,
+                hapticsEnabled = hapticsEnabled
+            ) {
                 LiuxiaAppShell(
+                    coordinator = app.transferCoordinator,
                     endpointStore = app.endpointStore,
                     cacheGovernance = app.cacheGovernance,
                     apiClient = app.apiClient,
                     processingWorkDir = app.processingWorkDir,
                     ocrRootDir = app.ocrRootDir,
                     themeMode = themeMode,
+                    themePreset = themePreset,
+                    customAccentArgb = customAccentArgb,
                     resolvedDarkTheme = resolvedDark,
                     hapticsEnabled = hapticsEnabled,
                     onHapticsChanged = { enabled ->
@@ -70,6 +80,14 @@ class MainActivity : ComponentActivity() {
                     onThemeModeChanged = { next ->
                         themeMode = next
                         app.endpointStore.setThemeMode(next)
+                    },
+                    onThemePresetChanged = { next ->
+                        themePreset = next
+                        app.endpointStore.setThemePreset(next)
+                    },
+                    onCustomAccentChanged = { argb ->
+                        customAccentArgb = argb
+                        app.endpointStore.setCustomAccentArgb(argb)
                     }
                 )
             }

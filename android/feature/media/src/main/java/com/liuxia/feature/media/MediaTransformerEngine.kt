@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.ScaleAndRotateTransformation
@@ -20,8 +21,11 @@ import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
 import com.liuxia.core.network.CloudConfigDto
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -46,18 +50,33 @@ data class MediaTransformRequest(
 
 class MediaTransformerEngine(private val context: Context) {
 
-    fun probeDurationAndHeight(uri: Uri): Pair<Long, Int> {
+    private data class ProbedVideoInfo(val durationMs: Long, val displayWidth: Int, val displayHeight: Int) {
+        val shortSide: Int get() = minOf(displayWidth, displayHeight).coerceAtLeast(360)
+    }
+
+    private fun probeVideoInfo(uri: Uri): ProbedVideoInfo {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(context, uri)
             val dur = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 1080
-            dur to h
+            val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 1920
+            val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 1080
+            val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            if (rot == 90 || rot == 270) {
+                ProbedVideoInfo(dur, rawH.coerceAtLeast(16), rawW.coerceAtLeast(16))
+            } else {
+                ProbedVideoInfo(dur, rawW.coerceAtLeast(16), rawH.coerceAtLeast(16))
+            }
         } catch (_: Throwable) {
-            0L to 1080
+            ProbedVideoInfo(0L, 1920, 1080)
         } finally {
             runCatching { retriever.release() }
         }
+    }
+
+    fun probeDurationAndHeight(uri: Uri): Pair<Long, Int> {
+        val info = probeVideoInfo(uri)
+        return info.durationMs to info.shortSide
     }
 
     @OptIn(UnstableApi::class)
@@ -65,7 +84,9 @@ class MediaTransformerEngine(private val context: Context) {
         req: MediaTransformRequest,
         onProgress: (Float) -> Unit
     ): File {
-        req.outputFile.parentFile?.mkdirs()
+        withContext(Dispatchers.IO) {
+            req.outputFile.parentFile?.mkdirs()
+        }
         if (req.mode == MediaOperationMode.TO_GIF) {
             return GifEncoder.exportVideoSegmentToGif(
                 context = context,
@@ -77,14 +98,25 @@ class MediaTransformerEngine(private val context: Context) {
             )
         }
 
-        val (durationMs, srcHeight) = probeDurationAndHeight(req.sourceUri)
-        val effectiveDuration = if (req.trimEndMs > req.trimStartMs) req.trimEndMs - req.trimStartMs else durationMs
+        val videoInfo = withContext(Dispatchers.IO) {
+            probeVideoInfo(req.sourceUri)
+        }
+        val durationMs = videoInfo.durationMs
+        val srcShortSide = videoInfo.shortSide
+        val shouldClip = req.mode == MediaOperationMode.TRIM &&
+            req.trimEndMs > req.trimStartMs &&
+            (req.trimStartMs > 0L || (durationMs > 0L && req.trimEndMs < durationMs - 100L))
+        if (req.mode == MediaOperationMode.TRIM && req.trimEndMs - req.trimStartMs < 200L) {
+            error("裁剪片段过短，请至少保留 0.2 秒以上")
+        }
+        val effectiveDuration = if (shouldClip) req.trimEndMs - req.trimStartMs else durationMs
         val isAudioOnly = req.mode == MediaOperationMode.EXTRACT_AUDIO
         val plan = if (req.mode == MediaOperationMode.COMPRESS) {
+            require(effectiveDuration > 0L) { "无法读取视频时长，请换一个本地视频文件" }
             TargetBitrateCalculator.compute(
-                durationMs = effectiveDuration.coerceAtLeast(1_000L),
+                durationMs = effectiveDuration,
                 targetBytes = req.targetBytes,
-                sourceHeight = srcHeight,
+                sourceHeight = srcShortSide,
                 cloudConfig = req.cloudConfig
             ).getOrThrow()
         } else {
@@ -93,95 +125,120 @@ class MediaTransformerEngine(private val context: Context) {
 
         return suspendCancellableCoroutine { cont ->
             val mainHandler = Handler(Looper.getMainLooper())
+            val cancelled = AtomicBoolean(false)
             mainHandler.post {
-                val mediaItemBuilder = MediaItem.Builder().setUri(req.sourceUri)
-                if (req.trimEndMs > req.trimStartMs) {
-                    mediaItemBuilder.setClippingConfiguration(
-                        MediaItem.ClippingConfiguration.Builder()
-                            .setStartPositionMs(req.trimStartMs.coerceAtLeast(0L))
-                            .setEndPositionMs(req.trimEndMs)
-                            .build()
-                    )
-                }
-
-                val videoEffects = buildList {
-                    if (!isAudioOnly && plan != null && plan.targetHeight < srcHeight) {
-                        add(Presentation.createForHeight(plan.targetHeight))
-                    }
-                    if (!isAudioOnly && req.rotationDegrees != 0f) {
-                        add(
-                            ScaleAndRotateTransformation.Builder()
-                                .setRotationDegrees(req.rotationDegrees)
-                                .build()
-                        )
-                    }
-                }
-
-                val editedItem = EditedMediaItem.Builder(mediaItemBuilder.build())
-                    .setRemoveAudio(req.mode == MediaOperationMode.REMOVE_AUDIO)
-                    .setRemoveVideo(isAudioOnly)
-                    .setEffects(Effects(emptyList(), videoEffects))
-                    .build()
-
-                val progressHolder = ProgressHolder()
+                if (cancelled.get() || !cont.isActive) return@post
                 var poller: Runnable? = null
-
-                val builder = Transformer.Builder(context)
-                // Only attach video encoder settings & MIME when video compression is requested;
-                // never bind video encoder config on EXTRACT_AUDIO (avoids Media3 crash on audio-only exports)
-                if (!isAudioOnly && plan != null) {
-                    val encoderFactory = DefaultEncoderFactory.Builder(context)
-                        .setRequestedVideoEncoderSettings(
-                            VideoEncoderSettings.Builder()
-                                .setBitrate(plan.videoBitrateBps)
+                var transformer: Transformer? = null
+                try {
+                    val mediaItemBuilder = MediaItem.Builder().setUri(req.sourceUri)
+                    if (shouldClip) {
+                        mediaItemBuilder.setClippingConfiguration(
+                            MediaItem.ClippingConfiguration.Builder()
+                                .setStartPositionMs(req.trimStartMs.coerceAtLeast(0L))
+                                .setEndPositionMs(req.trimEndMs)
                                 .build()
                         )
+                    }
+
+                    val videoEffects = buildList {
+                        if (!isAudioOnly && plan != null && plan.targetHeight < srcShortSide) {
+                            val scale = plan.targetHeight.toDouble() / srcShortSide.toDouble()
+                            val outW = ((videoInfo.displayWidth * scale).toInt() and 0x7FFFFFFE).coerceAtLeast(16)
+                            val outH = ((videoInfo.displayHeight * scale).toInt() and 0x7FFFFFFE).coerceAtLeast(16)
+                            add(Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_SCALE_TO_FIT))
+                        }
+                        if (!isAudioOnly && req.rotationDegrees != 0f) {
+                            add(
+                                ScaleAndRotateTransformation.Builder()
+                                    .setRotationDegrees(req.rotationDegrees)
+                                    .build()
+                            )
+                        }
+                    }
+
+                    val editedItem = EditedMediaItem.Builder(mediaItemBuilder.build())
+                        .setRemoveAudio(req.mode == MediaOperationMode.REMOVE_AUDIO)
+                        .setRemoveVideo(isAudioOnly)
+                        .setEffects(Effects(emptyList(), videoEffects))
                         .build()
-                    builder
-                        .setEncoderFactory(encoderFactory)
-                        .setVideoMimeType(plan.preferredVideoMimeType)
-                }
 
-                val transformer = builder
-                    .addListener(object : Transformer.Listener {
-                        override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                            poller?.let(mainHandler::removeCallbacks)
-                            onProgress(1f)
-                            if (cont.isActive) cont.resume(req.outputFile)
-                        }
-
-                        override fun onError(
-                            composition: Composition,
-                            exportResult: ExportResult,
-                            exportException: ExportException
-                        ) {
-                            poller?.let(mainHandler::removeCallbacks)
-                            req.outputFile.delete()
-                            if (cont.isActive) cont.resumeWithException(exportException)
-                        }
-                    })
-                    .build()
-
-                poller = object : Runnable {
-                    override fun run() {
-                        val state = transformer.getProgress(progressHolder)
-                        if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
-                            onProgress((progressHolder.progress / 100f).coerceIn(0f, 1f))
-                        }
-                        if (cont.isActive) mainHandler.postDelayed(this, 200L)
+                    val progressHolder = ProgressHolder()
+                    val builder = Transformer.Builder(context)
+                    if (isAudioOnly) {
+                        // Force AAC so WebM/MKV Opus/Vorbis audio muxes cleanly into .m4a
+                        builder.setAudioMimeType(MimeTypes.AUDIO_AAC)
+                    } else if (plan != null) {
+                        val encoderFactory = DefaultEncoderFactory.Builder(context)
+                            .setRequestedVideoEncoderSettings(
+                                VideoEncoderSettings.Builder()
+                                    .setBitrate(plan.videoBitrateBps)
+                                    .build()
+                            )
+                            .build()
+                        builder
+                            .setEncoderFactory(encoderFactory)
+                            .setVideoMimeType(plan.preferredVideoMimeType)
                     }
-                }
 
-                cont.invokeOnCancellation {
-                    mainHandler.post {
-                        poller?.let(mainHandler::removeCallbacks)
-                        transformer.cancel()
-                        req.outputFile.delete()
+                    val builtTransformer = builder
+                        .addListener(object : Transformer.Listener {
+                            override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                                poller?.let(mainHandler::removeCallbacks)
+                                onProgress(1f)
+                                if (cont.isActive) cont.resume(req.outputFile)
+                            }
+
+                            override fun onError(
+                                composition: Composition,
+                                exportResult: ExportResult,
+                                exportException: ExportException
+                            ) {
+                                poller?.let(mainHandler::removeCallbacks)
+                                runCatching { req.outputFile.delete() }
+                                if (cont.isActive) cont.resumeWithException(exportException)
+                            }
+                        })
+                        .build()
+                    transformer = builtTransformer
+
+                    poller = object : Runnable {
+                        override fun run() {
+                            if (cancelled.get() || !cont.isActive) return
+                            val state = runCatching { builtTransformer.getProgress(progressHolder) }
+                                .getOrDefault(Transformer.PROGRESS_STATE_NOT_STARTED)
+                            if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                                onProgress((progressHolder.progress / 100f).coerceIn(0f, 1f))
+                            }
+                            if (!cancelled.get() && cont.isActive) {
+                                mainHandler.postDelayed(this, 200L)
+                            }
+                        }
                     }
-                }
 
-                transformer.start(editedItem, req.outputFile.absolutePath)
-                mainHandler.postDelayed(poller!!, 200L)
+                    cont.invokeOnCancellation {
+                        cancelled.set(true)
+                        mainHandler.post {
+                            poller?.let(mainHandler::removeCallbacks)
+                            runCatching { builtTransformer.cancel() }
+                            runCatching { req.outputFile.delete() }
+                        }
+                    }
+
+                    if (cancelled.get() || !cont.isActive) {
+                        runCatching { builtTransformer.cancel() }
+                        runCatching { req.outputFile.delete() }
+                        return@post
+                    }
+
+                    builtTransformer.start(editedItem, req.outputFile.absolutePath)
+                    mainHandler.postDelayed(poller!!, 200L)
+                } catch (t: Throwable) {
+                    poller?.let(mainHandler::removeCallbacks)
+                    runCatching { transformer?.cancel() }
+                    runCatching { req.outputFile.delete() }
+                    if (cont.isActive) cont.resumeWithException(t)
+                }
             }
         }
     }

@@ -74,7 +74,7 @@ import kotlinx.coroutines.withContext
 
 @Composable
 fun DeviceContentPickerPanel(
-    onSendItems: (List<SelectableDeviceItem>) -> Unit,
+    onSendItems: (List<SelectableDeviceItem>) -> Boolean,
     onOpenSystemSafPicker: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
     modifier: Modifier = Modifier,
@@ -255,8 +255,9 @@ fun DeviceContentPickerPanel(
                 enabled = selected.isNotEmpty(),
                 onClick = {
                     val payload = selected.toList()
-                    selected.clear()
-                    onSendItems(payload)
+                    if (onSendItems(payload)) {
+                        selected.clear()
+                    }
                 },
                 modifier = Modifier.weight(1f)
             )

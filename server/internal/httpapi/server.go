@@ -455,6 +455,58 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			writeJSON(w, http.StatusOK, ov)
 		})))
+
+		mux.Handle("DELETE /api/v1/admin/analytics/visits/{id}", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+			if err != nil || id <= 0 {
+				writeError(w, http.StatusBadRequest, "访问记录 ID 无效")
+				return
+			}
+			if err := deps.Analytics.DeleteVisit(r.Context(), id); err != nil {
+				if errors.Is(err, analytics.ErrNotFound) {
+					writeError(w, http.StatusNotFound, "访问记录不存在")
+					return
+				}
+				writeError(w, http.StatusInternalServerError, "删除访问记录失败")
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "analytics.visit.delete", fmt.Sprintf("%d", id), map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+		})))
+
+		mux.Handle("POST /api/v1/admin/analytics/clear", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var opts analytics.ClearOptions
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&opts); err != nil {
+				writeError(w, http.StatusBadRequest, "清理参数格式无效")
+				return
+			}
+			deleted, err := deps.Analytics.ClearVisits(r.Context(), opts)
+			if errors.Is(err, analytics.ErrInvalidClearMode) {
+				writeError(w, http.StatusBadRequest, "清理条件无效，请检查天数或 IP 地址")
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "清理访问记录失败")
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			target := strings.TrimSpace(opts.Mode)
+			if target == "" {
+				target = "all"
+			}
+			if target == "ip" && strings.TrimSpace(opts.IP) != "" {
+				target = "ip:" + strings.TrimSpace(opts.IP)
+			}
+			_ = deps.Auth.RecordAudit(r.Context(), user, "analytics.clear", target, map[string]any{
+				"mode":          opts.Mode,
+				"olderThanDays": opts.OlderThanDays,
+				"ip":            strings.TrimSpace(opts.IP),
+				"clearGeoCache": opts.ClearGeoCache,
+				"deleted":       deleted,
+			}, extractClientIP(r, deps.Config.TrustProxy))
+			writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "deleted": deleted})
+		})))
 	}
 
 	// Admin Announcements CRUD

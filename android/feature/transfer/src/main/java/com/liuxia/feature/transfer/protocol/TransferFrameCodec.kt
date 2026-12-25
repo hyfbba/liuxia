@@ -12,8 +12,8 @@ data class ChunkFrame(
 
 object TransferFrameCodec {
     const val HEADER_BYTES = 12
-    // 128 KB payload stays well within WebRTC 256 KB maxMessageSize while saturating Gigabit LAN links
-    const val DEFAULT_CHUNK_SIZE = 128 * 1024
+    // 64 KB payload hits the Chrome/Android libwebrtc SCTP sweet spot across 4 parallel DataChannels
+    const val DEFAULT_CHUNK_SIZE = 64 * 1024
 
     fun hashTransferId(transferId: String): Int {
         var h = 2166136261L

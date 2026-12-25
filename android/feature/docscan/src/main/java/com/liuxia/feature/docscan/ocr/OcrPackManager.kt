@@ -15,7 +15,18 @@ class OcrPackManager(
 ) {
     private val tessDataDir: File = File(tessRootDir, "tessdata").apply { mkdirs() }
 
-    fun isLanguageInstalled(langCode: String): Boolean = File(tessDataDir, "$langCode.traineddata").exists()
+    fun isLanguageInstalled(langCode: String): Boolean {
+        val f = File(tessDataDir, "$langCode.traineddata")
+        return f.exists() && f.length() > 1024L
+    }
+
+    fun listInstalledLanguages(): List<String> {
+        return tessDataDir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".traineddata") && it.length() > 1024L }
+            ?.map { it.name.removeSuffix(".traineddata") }
+            ?.sorted()
+            .orEmpty()
+    }
 
     fun getTessRootDir(): File = tessRootDir
 
@@ -27,15 +38,22 @@ class OcrPackManager(
         langCode: String,
         onProgress: (Float) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
+        tessDataDir.mkdirs()
+        val staging = File(tessDataDir, "$langCode.traineddata.verifying")
         val dest = File(tessDataDir, "$langCode.traineddata")
-        val dl = apiClient.downloadFileWithProgress(pack.downloadUrl, dest, onProgress)
+        val dl = apiClient.downloadFileWithProgress(pack.downloadUrl, staging, onProgress)
         dl.mapCatching { downloaded ->
             val actualHash = StreamingHash.sha256Hex(downloaded)
             if (pack.sha256.isNotBlank() && !actualHash.equals(pack.sha256, ignoreCase = true)) {
                 downloaded.delete()
                 error("语言包 SHA-256 校验失败，已自动删除损坏文件")
             }
-            downloaded
+            if (dest.exists()) dest.delete()
+            if (!downloaded.renameTo(dest)) {
+                downloaded.copyTo(dest, overwrite = true)
+                downloaded.delete()
+            }
+            dest
         }
     }
 
@@ -50,14 +68,20 @@ class OfflineOcrEngine(private val packManager: OcrPackManager) {
                 require(packManager.isLanguageInstalled(langCode)) {
                     "尚未下载 $langCode 离线语言包，请先按需下载（不占基础安装包体积）"
                 }
+                val argbBitmap = if (bitmap.config == Bitmap.Config.ARGB_8888) {
+                    bitmap
+                } else {
+                    bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: error("内存不足，无法转换图片格式")
+                }
                 val tess = TessBaseAPI()
                 try {
                     val ok = tess.init(packManager.getTessRootDir().absolutePath, langCode)
                     check(ok) { "离线文字识别引擎初始化失败" }
-                    tess.setImage(bitmap)
+                    tess.setImage(argbBitmap)
                     tess.utF8Text.orEmpty().trim()
                 } finally {
                     tess.recycle()
+                    if (argbBitmap !== bitmap) argbBitmap.recycle()
                 }
             }
         }

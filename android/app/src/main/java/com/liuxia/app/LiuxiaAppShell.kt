@@ -1,7 +1,10 @@
 package com.liuxia.app
 
+import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.spring
@@ -14,6 +17,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,7 +36,9 @@ import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
@@ -48,6 +54,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,10 +64,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.liuxia.app.profile.AppUpdater
 import com.liuxia.app.profile.ProfileScreen
 import com.liuxia.core.common.CacheGovernance
 import com.liuxia.core.common.SafeFileNames
+import com.liuxia.core.network.AnnouncementDto
+import com.liuxia.core.network.DownloadProgress
 import com.liuxia.core.network.EndpointStore
 import com.liuxia.core.network.LiuxiaApiClient
 import com.liuxia.core.network.ReleaseDto
@@ -78,52 +90,71 @@ import com.liuxia.feature.docscan.ui.DocScanHubScreen
 import com.liuxia.feature.media.ui.MediaStudioScreen
 import com.liuxia.feature.transfer.engine.TransferCoordinator
 import com.liuxia.feature.transfer.ui.TransferScreen
+import com.liuxia.feature.vault.QrToolEngine
 import com.liuxia.feature.vault.ui.QrCameraScannerDialog
 import com.liuxia.feature.vault.ui.VaultAndToolsScreen
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
 
 @Composable
 fun LiuxiaAppShell(
+    coordinator: TransferCoordinator,
     endpointStore: EndpointStore,
     cacheGovernance: CacheGovernance,
     apiClient: LiuxiaApiClient,
     processingWorkDir: File,
     ocrRootDir: File,
     themeMode: String = "system",
+    themePreset: String = "obsidian",
+    customAccentArgb: Int = 0xFF1A5D47.toInt(),
     resolvedDarkTheme: Boolean = false,
     hapticsEnabled: Boolean = true,
     onHapticsChanged: (Boolean) -> Unit = {},
-    onThemeModeChanged: (String) -> Unit = {}
+    onThemeModeChanged: (String) -> Unit = {},
+    onThemePresetChanged: (String) -> Unit = {},
+    onCustomAccentChanged: (Int) -> Unit = {}
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val backdrop = rememberLiuxiaBackdrop()
-    val coordinator = remember(context) {
-        TransferCoordinator(context.applicationContext, endpointStore, cacheGovernance)
-    }
     val transferState by coordinator.uiState.collectAsState()
 
-    DisposableEffect(coordinator) {
-        onDispose { coordinator.close() }
-    }
-
     var startupUpdate by remember { mutableStateOf<ReleaseDto?>(null) }
-    var startupUpdateProgress by remember { mutableStateOf<Float?>(null) }
+    var startupUpdateProgress by remember { mutableStateOf<DownloadProgress?>(null) }
     var startupUpdateError by remember { mutableStateOf<String?>(null) }
     val startupUpdater = remember(context, cacheGovernance) { AppUpdater(context, apiClient, cacheGovernance) }
 
-    LaunchedEffect(Unit) {
-        if (endpointStore.isAutoCheckUpdateEnabled()) {
-            runCatching {
-                apiClient.fetchCloudConfig(
-                    brand = android.os.Build.BRAND,
-                    model = android.os.Build.MODEL,
-                    sdk = android.os.Build.VERSION.SDK_INT
-                )
+    // Global live announcements pushed from Admin Console (auto-synced on startup, ON_RESUME, and foreground poll)
+    var activeAnnouncements by remember { mutableStateOf<List<AnnouncementDto>>(emptyList()) }
+    var popupAnnouncement by remember { mutableStateOf<AnnouncementDto?>(null) }
+
+    suspend fun refreshAnnouncements() {
+        apiClient.fetchActiveAnnouncements().onSuccess { list ->
+            val matched = list.filter { ann ->
+                ann.targetVersion.isBlank() ||
+                    ann.targetVersion.equals(BuildConfig.VERSION_NAME, ignoreCase = true) ||
+                    ann.targetVersion.equals("v${BuildConfig.VERSION_NAME}", ignoreCase = true)
             }
+            activeAnnouncements = matched
+            val top = matched.firstOrNull()
+            if (top != null && top.signature != endpointStore.getLastDismissedAnnouncementSig()) {
+                popupAnnouncement = top
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        coordinator.connectSignalingIfNeeded()
+        launch { refreshAnnouncements() }
+        if (endpointStore.isAutoCheckUpdateEnabled()) {
             val primaryAbi = android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
             apiClient.checkUpdate(
                 versionCode = BuildConfig.VERSION_CODE,
@@ -137,6 +168,20 @@ fun LiuxiaAppShell(
                 }
             }
         }
+        while (isActive) {
+            delay(45_000L)
+            refreshAnnouncements()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                scope.launch { refreshAnnouncements() }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val tabs = remember {
@@ -149,11 +194,68 @@ fun LiuxiaAppShell(
     }
 
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { tabs.size })
-    var processingSubTab by remember { mutableIntStateOf(0) } // 0 = 文档与水印, 1 = 视频工坊
+    val isPagerDragged by pagerState.interactionSource.collectIsDraggedAsState()
+    var pagerSwipeActive by remember { mutableStateOf(false) }
+    var requestedTab by rememberSaveable { mutableIntStateOf(0) }
+    var pagerScrollJob by remember { mutableStateOf<Job?>(null) }
+    var processingSubTab by rememberSaveable { mutableIntStateOf(0) } // 0 = 文档与水印, 1 = 视频工坊
     var pendingShareUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var lowPowerGlass by remember { mutableStateOf(endpointStore.isLowPowerGlassEnabled()) }
     var showLiveQrScanner by remember { mutableStateOf(false) }
     var scannedNonTransferQr by remember { mutableStateOf<String?>(null) }
+
+    val galleryQrLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        scope.launch {
+            val decoded = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                    var sample = 1
+                    while (bounds.outWidth / sample > 1600 || bounds.outHeight / sample > 1600) sample *= 2
+                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                        ?: return@runCatching null
+                    try {
+                        QrToolEngine.decodeFromBitmap(bmp).getOrNull()
+                    } finally {
+                        bmp.recycle()
+                    }
+                }.getOrNull()
+            }
+            if (!decoded.isNullOrBlank()) {
+                val trimmed = decoded.trim()
+                if (trimmed.startsWith("{") && trimmed.contains("\"code\"")) {
+                    coordinator.handleScannedQr(trimmed)
+                    requestedTab = 0
+                    pagerScrollJob?.cancel()
+                    pagerScrollJob = scope.launch {
+                        pagerState.animateScrollToPage(0, animationSpec = spring(dampingRatio = 1f, stiffness = 480f))
+                    }
+                } else {
+                    scannedNonTransferQr = trimmed
+                    requestedTab = 2
+                    pagerScrollJob?.cancel()
+                    pagerScrollJob = scope.launch {
+                        pagerState.animateScrollToPage(2, animationSpec = spring(dampingRatio = 1f, stiffness = 480f))
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(isPagerDragged, pagerState.isScrollInProgress, pagerState.settledPage) {
+        if (isPagerDragged) {
+            pagerSwipeActive = true
+        } else if (!pagerState.isScrollInProgress) {
+            if (pagerSwipeActive) {
+                pagerSwipeActive = false
+            }
+            if (pagerScrollJob?.isActive != true) {
+                requestedTab = pagerState.settledPage
+            }
+        }
+    }
 
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -168,17 +270,23 @@ fun LiuxiaAppShell(
 
     fun switchToTab(index: Int) {
         val clamped = index.coerceIn(0, tabs.lastIndex)
+        requestedTab = clamped
+        pagerSwipeActive = false
         if (clamped == pagerState.currentPage && abs(pagerState.currentPageOffsetFraction) < 0.01f) return
-        scope.launch {
+        pagerScrollJob?.cancel()
+        pagerScrollJob = scope.launch {
             pagerState.animateScrollToPage(
                 page = clamped,
-                animationSpec = spring(dampingRatio = 0.78f, stiffness = 380f)
+                animationSpec = spring(dampingRatio = 1f, stiffness = 480f)
             )
         }
     }
 
     // Standard Android back behavior: return to home tab before exiting app
-    BackHandler(enabled = pagerState.currentPage != 0 && !showLiveQrScanner) {
+    BackHandler(
+        enabled = (requestedTab != 0 || pagerState.currentPage != 0 || pagerState.targetPage != 0) &&
+            !showLiveQrScanner
+    ) {
         switchToTab(0)
     }
 
@@ -202,7 +310,7 @@ fun LiuxiaAppShell(
         ) {
             HorizontalPager(
                 state = pagerState,
-                beyondViewportPageCount = 1,
+                beyondViewportPageCount = tabs.size - 1,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
                 Box(
@@ -222,7 +330,8 @@ fun LiuxiaAppShell(
                             pendingShareUris = pendingShareUris,
                             onConsumePendingShares = { pendingShareUris = emptyList() },
                             onOpenQrScanner = { showLiveQrScanner = true },
-                            contentPadding = contentPadding
+                            contentPadding = contentPadding,
+                            announcements = activeAnnouncements
                         )
                         1 -> Column(modifier = Modifier.fillMaxSize()) {
                             Column(
@@ -302,7 +411,11 @@ fun LiuxiaAppShell(
                             lowPowerGlass = lowPowerGlass,
                             hapticsEnabled = hapticsEnabled,
                             themeMode = themeMode,
-                            isVisible = pagerState.currentPage == 3,
+                            themePreset = themePreset,
+                            customAccentArgb = customAccentArgb,
+                            isVisible = pagerState.settledPage == 3,
+                            announcements = activeAnnouncements,
+                            onRefreshAnnouncements = { scope.launch { refreshAnnouncements() } },
                             onToggleStrictLanOnly = coordinator::setStrictLanOnly,
                             onUpdateSaveTreeUri = coordinator::updateSaveTreeUri,
                             onToggleAutoCleanTemp = coordinator::setAutoCleanTemp,
@@ -313,6 +426,8 @@ fun LiuxiaAppShell(
                             },
                             onToggleHaptics = onHapticsChanged,
                             onThemeModeChanged = onThemeModeChanged,
+                            onThemePresetChanged = onThemePresetChanged,
+                            onCustomAccentChanged = onCustomAccentChanged,
                             onTransferServerSaved = {
                                 coordinator.connectSignaling()
                             },
@@ -336,8 +451,10 @@ fun LiuxiaAppShell(
         ) {
             LiquidGlassBottomBar(
                 tabs = tabs,
-                selectedIndex = pagerState.currentPage,
+                selectedIndex = requestedTab,
                 pageOffsetFraction = pagerState.currentPageOffsetFraction,
+                pagerPosition = pagerState.currentPage.toFloat() + pagerState.currentPageOffsetFraction,
+                isPagerSwiping = pagerSwipeActive,
                 backdrop = backdrop,
                 hapticsEnabled = hapticsEnabled,
                 lowPowerMode = lowPowerGlass,
@@ -361,9 +478,55 @@ fun LiuxiaAppShell(
                     }
                 },
                 onPickFromGallery = {
-                    switchToTab(2)
+                    galleryQrLauncher.launch("image/*")
                 },
                 onDismiss = { showLiveQrScanner = false }
+            )
+        }
+
+        // Live Official Announcement Popup (triggers once per newly published/updated notice)
+        popupAnnouncement?.let { notice ->
+            val levelLabel = when (notice.level.lowercase()) {
+                "urgent" -> "紧急公告"
+                "warning" -> "重要提醒"
+                else -> "官方公告"
+            }
+            AlertDialog(
+                onDismissRequest = {
+                    endpointStore.setLastDismissedAnnouncementSig(notice.signature)
+                    popupAnnouncement = null
+                },
+                shape = LiuxiaCardDefaults.CardShape,
+                containerColor = MaterialTheme.colorScheme.surface,
+                title = {
+                    Text(
+                        text = if (notice.title.isNotBlank()) "[$levelLabel] ${notice.title}" else levelLabel,
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = notice.content,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                },
+                confirmButton = {
+                    LiuxiaPrimaryButton(
+                        text = "我知道了",
+                        onClick = {
+                            endpointStore.setLastDismissedAnnouncementSig(notice.signature)
+                            popupAnnouncement = null
+                        }
+                    )
+                }
             )
         }
 
@@ -377,7 +540,12 @@ fun LiuxiaAppShell(
                 containerColor = MaterialTheme.colorScheme.surface,
                 title = { Text("发现新版流匣 v${rel.versionName}") },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
                         Text(
                             text = "安装包体积 ${SafeFileNames.formatBytes(rel.fileSize)}（${rel.abi}），下载后自动校验 SHA-256 完整性。",
                             style = MaterialTheme.typography.bodyMedium,
@@ -391,16 +559,26 @@ fun LiuxiaAppShell(
                         }
                         startupUpdateProgress?.let { p ->
                             LinearProgressIndicator(
-                                progress = { p },
-                                color = LiuxiaColors.Azure,
+                                progress = { p.progress },
+                                color = MaterialTheme.colorScheme.primary,
                                 trackColor = MaterialTheme.colorScheme.surfaceVariant,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(CircleShape)
                             )
+                            val speedLabel = if (p.speedBytesPerSec > 0L) {
+                                " · ${SafeFileNames.formatBytes(p.speedBytesPerSec)}/s"
+                            } else {
+                                ""
+                            }
+                            Text(
+                                text = "4 线程加速下载 ${(p.progress * 100).toInt()}%（${SafeFileNames.formatBytes(p.downloadedBytes)} / ${SafeFileNames.formatBytes(p.totalBytes.coerceAtLeast(rel.fileSize))}$speedLabel）",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                         startupUpdateError?.let { err ->
-                            Text(err, style = MaterialTheme.typography.labelMedium, color = LiuxiaColors.Danger)
+                            Text(err, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
                         }
                     }
                 },
@@ -418,17 +596,21 @@ fun LiuxiaAppShell(
                         enabled = startupUpdateProgress == null,
                         onClick = {
                             startupUpdateError = null
-                            startupUpdateProgress = 0.05f
+                            startupUpdateProgress = DownloadProgress(0.02f, 0L, rel.fileSize, 0L)
                             scope.launch {
-                                startupUpdater.downloadVerifyAndInstall(rel) { startupUpdateProgress = it }
-                                    .onSuccess {
-                                        startupUpdateProgress = null
-                                        startupUpdate = null
-                                    }
-                                    .onFailure { err ->
-                                        startupUpdateProgress = null
-                                        startupUpdateError = err.message ?: "更新失败"
-                                    }
+                                try {
+                                    startupUpdater.downloadVerifyAndInstall(rel) { startupUpdateProgress = it }
+                                        .onSuccess {
+                                            if (!rel.forceUpdate) {
+                                                startupUpdate = null
+                                            }
+                                        }
+                                        .onFailure { err ->
+                                            startupUpdateError = err.message ?: "更新失败"
+                                        }
+                                } finally {
+                                    startupUpdateProgress = null
+                                }
                             }
                         }
                     )

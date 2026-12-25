@@ -1,5 +1,6 @@
 package com.liuxia.feature.media.ui
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -77,6 +78,7 @@ import com.liuxia.core.ui.LiuxiaTextField
 import com.liuxia.feature.media.MediaOperationMode
 import com.liuxia.feature.media.MediaTransformRequest
 import com.liuxia.feature.media.MediaTransformerEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -122,9 +124,13 @@ fun MediaStudioScreen(
                 val thumb = extractVideoCover(context, uri)
                 Triple(dur, size, thumb)
             }
+            val oldCover = videoCover
             durationMs = info.first
             sourceSizeBytes = info.second
             videoCover = info.third
+            if (oldCover != null && oldCover !== info.third && !oldCover.isRecycled) {
+                oldCover.recycle()
+            }
             trimRange = 0f..1f
             statusText = "已载入视频（时长 ${formatDuration(durationMs)} · ${SafeFileNames.formatBytes(sourceSizeBytes)}）"
         }
@@ -233,8 +239,8 @@ fun MediaStudioScreen(
                 }
 
                 if (mode == MediaOperationMode.COMPRESS) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("10", "20", "50").forEach { preset ->
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(listOf("10", "20", "50")) { preset ->
                             LiuxiaChoicePill(
                                 label = "压至 ${preset} 兆内",
                                 selected = targetMbInput == preset,
@@ -271,7 +277,7 @@ fun MediaStudioScreen(
                             valueRange = 0f..1f,
                             colors = SliderDefaults.colors(
                                 thumbColor = MaterialTheme.colorScheme.primary,
-                                activeTrackColor = LiuxiaColors.Sage,
+                                activeTrackColor = MaterialTheme.colorScheme.primary,
                                 inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant
                             )
                         )
@@ -287,7 +293,7 @@ fun MediaStudioScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         LinearProgressIndicator(
                             progress = { smoothP },
-                            color = LiuxiaColors.Sage,
+                            color = MaterialTheme.colorScheme.primary,
                             trackColor = MaterialTheme.colorScheme.surfaceVariant,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -316,25 +322,32 @@ fun MediaStudioScreen(
                                 else -> "mp4"
                             }
                             val out = File(workDir, "流匣_${mode.name.lowercase()}_${System.currentTimeMillis()}.$ext")
-                            runCatching {
-                                engine.execute(
+                            val useTrim = mode == MediaOperationMode.TRIM || mode == MediaOperationMode.TO_GIF
+                            val trimStart = if (useTrim) (durationMs * trimRange.start).toLong() else 0L
+                            val trimEnd = if (useTrim) (durationMs * trimRange.endInclusive).toLong() else 0L
+                            try {
+                                val resultFile = engine.execute(
                                     MediaTransformRequest(
                                         sourceUri = src,
                                         outputFile = out,
                                         mode = mode,
                                         targetBytes = (targetMbInput.toLongOrNull() ?: 20L).coerceAtLeast(1L) * 1024L * 1024L,
-                                        trimStartMs = (durationMs * trimRange.start).toLong(),
-                                        trimEndMs = (durationMs * trimRange.endInclusive).toLong(),
+                                        trimStartMs = trimStart,
+                                        trimEndMs = trimEnd,
                                         cloudConfig = cloudConfig
                                     )
-                                ) { progress = it }
-                            }.onSuccess { resultFile ->
+                                ) { p ->
+                                    scope.launch(Dispatchers.Main.immediate) { progress = p }
+                                }
                                 outputFile = resultFile
                                 statusText = "处理完成：${resultFile.name}（${SafeFileNames.formatBytes(resultFile.length())}）"
-                            }.onFailure { err ->
-                                statusText = "处理失败：${err.message}"
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (err: Throwable) {
+                                statusText = "处理失败：${err.message ?: "请更换视频或参数重试"}"
+                            } finally {
+                                progress = null
                             }
-                            progress = null
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
@@ -343,7 +356,7 @@ fun MediaStudioScreen(
         }
 
         // Result card with compression stats + Send to PC + Share
-        outputFile?.let { file ->
+        outputFile?.takeIf { it.exists() }?.let { file ->
             item {
                 val savedPct = if (sourceSizeBytes > 0L && file.length() < sourceSizeBytes) {
                     (((sourceSizeBytes - file.length()).toDouble() / sourceSizeBytes) * 100.0).toInt()
@@ -355,13 +368,13 @@ fun MediaStudioScreen(
                     LiuxiaKeyValueRow(
                         label = "导出体积",
                         value = SafeFileNames.formatBytes(file.length()),
-                        valueColor = LiuxiaColors.Sage
+                        valueColor = MaterialTheme.colorScheme.primary
                     )
                     if (savedPct != null && savedPct > 0) {
                         LiuxiaKeyValueRow(
                             label = "节省存储空间",
                             value = "减少 $savedPct%",
-                            valueColor = LiuxiaColors.Success
+                            valueColor = MaterialTheme.colorScheme.secondary
                         )
                     }
                     LiuxiaPrimaryButton(
@@ -386,15 +399,31 @@ fun MediaStudioScreen(
                             text = "一键传电脑",
                             icon = Icons.AutoMirrored.Rounded.Send,
                             onClick = {
-                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                                onSendToComputer(listOf(uri))
+                                if (!file.exists()) {
+                                    outputFile = null
+                                    statusText = "临时文件已被清理，请重新导出"
+                                } else {
+                                    runCatching {
+                                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                                        onSendToComputer(listOf(uri))
+                                    }.onFailure { err ->
+                                        statusText = "传递文件失败：${err.message}"
+                                    }
+                                }
                             },
                             modifier = Modifier.weight(1f)
                         )
                         LiuxiaOutlineButton(
                             text = "系统分享",
                             icon = Icons.Rounded.Share,
-                            onClick = { shareMediaFile(context, file) },
+                            onClick = {
+                                if (!file.exists()) {
+                                    outputFile = null
+                                    statusText = "临时文件已被清理，请重新导出"
+                                } else if (!shareMediaFile(context, file)) {
+                                    statusText = "调用系统分享失败，请先保存到本地相册"
+                                }
+                            },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -425,7 +454,25 @@ private fun extractVideoCover(context: Context, uri: Uri): Bitmap? {
     val retriever = MediaMetadataRetriever()
     return try {
         retriever.setDataSource(context, uri)
-        retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            retriever.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 1080, 1080)
+        } else {
+            val raw = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: return null
+            val maxSide = maxOf(raw.width, raw.height)
+            if (maxSide > 1080) {
+                val scale = 1080f / maxSide
+                val scaled = Bitmap.createScaledBitmap(
+                    raw,
+                    (raw.width * scale).toInt().coerceAtLeast(1),
+                    (raw.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+                if (scaled !== raw) raw.recycle()
+                scaled
+            } else {
+                raw
+            }
+        }
     } catch (_: Throwable) {
         null
     } finally {
@@ -433,20 +480,22 @@ private fun extractVideoCover(context: Context, uri: Uri): Bitmap? {
     }
 }
 
-private fun shareMediaFile(context: Context, file: File) {
-    runCatching {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val mime = when (file.extension.lowercase()) {
-            "mp4" -> "video/mp4"
-            "m4a" -> "audio/mp4"
-            "gif" -> "image/gif"
-            else -> "*/*"
-        }
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = mime
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(intent, "分享处理后的媒体文件"))
+private fun shareMediaFile(context: Context, file: File): Boolean = runCatching {
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    val mime = when (file.extension.lowercase()) {
+        "mp4" -> "video/mp4"
+        "m4a" -> "audio/mp4"
+        "gif" -> "image/gif"
+        else -> "*/*"
     }
-}
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = mime
+        putExtra(Intent.EXTRA_STREAM, uri)
+        clipData = ClipData.newRawUri(file.name, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    val chooser = Intent.createChooser(intent, "分享处理后的媒体文件")
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    context.startActivity(chooser)
+    true
+}.getOrDefault(false)

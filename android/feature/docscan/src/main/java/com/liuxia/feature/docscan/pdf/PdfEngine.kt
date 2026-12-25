@@ -6,6 +6,7 @@ import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSBase
 import com.tom_roush.pdfbox.cos.COSDictionary
 import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.multipdf.PDFMergerUtility
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
@@ -36,14 +37,15 @@ object PdfEngine {
         val merger = PDFMergerUtility()
         sources.forEach { merger.addSource(it) }
         merger.destinationFileName = output.absolutePath
-        merger.mergeDocuments(null)
+        merger.mergeDocuments(MemoryUsageSetting.setupMixed(16L * 1024L * 1024L))
         return output
     }
 
     fun splitPdf(source: File, startPage1Based: Int, endPage1Based: Int, output: File): File {
         output.parentFile?.mkdirs()
-        PDDocument.load(source).use { src ->
+        PDDocument.load(source, MemoryUsageSetting.setupMixed(16L * 1024L * 1024L)).use { src ->
             val total = src.numberOfPages
+            require(total > 0) { "所选 PDF 不包含任何页面" }
             val s = startPage1Based.coerceIn(1, total)
             val e = endPage1Based.coerceIn(s, total)
             PDDocument().use { dst ->
@@ -77,11 +79,16 @@ object PdfEngine {
         output.parentFile?.mkdirs()
         PDDocument().use { doc ->
             for (bmp in bitmaps) {
-                val page = PDPage(PDRectangle(bmp.width.toFloat(), bmp.height.toFloat()))
+                val maxPt = 842f // A4 long edge in PDF points
+                val maxPx = maxOf(bmp.width, bmp.height).coerceAtLeast(1).toFloat()
+                val scale = if (maxPx > maxPt) maxPt / maxPx else 1f
+                val pageW = (bmp.width * scale).coerceAtLeast(72f)
+                val pageH = (bmp.height * scale).coerceAtLeast(72f)
+                val page = PDPage(PDRectangle(pageW, pageH))
                 doc.addPage(page)
                 val img = JPEGFactory.createFromImage(doc, bmp, jpegQuality.coerceIn(0.2f, 0.95f))
                 PDPageContentStream(doc, page).use { cs ->
-                    cs.drawImage(img, 0f, 0f, bmp.width.toFloat(), bmp.height.toFloat())
+                    cs.drawImage(img, 0f, 0f, pageW, pageH)
                 }
             }
             doc.save(output)
@@ -99,13 +106,17 @@ object PdfEngine {
         output: File
     ): File {
         output.parentFile?.mkdirs()
-        PDDocument.load(sourcePdf).use { doc ->
+        PDDocument.load(sourcePdf, MemoryUsageSetting.setupMixed(16L * 1024L * 1024L)).use { doc ->
+            require(doc.numberOfPages > 0) { "所选 PDF 不包含任何页面" }
             val page = doc.getPage(pageIndexZeroBased.coerceIn(0, doc.numberOfPages - 1))
             val box = page.mediaBox
             val drawW = box.width * widthRatio.coerceIn(0.1f, 0.6f)
-            val drawH = drawW * (signatureBitmap.height.toFloat() / signatureBitmap.width.coerceAtLeast(1))
-            val drawX = box.width * normX.coerceIn(0f, 0.9f)
-            val drawY = box.height * (1f - normY.coerceIn(0.1f, 1f))
+            val drawH = (drawW * (signatureBitmap.height.toFloat() / signatureBitmap.width.coerceAtLeast(1)))
+                .coerceAtMost(box.height * 0.45f)
+            val drawX = (box.lowerLeftX + box.width * normX.coerceIn(0f, 0.9f))
+                .coerceIn(box.lowerLeftX, (box.upperRightX - drawW).coerceAtLeast(box.lowerLeftX))
+            val drawY = (box.lowerLeftY + box.height * (1f - normY.coerceIn(0.1f, 1f)))
+                .coerceIn(box.lowerLeftY, (box.upperRightY - drawH).coerceAtLeast(box.lowerLeftY))
             val img = LosslessFactory.createFromImage(doc, signatureBitmap)
             PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true, true).use { cs ->
                 cs.drawImage(img, drawX, drawY, drawW, drawH)
@@ -139,15 +150,22 @@ object PdfEngine {
                 }
                 val fonts = resources.cosObject.getCOSDictionary(COSName.FONT)
                     ?: COSDictionary().also { resources.cosObject.setItem(COSName.FONT, it) }
-                val fontKey = if (fonts.containsKey(COSName.getPDFName("LXF1"))) "LXF1" else "LXF1"
+                var keyIdx = 1
+                while (fonts.containsKey(COSName.getPDFName("LXF$keyIdx"))) keyIdx++
+                val fontKey = "LXF$keyIdx"
                 fonts.setItem(COSName.getPDFName(fontKey), fontDict)
 
                 val lines = text.lines().flatMap { line ->
                     if (line.length <= 64) listOf(line) else line.chunked(64)
                 }.filter { it.isNotEmpty() }
 
+                val box = page.mediaBox
+                val startX = box.lowerLeftX + 24f
+                val startY = (box.upperRightY - 24f).coerceAtLeast(box.lowerLeftY + 24f)
+                val lineStep = ((box.height - 48f) / lines.size.coerceAtLeast(1)).coerceIn(8f, 14f)
+
                 val ops = buildString {
-                    append("\nq\nBT\n/$fontKey 10 Tf\n3 Tr\n24 24 Td\n")
+                    append("\nq\nBT\n/$fontKey 10 Tf\n3 Tr\n$startX $startY Td\n")
                     lines.forEach { line ->
                         val utf16Hex = toPdfUtf16BeHex(line)
                         val asciiFallback = line.map { if (it.code in 32..126) it else ' ' }
@@ -158,7 +176,7 @@ object PdfEngine {
                             .ifBlank { " " }
                         append("/Span << /ActualText <").append(utf16Hex).append("> >> BDC\n")
                         append("(").append(asciiFallback).append(") Tj\n")
-                        append("EMC\n0 -12 Td\n")
+                        append("EMC\n0 -$lineStep Td\n")
                     }
                     append("ET\nQ\n")
                 }
