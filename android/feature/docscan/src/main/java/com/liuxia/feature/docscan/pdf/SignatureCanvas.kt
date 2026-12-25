@@ -8,7 +8,8 @@ import android.graphics.Path as AndroidPath
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -26,11 +27,16 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 
+/**
+ * Paper-white signature pad that consumes pointer down/move immediately in the Initial pass
+ * so parent HorizontalPager / LazyColumn never hijack horizontal handwriting strokes.
+ */
 @Composable
 fun SignatureCanvas(
     strokes: List<List<Offset>>,
@@ -45,13 +51,13 @@ fun SignatureCanvas(
             .height(164.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(Color(0xFFFCFAF8))
-            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
     ) {
         if (strokes.isEmpty()) {
             Text(
-                text = "在此区域手写您的电子签名",
+                text = "在此区域手写您的电子签名（不会误滑切页）",
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                color = Color(0xFF7B756E),
                 modifier = Modifier.align(Alignment.Center)
             )
         }
@@ -60,13 +66,18 @@ fun SignatureCanvas(
                 .fillMaxSize()
                 .onSizeChanged(onCanvasSizeChanged)
                 .pointerInput(Unit) {
-                    detectDragGestures(
-                        onDragStart = { onStrokeStart(it) },
-                        onDrag = { change, _ ->
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        down.consume()
+                        onStrokeStart(down.position)
+                        while (true) {
+                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
                             change.consume()
                             onStrokeMove(change.position)
                         }
-                    )
+                    }
                 }
         ) {
             for (stroke in strokes) {

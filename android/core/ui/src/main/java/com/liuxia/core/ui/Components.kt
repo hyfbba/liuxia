@@ -3,21 +3,26 @@ package com.liuxia.core.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -33,7 +38,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -46,6 +50,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -55,18 +60,22 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
@@ -75,10 +84,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 object LiuxiaCardDefaults {
-    val CardShape = RoundedCornerShape(24.dp)
+    val CardShape = RoundedCornerShape(22.dp)
     val InnerTileShape = RoundedCornerShape(16.dp)
     val InputShape = RoundedCornerShape(14.dp)
     val PillShape = CircleShape
+}
+
+enum class LiuxiaHeroTone {
+    OCEAN,
+    INDIGO,
+    CYAN,
+    VIOLET,
+    EMERALD
 }
 
 /**
@@ -100,7 +117,7 @@ fun LiuxiaPageHeader(
             modifier = Modifier
                 .weight(1f)
                 .padding(end = if (trailing != null) 12.dp else 0.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             Text(
                 text = title,
@@ -118,33 +135,182 @@ fun LiuxiaPageHeader(
 }
 
 /**
- * Deep obsidian editorial hero card with smooth spring content resizing.
+ * Vibrant Telegram / iOS Settings squircle icon badge (crisp solid gradient tint + pure white glyph).
  */
 @Composable
-fun LiuxiaObsidianHeroCard(
+fun LiuxiaIconBadge(
+    icon: ImageVector,
+    tint: Color,
     modifier: Modifier = Modifier,
-    content: @Composable ColumnScope.() -> Unit
+    sizeDp: Int = 36
 ) {
-    val isDark = isSystemInDarkTheme()
-    val bgBrush = remember(isDark) {
-        if (isDark) {
-            Brush.linearGradient(listOf(Color(0xFF201F1D), Color(0xFF141312)))
-        } else {
-            Brush.linearGradient(listOf(Color(0xFF1F1E1C), Color(0xFF111110)))
-        }
+    val bgBrush = remember(tint) {
+        Brush.linearGradient(
+            listOf(tint, tint.copy(alpha = 0.82f))
+        )
     }
     Box(
         modifier = modifier
+            .size(sizeDp.dp)
+            .clip(RoundedCornerShape((sizeDp * 0.30f).dp))
+            .background(bgBrush),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size((sizeDp * 0.52f).dp)
+        )
+    }
+}
+
+/**
+ * Smoothly animated editorial feedback banner with TG spring slide-expand.
+ */
+@Composable
+fun LiuxiaFeedbackBanner(
+    text: String?,
+    modifier: Modifier = Modifier,
+    onDismiss: (() -> Unit)? = null
+) {
+    AnimatedVisibility(
+        visible = !text.isNullOrBlank(),
+        enter = fadeIn(tween(180)) + expandVertically(spring(dampingRatio = 0.72f, stiffness = 460f)),
+        exit = fadeOut(tween(140)) + shrinkVertically(spring(dampingRatio = 0.82f, stiffness = 480f)),
+        modifier = modifier
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.16f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = text.orEmpty(),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.weight(1f)
+                )
+                if (onDismiss != null) {
+                    TextButton(onClick = onDismiss) { Text("好", color = MaterialTheme.colorScheme.primary) }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Luminous Telegram / iOS Flagship Gradient Hero Card with optional live radar ripple animation.
+ */
+@Composable
+fun LiuxiaHeroCard(
+    modifier: Modifier = Modifier,
+    tone: LiuxiaHeroTone = LiuxiaHeroTone.OCEAN,
+    showRadarPulse: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val isDark = LocalLiuxiaDarkTheme.current
+    val gradientColors = remember(isDark, tone) {
+        when (tone) {
+            LiuxiaHeroTone.OCEAN -> if (isDark) {
+                listOf(Color(0xFF14355C), Color(0xFF1A4B82), Color(0xFF2064AD))
+            } else {
+                listOf(Color(0xFF1672F0), Color(0xFF2491FF), Color(0xFF39AEFF))
+            }
+            LiuxiaHeroTone.INDIGO -> if (isDark) {
+                listOf(Color(0xFF1E2A5C), Color(0xFF2A3D82), Color(0xFF3651A8))
+            } else {
+                listOf(Color(0xFF3B5BDB), Color(0xFF4C6EF5), Color(0xFF5C7CFA))
+            }
+            LiuxiaHeroTone.CYAN -> if (isDark) {
+                listOf(Color(0xFF103747), Color(0xFF145066), Color(0xFF196885))
+            } else {
+                listOf(Color(0xFF0E7490), Color(0xFF0891B2), Color(0xFF06B6D4))
+            }
+            LiuxiaHeroTone.VIOLET -> if (isDark) {
+                listOf(Color(0xFF2B1F5E), Color(0xFF3C2B85), Color(0xFF4F3AAD))
+            } else {
+                listOf(Color(0xFF5A45F5), Color(0xFF725BFF), Color(0xFF8B74FF))
+            }
+            LiuxiaHeroTone.EMERALD -> if (isDark) {
+                listOf(Color(0xFF0E3D31), Color(0xFF135946), Color(0xFF18735B))
+            } else {
+                listOf(Color(0xFF059669), Color(0xFF10B981), Color(0xFF22C59B))
+            }
+        }
+    }
+    val bgBrush = remember(gradientColors) { Brush.linearGradient(gradientColors) }
+    val glowColor = gradientColors.first()
+
+    Box(
+        modifier = modifier
             .fillMaxWidth()
+            .shadow(
+                elevation = if (isDark) 16.dp else 18.dp,
+                shape = LiuxiaCardDefaults.CardShape,
+                ambientColor = glowColor.copy(alpha = if (isDark) 0.35f else 0.24f),
+                spotColor = glowColor.copy(alpha = if (isDark) 0.42f else 0.30f)
+            )
             .clip(LiuxiaCardDefaults.CardShape)
             .background(bgBrush)
             .border(
                 width = 1.dp,
-                color = Color.White.copy(alpha = if (isDark) 0.12f else 0.08f),
+                color = Color.White.copy(alpha = if (isDark) 0.16f else 0.28f),
                 shape = LiuxiaCardDefaults.CardShape
             )
-            .animateContentSize(spring(dampingRatio = 0.82f, stiffness = 380f))
+            .animateContentSize(spring(dampingRatio = 0.72f, stiffness = 440f))
     ) {
+        // Subtle luminous top-right ambient glass orb & optional Telegram-style LAN radar pulse
+        if (showRadarPulse) {
+            val infinite = rememberInfiniteTransition(label = "tg_radar_pulse")
+            val wave1 by infinite.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(tween(2400, easing = LinearEasing), RepeatMode.Restart),
+                label = "radar_wave_1"
+            )
+            val wave2 by infinite.animateFloat(
+                initialValue = 0.5f,
+                targetValue = 1.5f,
+                animationSpec = infiniteRepeatable(tween(2400, easing = LinearEasing), RepeatMode.Restart),
+                label = "radar_wave_2"
+            )
+            Canvas(modifier = Modifier.matchParentSize()) {
+                val center = Offset(size.width * 0.88f, size.height * 0.26f)
+                val maxR = size.maxDimension * 0.55f
+                listOf(wave1, wave2 % 1f).forEach { progress ->
+                    val r = 24f + maxR * progress
+                    val a = (1f - progress) * 0.22f
+                    drawCircle(
+                        color = Color.White.copy(alpha = a),
+                        radius = r,
+                        center = center,
+                        style = Stroke(width = 2.2f)
+                    )
+                }
+            }
+        } else {
+            Canvas(modifier = Modifier.matchParentSize()) {
+                val center = Offset(size.width * 0.90f, size.height * 0.12f)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color.White.copy(alpha = 0.18f), Color.Transparent),
+                        center = center,
+                        radius = size.maxDimension * 0.46f
+                    ),
+                    radius = size.maxDimension * 0.46f,
+                    center = center
+                )
+            }
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -156,7 +322,25 @@ fun LiuxiaObsidianHeroCard(
 }
 
 /**
- * Elevated warm hairline card owning invariant padding, border, spring resize, and optional header slots.
+ * Backward-compatible alias delegating to the luminous `LiuxiaHeroCard`.
+ */
+@Composable
+fun LiuxiaObsidianHeroCard(
+    modifier: Modifier = Modifier,
+    tone: LiuxiaHeroTone = LiuxiaHeroTone.OCEAN,
+    showRadarPulse: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    LiuxiaHeroCard(
+        modifier = modifier,
+        tone = tone,
+        showRadarPulse = showRadarPulse,
+        content = content
+    )
+}
+
+/**
+ * Airy floating porcelain/night card with subtle ambient shadow, colorful squircle icon badge, and TG spring resize.
  */
 @Composable
 fun LiuxiaSectionCard(
@@ -164,22 +348,30 @@ fun LiuxiaSectionCard(
     title: String? = null,
     subtitle: String? = null,
     leadingIcon: ImageVector? = null,
+    iconTint: Color = LiuxiaColors.Azure,
     trailing: (@Composable () -> Unit)? = null,
     containerColor: Color = MaterialTheme.colorScheme.surface,
     content: @Composable ColumnScope.() -> Unit
 ) {
+    val isDark = LocalLiuxiaDarkTheme.current
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .animateContentSize(spring(dampingRatio = 0.84f, stiffness = 400f)),
+            .shadow(
+                elevation = if (isDark) 0.dp else 4.dp,
+                shape = LiuxiaCardDefaults.CardShape,
+                ambientColor = Color(0xFF0F172A).copy(alpha = 0.04f),
+                spotColor = Color(0xFF0F172A).copy(alpha = 0.06f)
+            )
+            .animateContentSize(spring(dampingRatio = 0.74f, stiffness = 450f)),
         shape = LiuxiaCardDefaults.CardShape,
         colors = CardDefaults.cardColors(containerColor = containerColor),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
     ) {
         Column(
-            modifier = Modifier.padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(13.dp)
         ) {
             if (title != null || trailing != null || leadingIcon != null) {
                 Row(
@@ -188,20 +380,7 @@ fun LiuxiaSectionCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (leadingIcon != null) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(MaterialTheme.colorScheme.surfaceVariant),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = leadingIcon,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
+                        LiuxiaIconBadge(icon = leadingIcon, tint = iconTint, sizeDp = 36)
                     }
                     Column(
                         modifier = Modifier.weight(1f),
@@ -231,7 +410,19 @@ fun LiuxiaSectionCard(
 }
 
 /**
- * Interactive expandable guide/settings accordion item with smooth spring reveal & rotating chevron.
+ * Telegram / iOS grouped settings container with crisp hairline dividers.
+ */
+@Composable
+fun LiuxiaSettingsDivider(modifier: Modifier = Modifier) {
+    HorizontalDivider(
+        modifier = modifier.padding(start = 48.dp),
+        thickness = 0.6.dp,
+        color = MaterialTheme.colorScheme.outline
+    )
+}
+
+/**
+ * Interactive expandable guide/settings accordion item with TG elastic spring reveal & rotating chevron.
  */
 @Composable
 fun LiuxiaExpandableRow(
@@ -241,55 +432,51 @@ fun LiuxiaExpandableRow(
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
     leadingIcon: ImageVector? = null,
+    iconTint: Color = LiuxiaColors.Azure,
     detailContent: @Composable ColumnScope.() -> Unit
 ) {
+    val view = LocalView.current
+    val hapticsEnabled = LocalLiuxiaHapticsEnabled.current
     val chevronAngle by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
+        animationSpec = spring(dampingRatio = 0.68f, stiffness = 480f),
         label = "expand_chevron_angle"
     )
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.985f else 1f,
-        animationSpec = spring(dampingRatio = 0.7f, stiffness = 480f),
+        targetValue = if (pressed) 0.975f else 1f,
+        animationSpec = spring(dampingRatio = 0.62f, stiffness = 540f),
         label = "expand_row_scale"
     )
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .scale(scale)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(LiuxiaCardDefaults.InnerTileShape)
-            .clickable(interactionSource = interaction, indication = null, onClick = onToggle),
+            .clickable(interactionSource = interaction, indication = null) {
+                LiuxiaHaptics.tabTick(view, hapticsEnabled)
+                onToggle()
+            },
         shape = LiuxiaCardDefaults.InnerTileShape,
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(
-            1.dp,
-            if (expanded) MaterialTheme.colorScheme.outlineVariant else Color.Transparent
+            0.8.dp,
+            if (expanded) MaterialTheme.colorScheme.primary.copy(alpha = 0.24f) else Color.Transparent
         )
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(13.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (leadingIcon != null) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(MaterialTheme.colorScheme.surface),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = leadingIcon,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
+                    LiuxiaIconBadge(icon = leadingIcon, tint = iconTint, sizeDp = 34)
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(title, style = MaterialTheme.typography.titleMedium, fontSize = 14.5.sp)
@@ -305,14 +492,14 @@ fun LiuxiaExpandableRow(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier
                         .size(20.dp)
-                        .rotate(chevronAngle)
+                        .graphicsLayer { rotationZ = chevronAngle }
                 )
             }
 
             AnimatedVisibility(
                 visible = expanded,
-                enter = fadeIn() + expandVertically(spring(dampingRatio = 0.82f, stiffness = 380f)),
-                exit = fadeOut() + shrinkVertically(spring(dampingRatio = 0.86f, stiffness = 420f))
+                enter = fadeIn(tween(180)) + expandVertically(spring(dampingRatio = 0.72f, stiffness = 440f)),
+                exit = fadeOut(tween(130)) + shrinkVertically(spring(dampingRatio = 0.82f, stiffness = 480f))
             ) {
                 Column(
                     modifier = Modifier.padding(top = 12.dp),
@@ -325,7 +512,7 @@ fun LiuxiaExpandableRow(
 }
 
 /**
- * Primary obsidian full-pill button with elastic spring press feedback.
+ * Primary vibrant TG Azure pill button with crisp elastic press bounce.
  */
 @Composable
 fun LiuxiaPrimaryButton(
@@ -339,12 +526,12 @@ fun LiuxiaPrimaryButton(
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.965f else 1f,
-        animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
-        label = "primary_btn_scale"
+        targetValue = if (pressed && enabled) 0.955f else 1f,
+        animationSpec = spring(dampingRatio = 0.58f, stiffness = 540f),
+        label = "tg_primary_btn_scale"
     )
-    val container = if (onDarkSurface) Color(0xFFFCFAF8) else MaterialTheme.colorScheme.primary
-    val content = if (onDarkSurface) Color(0xFF111111) else MaterialTheme.colorScheme.onPrimary
+    val container = if (onDarkSurface) Color.White else MaterialTheme.colorScheme.primary
+    val content = if (onDarkSurface) Color(0xFF0A5AC8) else MaterialTheme.colorScheme.onPrimary
 
     Button(
         onClick = onClick,
@@ -357,10 +544,13 @@ fun LiuxiaPrimaryButton(
             disabledContainerColor = container.copy(alpha = 0.36f),
             disabledContentColor = content.copy(alpha = 0.7f)
         ),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 11.dp),
         modifier = modifier
-            .heightIn(min = 46.dp)
-            .scale(scale)
+            .heightIn(min = 44.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
     ) {
         if (icon != null) {
             Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -371,7 +561,7 @@ fun LiuxiaPrimaryButton(
 }
 
 /**
- * Clean outlined hairline pill button with tactile spring feedback.
+ * Clean translucent/outlined pill button with TG elastic bounce.
  */
 @Composable
 fun LiuxiaOutlineButton(
@@ -385,12 +575,13 @@ fun LiuxiaOutlineButton(
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.968f else 1f,
-        animationSpec = spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMedium),
-        label = "outline_btn_scale"
+        targetValue = if (pressed && enabled) 0.96f else 1f,
+        animationSpec = spring(dampingRatio = 0.62f, stiffness = 540f),
+        label = "tg_outline_btn_scale"
     )
-    val borderColor = if (onDarkSurface) Color.White.copy(alpha = 0.28f) else MaterialTheme.colorScheme.outlineVariant
-    val contentColor = if (onDarkSurface) Color(0xFFFAF8F5) else MaterialTheme.colorScheme.onSurface
+    val container = if (onDarkSurface) Color.White.copy(alpha = 0.16f) else Color.Transparent
+    val borderColor = if (onDarkSurface) Color.White.copy(alpha = 0.32f) else MaterialTheme.colorScheme.outlineVariant
+    val contentColor = if (onDarkSurface) Color.White else MaterialTheme.colorScheme.onSurface
 
     OutlinedButton(
         onClick = onClick,
@@ -398,11 +589,17 @@ fun LiuxiaOutlineButton(
         interactionSource = interaction,
         shape = LiuxiaCardDefaults.PillShape,
         border = BorderStroke(1.dp, if (enabled) borderColor else borderColor.copy(alpha = 0.4f)),
-        colors = ButtonDefaults.outlinedButtonColors(contentColor = contentColor),
-        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 11.dp),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = container,
+            contentColor = contentColor
+        ),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
         modifier = modifier
-            .heightIn(min = 46.dp)
-            .scale(scale)
+            .heightIn(min = 44.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
     ) {
         if (icon != null) {
             Icon(imageVector = icon, contentDescription = null, modifier = Modifier.size(17.dp))
@@ -413,7 +610,7 @@ fun LiuxiaOutlineButton(
 }
 
 /**
- * Animated warm-stone pill segmented control with sliding crystal white active thumb.
+ * Animated pill segmented control with GPU-layer gliding thumb & TG spring.
  */
 @Composable
 fun LiuxiaSegmentedTabs(
@@ -422,9 +619,13 @@ fun LiuxiaSegmentedTabs(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isDark = isSystemInDarkTheme()
+    val isDark = LocalLiuxiaDarkTheme.current
+    val view = LocalView.current
+    val hapticsEnabled = LocalLiuxiaHapticsEnabled.current
+    val density = LocalDensity.current
     val trackColor = MaterialTheme.colorScheme.surfaceVariant
-    val thumbColor = if (isDark) Color(0xFF33302D) else Color.White
+    val thumbColor = if (isDark) Color(0xFF283A4E) else Color.White
+    val thumbBorder = if (isDark) Color(0xFF40A7E3).copy(alpha = 0.25f) else Color(0xFF0F172A).copy(alpha = 0.05f)
 
     BoxWithConstraints(
         modifier = modifier
@@ -432,24 +633,34 @@ fun LiuxiaSegmentedTabs(
             .height(44.dp)
             .clip(CircleShape)
             .background(trackColor)
-            .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+            .border(0.75.dp, MaterialTheme.colorScheme.outline, CircleShape)
             .padding(4.dp)
     ) {
         val count = labels.size.coerceAtLeast(1)
         val slotWidth = maxWidth / count
-        val thumbOffset by animateDpAsState(
-            targetValue = slotWidth * selectedIndex.coerceIn(0, count - 1),
-            animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
-            label = "segmented_thumb_offset"
+        val slotWidthPx = with(density) { slotWidth.toPx() }
+        val thumbFraction by animateFloatAsState(
+            targetValue = selectedIndex.coerceIn(0, count - 1).toFloat(),
+            animationSpec = spring(dampingRatio = 0.68f, stiffness = 460f),
+            label = "tg_segmented_thumb"
         )
 
         Box(
             modifier = Modifier
-                .offset(x = thumbOffset)
+                .graphicsLayer {
+                    translationX = thumbFraction * slotWidthPx
+                }
                 .width(slotWidth)
                 .fillMaxHeight()
+                .shadow(
+                    elevation = if (isDark) 0.dp else 3.dp,
+                    shape = CircleShape,
+                    ambientColor = Color.Black.copy(alpha = 0.06f),
+                    spotColor = Color.Black.copy(alpha = 0.08f)
+                )
                 .clip(CircleShape)
                 .background(thumbColor)
+                .border(0.75.dp, thumbBorder, CircleShape)
         )
 
         Row(modifier = Modifier.fillMaxSize()) {
@@ -457,10 +668,11 @@ fun LiuxiaSegmentedTabs(
                 val selected = idx == selectedIndex
                 val textColor by animateColorAsState(
                     targetValue = if (selected) {
-                        MaterialTheme.colorScheme.onSurface
+                        MaterialTheme.colorScheme.primary
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     },
+                    animationSpec = tween(160),
                     label = "segmented_text_color"
                 )
                 Box(
@@ -472,7 +684,12 @@ fun LiuxiaSegmentedTabs(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                             role = Role.Tab,
-                            onClick = { onSelect(idx) }
+                            onClick = {
+                                if (!selected) {
+                                    LiuxiaHaptics.tabTick(view, hapticsEnabled)
+                                    onSelect(idx)
+                                }
+                            }
                         ),
                     contentAlignment = Alignment.Center
                 ) {
@@ -491,7 +708,7 @@ fun LiuxiaSegmentedTabs(
 }
 
 /**
- * Editorial selectable pill chip with tactile spring feedback.
+ * Crisp selectable pill chip with vibrant azure active tint and TG bounce.
  */
 @Composable
 fun LiuxiaChoicePill(
@@ -500,26 +717,36 @@ fun LiuxiaChoicePill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val view = LocalView.current
+    val hapticsEnabled = LocalLiuxiaHapticsEnabled.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.94f else 1f,
-        animationSpec = spring(dampingRatio = 0.65f, stiffness = 480f),
+        targetValue = if (pressed) 0.93f else 1f,
+        animationSpec = spring(dampingRatio = 0.56f, stiffness = 560f),
         label = "choice_pill_scale"
     )
     val bg by animateColorAsState(
         targetValue = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+        animationSpec = tween(160),
         label = "choice_pill_bg"
     )
     val fg by animateColorAsState(
         targetValue = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+        animationSpec = tween(160),
         label = "choice_pill_fg"
     )
     Surface(
         modifier = modifier
-            .scale(scale)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(CircleShape)
-            .clickable(interactionSource = interaction, indication = null, role = Role.Tab, onClick = onClick),
+            .clickable(interactionSource = interaction, indication = null, role = Role.Tab) {
+                if (!selected) LiuxiaHaptics.tabTick(view, hapticsEnabled)
+                onClick()
+            },
         shape = CircleShape,
         color = bg
     ) {
@@ -535,7 +762,7 @@ fun LiuxiaChoicePill(
 }
 
 /**
- * Warm-stone rounded tile for quick actions or summary metrics.
+ * Compact TG-style action tile with colorful squircle badge.
  */
 @Composable
 fun LiuxiaActionTile(
@@ -543,43 +770,34 @@ fun LiuxiaActionTile(
     subtitle: String,
     icon: ImageVector,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    iconTint: Color = LiuxiaColors.Azure
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.97f else 1f,
-        animationSpec = spring(dampingRatio = 0.68f, stiffness = 480f),
+        targetValue = if (pressed) 0.96f else 1f,
+        animationSpec = spring(dampingRatio = 0.62f, stiffness = 540f),
         label = "action_tile_scale"
     )
     Surface(
         modifier = modifier
-            .scale(scale)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(LiuxiaCardDefaults.InnerTileShape)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         shape = LiuxiaCardDefaults.InnerTileShape,
         color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(horizontal = 13.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.surface),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
+            LiuxiaIconBadge(icon = icon, tint = iconTint, sizeDp = 34)
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(title, style = MaterialTheme.typography.titleMedium, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(subtitle, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -618,7 +836,7 @@ fun LiuxiaStatusPill(
                 text = text,
                 color = contentColor,
                 fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1
             )
         }
@@ -626,7 +844,7 @@ fun LiuxiaStatusPill(
 }
 
 /**
- * Clean switch row with warm neutral switch track and sage/obsidian active thumb.
+ * Clean switch row with subtle native toggle haptic feedback and optional squircle icon.
  */
 @Composable
 fun LiuxiaSwitchRow(
@@ -634,8 +852,12 @@ fun LiuxiaSwitchRow(
     subtitle: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    leadingIcon: ImageVector? = null,
+    iconTint: Color = LiuxiaColors.Azure
 ) {
+    val view = LocalView.current
+    val hapticsEnabled = LocalLiuxiaHapticsEnabled.current
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = LiuxiaCardDefaults.InnerTileShape,
@@ -644,14 +866,15 @@ fun LiuxiaSwitchRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = 13.dp, vertical = 11.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (leadingIcon != null) {
+                LiuxiaIconBadge(icon = leadingIcon, tint = iconTint, sizeDp = 32)
+            }
             Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 12.dp),
+                modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
@@ -659,9 +882,12 @@ fun LiuxiaSwitchRow(
             }
             Switch(
                 checked = checked,
-                onCheckedChange = onCheckedChange,
+                onCheckedChange = { next ->
+                    LiuxiaHaptics.toggle(view, next, hapticsEnabled)
+                    onCheckedChange(next)
+                },
                 colors = SwitchDefaults.colors(
-                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                    checkedThumbColor = Color.White,
                     checkedTrackColor = MaterialTheme.colorScheme.primary,
                     uncheckedThumbColor = Color.White,
                     uncheckedTrackColor = MaterialTheme.colorScheme.outlineVariant,
@@ -673,7 +899,7 @@ fun LiuxiaSwitchRow(
 }
 
 /**
- * Warm editorial text field with subtle hairline resting border and obsidian focus ring.
+ * Crisp text field supporting both light/dark cards and luminous gradient hero cards.
  */
 @Composable
 fun LiuxiaTextField(
@@ -682,9 +908,29 @@ fun LiuxiaTextField(
     placeholder: String,
     modifier: Modifier = Modifier,
     singleLine: Boolean = true,
+    onDarkSurface: Boolean = false,
     visualTransformation: VisualTransformation = VisualTransformation.None,
     trailingIcon: (@Composable () -> Unit)? = null
 ) {
+    val colors = if (onDarkSurface) {
+        OutlinedTextFieldDefaults.colors(
+            focusedTextColor = Color.White,
+            unfocusedTextColor = Color.White,
+            focusedBorderColor = Color.White.copy(alpha = 0.72f),
+            unfocusedBorderColor = Color.White.copy(alpha = 0.28f),
+            focusedContainerColor = Color.White.copy(alpha = 0.16f),
+            unfocusedContainerColor = Color.White.copy(alpha = 0.10f),
+            cursorColor = Color.White
+        )
+    } else {
+        OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = MaterialTheme.colorScheme.primary,
+            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+            focusedContainerColor = MaterialTheme.colorScheme.surface,
+            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+            cursorColor = MaterialTheme.colorScheme.primary
+        )
+    }
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
@@ -692,27 +938,20 @@ fun LiuxiaTextField(
             Text(
                 text = placeholder,
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = if (onDarkSurface) Color.White.copy(alpha = 0.68f) else MaterialTheme.colorScheme.onSurfaceVariant
             )
         },
         singleLine = singleLine,
         visualTransformation = visualTransformation,
         trailingIcon = trailingIcon,
         shape = LiuxiaCardDefaults.InputShape,
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = MaterialTheme.colorScheme.onSurface,
-            unfocusedBorderColor = MaterialTheme.colorScheme.outline,
-            focusedContainerColor = MaterialTheme.colorScheme.surface,
-            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-            cursorColor = MaterialTheme.colorScheme.onSurface
-        ),
+        colors = colors,
         modifier = modifier.fillMaxWidth()
     )
 }
 
 /**
- * Gentle top status-bar protection gradient per edge-to-edge guidelines so scrolled cards
- * stay legible behind system status icons without a harsh solid bar.
+ * Gentle top status-bar protection gradient per edge-to-edge guidelines.
  */
 @Composable
 fun LiuxiaStatusBarProtection(modifier: Modifier = Modifier) {
@@ -744,13 +983,13 @@ fun LiuxiaKeyValueRow(
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(13.dp),
         color = MaterialTheme.colorScheme.surfaceContainer
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 11.dp),
+                .padding(horizontal = 13.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {

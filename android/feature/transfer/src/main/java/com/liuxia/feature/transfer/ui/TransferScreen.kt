@@ -12,6 +12,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -68,7 +70,9 @@ import androidx.compose.ui.unit.sp
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.ui.LiuxiaCardDefaults
 import com.liuxia.core.ui.LiuxiaColors
-import com.liuxia.core.ui.LiuxiaObsidianHeroCard
+import com.liuxia.core.ui.LiuxiaFeedbackBanner
+import com.liuxia.core.ui.LiuxiaHeroCard
+import com.liuxia.core.ui.LiuxiaHeroTone
 import com.liuxia.core.ui.LiuxiaOutlineButton
 import com.liuxia.core.ui.LiuxiaPageHeader
 import com.liuxia.core.ui.LiuxiaPrimaryButton
@@ -197,33 +201,12 @@ fun TransferScreen(
             )
         }
 
-        // Status / Feedback Banner
-        val bannerTip = copyFeedback ?: state.statusMessage
-        if (!bannerTip.isNullOrBlank()) {
-            item {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 11.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = bannerTip,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (copyFeedback != null) {
-                            TextButton(onClick = { copyFeedback = null }) { Text("好") }
-                        }
-                    }
-                }
-            }
+        // Smoothly animated Status / Feedback Banner
+        item {
+            LiuxiaFeedbackBanner(
+                text = copyFeedback ?: state.statusMessage,
+                onDismiss = if (copyFeedback != null) ({ copyFeedback = null }) else null
+            )
         }
 
         // Strict-LAN Failed Opt-In Recovery Card
@@ -276,9 +259,12 @@ fun TransferScreen(
             }
         }
 
-        // Obsidian Flagship Connection Hero Card
+        // Luminous TG Ocean / Emerald Flagship Connection Hero Card with Live Radar Pulse
         item {
-            LiuxiaObsidianHeroCard {
+            LiuxiaHeroCard(
+                tone = if (isConnected || state.offlineLanUrl != null) LiuxiaHeroTone.EMERALD else LiuxiaHeroTone.OCEAN,
+                showRadarPulse = !isConnected
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -287,13 +273,13 @@ fun TransferScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.weight(1f)) {
                         Text(
                             text = if (state.remotePeerName.isNotBlank()) "已连接 · ${state.remotePeerName}" else "本机临时配对码",
-                            color = Color(0xFFFAF8F5).copy(alpha = 0.68f),
+                            color = Color.White.copy(alpha = 0.80f),
                             style = MaterialTheme.typography.labelMedium
                         )
                         if (state.remotePeerName.isNotBlank()) {
                             Text(
                                 text = state.channelMode.label,
-                                color = LiuxiaColors.SageLight,
+                                color = Color.White,
                                 style = MaterialTheme.typography.titleMedium
                             )
                         } else {
@@ -303,9 +289,9 @@ fun TransferScreen(
                             ) {
                                 Text(
                                     text = state.myPairCode.ifBlank { "······" },
-                                    color = Color(0xFFFAF8F5),
+                                    color = Color.White,
                                     fontSize = 30.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                                    fontWeight = FontWeight.Bold,
                                     letterSpacing = 6.sp
                                 )
                                 if (state.myPairCode.isNotBlank()) {
@@ -319,7 +305,7 @@ fun TransferScreen(
                                         Icon(
                                             imageVector = Icons.Rounded.ContentCopy,
                                             contentDescription = "复制配对码",
-                                            tint = Color(0xFFFAF8F5).copy(alpha = 0.72f),
+                                            tint = Color.White.copy(alpha = 0.85f),
                                             modifier = Modifier.size(17.dp)
                                         )
                                     }
@@ -340,12 +326,12 @@ fun TransferScreen(
                             onClick = { coordinator.connectSignaling() },
                             modifier = Modifier
                                 .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.1f))
+                                .background(Color.White.copy(alpha = 0.18f))
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Refresh,
                                 contentDescription = "重新连接信令服务",
-                                tint = Color(0xFFFAF8F5)
+                                tint = Color.White
                             )
                         }
                     }
@@ -488,13 +474,18 @@ fun TransferScreen(
             }
         }
 
-        // Active Transfer Progress with Live Speed
+        // Active Transfer Progress with Live Speed & Smooth Animated Progress
         if (state.activeLabel.isNotBlank()) {
             item {
+                val smoothProgress by animateFloatAsState(
+                    targetValue = state.activeProgress.coerceIn(0f, 1f),
+                    animationSpec = tween(durationMillis = 160),
+                    label = "transfer_progress_anim"
+                )
                 val speedText = if (state.activeSpeedBps > 0L) " · ${SafeFileNames.formatBytes(state.activeSpeedBps)}/秒" else ""
                 LiuxiaSectionCard(title = "${state.activeLabel}$speedText") {
                     LinearProgressIndicator(
-                        progress = { state.activeProgress },
+                        progress = { smoothProgress },
                         color = LiuxiaColors.Sage,
                         trackColor = MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier
@@ -510,7 +501,8 @@ fun TransferScreen(
             LiuxiaSectionCard(
                 title = "发送手机内容与文件",
                 subtitle = "支持原图、视频、音频、文档、已装应用安装包与任意目录文件",
-                leadingIcon = Icons.Rounded.UploadFile
+                leadingIcon = Icons.Rounded.UploadFile,
+                iconTint = LiuxiaColors.Success
             ) {
                 DeviceContentPickerPanel(
                     onSendItems = coordinator::sendSelectableItems,
@@ -535,7 +527,8 @@ fun TransferScreen(
             LiuxiaSectionCard(
                 title = "双向文字与链接快传",
                 subtitle = "发往电脑或接收对方发来的文字，轻点一键复制",
-                leadingIcon = Icons.Rounded.ChatBubbleOutline
+                leadingIcon = Icons.Rounded.ChatBubbleOutline,
+                iconTint = LiuxiaColors.Violet
             ) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -607,6 +600,7 @@ fun TransferScreen(
                 title = "直连策略、保存位置与清理开关",
                 subtitle = state.saveLocationLabel,
                 leadingIcon = Icons.Rounded.Shield,
+                iconTint = LiuxiaColors.Cyan,
                 trailing = {
                     LiuxiaOutlineButton(
                         text = "改目录",

@@ -53,6 +53,31 @@ func Open(dbPath string) (*DB, error) {
 		return nil, fmt.Errorf("run migrations: %w", err)
 	}
 
+	// Idempotent schema upgrades for existing production databases
+	crashUpgrades := []struct {
+		col string
+		def string
+	}{
+		{"severity", "TEXT NOT NULL DEFAULT 'error'"},
+		{"category", "TEXT NOT NULL DEFAULT '其他异常'"},
+		{"fingerprint", "TEXT NOT NULL DEFAULT ''"},
+		{"root_cause_frame", "TEXT NOT NULL DEFAULT ''"},
+		{"diagnosis_summary", "TEXT NOT NULL DEFAULT ''"},
+		{"suggested_fix", "TEXT NOT NULL DEFAULT ''"},
+		{"user_note", "TEXT NOT NULL DEFAULT ''"},
+		{"status", "TEXT NOT NULL DEFAULT 'open'"},
+		{"admin_note", "TEXT NOT NULL DEFAULT ''"},
+		{"updated_at", "TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, u := range crashUpgrades {
+		if err := ensureColumn(sqlDB, "crash_reports", u.col, u.def); err != nil {
+			_ = sqlDB.Close()
+			return nil, fmt.Errorf("upgrade crash_reports.%s: %w", u.col, err)
+		}
+	}
+	_, _ = sqlDB.Exec(`CREATE INDEX IF NOT EXISTS idx_crash_reports_fp ON crash_reports(fingerprint);`)
+	_, _ = sqlDB.Exec(`CREATE INDEX IF NOT EXISTS idx_crash_reports_status ON crash_reports(status, id DESC);`)
+
 	now := time.Now().UTC().Format(time.RFC3339)
 	if _, err := sqlDB.Exec(
 		`INSERT OR IGNORE INTO relay_settings (id, max_concurrent_sessions, max_bytes_per_sec, idle_timeout_sec, updated_at)
@@ -74,6 +99,8 @@ func (d *DB) Close() error {
 	if d == nil || d.sqlDB == nil {
 		return nil
 	}
+	_, _ = d.sqlDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+	_, _ = d.sqlDB.Exec(`PRAGMA journal_mode=DELETE;`)
 	return d.sqlDB.Close()
 }
 
@@ -110,4 +137,24 @@ func (d *DB) UpdateRelaySettings(s RelaySettings) (RelaySettings, error) {
 		s.MaxConcurrentSessions, s.MaxBytesPerSec, s.IdleTimeoutSec, s.UpdatedAt,
 	)
 	return s, err
+}
+
+func ensureColumn(db *sql.DB, table, column, definition string) error {
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s);`, table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == column {
+			return nil
+		}
+	}
+	_, err = db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s;`, table, column, definition))
+	return err
 }

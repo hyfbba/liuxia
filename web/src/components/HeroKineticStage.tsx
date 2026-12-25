@@ -73,7 +73,7 @@ export function HeroKineticStage() {
       const px = width * p.x;
       const py = height * p.y;
 
-      ctx.fillStyle = 'rgba(104, 134, 93, 0.56)';
+      ctx.fillStyle = 'rgba(0, 122, 255, 0.34)';
       ctx.beginPath();
 
       for (let r = 0; r < rows; r++) {
@@ -315,7 +315,7 @@ export function HeroKineticStage() {
                 <svg width="160" height="122" viewBox="0 0 160 122" fill="none">
                   <rect x="26" y="10" width="108" height="102" rx="8" fill="#ffffff" stroke="#111111" strokeWidth="1.2" />
                   <path d="M44 34h52M44 50h72M44 66h64M44 82h40" stroke="#8a847d" strokeWidth="1.5" strokeLinecap="round" />
-                  <path d="M18 24V10h14M142 24V10h-14M18 98v14h14M142 98v14h-14" stroke="#3d5e3e" strokeWidth="2" strokeLinecap="round" />
+                  <path d="M18 24V10h14M142 24V10h-14M18 98v14h14M142 98v14h-14" stroke="#007aff" strokeWidth="2" strokeLinecap="round" />
                 </svg>
                 <div className="scan-laser-line" />
               </div>

@@ -93,3 +93,48 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created
     ON audit_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS announcements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    level TEXT NOT NULL DEFAULT 'info',
+    target_version TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_announcements_enabled
+    ON announcements(enabled, id DESC);
+
+CREATE TABLE IF NOT EXISTS usage_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    visitor_hash TEXT NOT NULL,
+    ip TEXT NOT NULL DEFAULT '',
+    country TEXT NOT NULL DEFAULT '',
+    province TEXT NOT NULL DEFAULT '解析中',
+    city TEXT NOT NULL DEFAULT '',
+    isp TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL DEFAULT 'web_visit',
+    client_type TEXT NOT NULL DEFAULT 'desktop',
+    app_version TEXT NOT NULL DEFAULT '',
+    path TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_events_created
+    ON usage_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_events_visitor
+    ON usage_events(visitor_hash);
+CREATE INDEX IF NOT EXISTS idx_usage_events_province
+    ON usage_events(province);
+
+CREATE TABLE IF NOT EXISTS ip_geo_cache (
+    ip TEXT PRIMARY KEY,
+    country TEXT NOT NULL DEFAULT '',
+    province TEXT NOT NULL DEFAULT '',
+    city TEXT NOT NULL DEFAULT '',
+    isp TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);

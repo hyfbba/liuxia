@@ -26,15 +26,25 @@ const (
 )
 
 type peerConn struct {
-	id         string
-	name       string
-	deviceType string
-	lanGroup   string
-	pairCode   string
-	pairExp    time.Time
-	ws         *websocket.Conn
-	writeMu    sync.Mutex
-	pairReqs   []time.Time
+	id          string
+	name        string
+	deviceType  string
+	lanGroup    string
+	pairCode    string
+	pairExp     time.Time
+	connectedAt time.Time
+	ws          *websocket.Conn
+	writeMu     sync.Mutex
+	pairReqs    []time.Time
+}
+
+type LivePeerSnapshot struct {
+	PeerID       string `json:"peerId"`
+	Name         string `json:"name"`
+	DeviceType   string `json:"deviceType"`
+	LanRoomTag   string `json:"lanRoomTag"`
+	ConnectedSec int64  `json:"connectedSec"`
+	Paired       bool   `json:"paired"`
 }
 
 func (p *peerConn) send(m Message) error {
@@ -118,11 +128,12 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	lanGroup := h.hashLAN(clientIP)
 
 	peer := &peerConn{
-		id:         randomHex(8),
-		name:       name,
-		deviceType: devType,
-		lanGroup:   lanGroup,
-		ws:         conn,
+		id:          randomHex(8),
+		name:        name,
+		deviceType:  devType,
+		lanGroup:    lanGroup,
+		connectedAt: time.Now(),
+		ws:          conn,
 	}
 
 	h.register(peer)
@@ -409,6 +420,39 @@ func (h *Hub) Stats() SignalStats {
 		ActiveLanRooms: len(h.lanGroups),
 		PairedSessions: len(h.sessions),
 	}
+}
+
+func (h *Hub) ListLivePeers() []LivePeerSnapshot {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	now := time.Now()
+	pairedSet := make(map[string]bool, len(h.sessions)*2)
+	for _, s := range h.sessions {
+		if now.Before(s.expiresAt) {
+			pairedSet[s.peerA] = true
+			pairedSet[s.peerB] = true
+		}
+	}
+	out := make([]LivePeerSnapshot, 0, len(h.peers))
+	for _, p := range h.peers {
+		roomTag := p.lanGroup
+		if len(roomTag) > 8 {
+			roomTag = roomTag[:8]
+		}
+		sec := int64(now.Sub(p.connectedAt).Seconds())
+		if sec < 0 {
+			sec = 0
+		}
+		out = append(out, LivePeerSnapshot{
+			PeerID:       p.id,
+			Name:         p.name,
+			DeviceType:   p.deviceType,
+			LanRoomTag:   roomTag,
+			ConnectedSec: sec,
+			Paired:       pairedSet[p.id],
+		})
+	}
+	return out
 }
 
 func (h *Hub) pruneExpiredLocked(now time.Time) {

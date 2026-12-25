@@ -39,6 +39,10 @@ import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -57,13 +61,16 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.liuxia.core.common.LocalMediaSaver
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.common.StreamingHash
 import com.liuxia.core.ui.LiuxiaColors
-import com.liuxia.core.ui.LiuxiaObsidianHeroCard
+import com.liuxia.core.ui.LiuxiaFeedbackBanner
+import com.liuxia.core.ui.LiuxiaHeroCard
+import com.liuxia.core.ui.LiuxiaHeroTone
 import com.liuxia.core.ui.LiuxiaOutlineButton
 import com.liuxia.core.ui.LiuxiaPageHeader
 import com.liuxia.core.ui.LiuxiaPrimaryButton
@@ -94,6 +101,7 @@ fun VaultAndToolsScreen(
     val scope = rememberCoroutineScope()
 
     var vaultPassword by remember { mutableStateOf("") }
+    var showVaultPassword by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("端到端离线加密封包与网页互传工作台完全互通") }
     var lastOutput by remember { mutableStateOf<File?>(null) }
     var shaDigest by remember { mutableStateOf("") }
@@ -280,24 +288,12 @@ fun VaultAndToolsScreen(
         }
 
         item {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer
-            ) {
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 11.dp)
-                )
-            }
+            LiuxiaFeedbackBanner(text = statusText)
         }
 
-        // Obsidian Hero — End-to-End Streaming Encrypted Vault
+        // Luminous Violet Hero — End-to-End Streaming Encrypted Vault
         item {
-            LiuxiaObsidianHeroCard {
+            LiuxiaHeroCard(tone = LiuxiaHeroTone.VIOLET) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -322,7 +318,17 @@ fun VaultAndToolsScreen(
                     value = vaultPassword,
                     onValueChange = { vaultPassword = it },
                     placeholder = "输入加密或解密保护口令",
-                    visualTransformation = PasswordVisualTransformation()
+                    onDarkSurface = true,
+                    visualTransformation = if (showVaultPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showVaultPassword = !showVaultPassword }) {
+                            Icon(
+                                imageVector = if (showVaultPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showVaultPassword) "隐藏口令" else "显示口令",
+                                tint = Color(0xFFFAF8F5).copy(alpha = 0.72f)
+                            )
+                        }
+                    }
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -394,7 +400,8 @@ fun VaultAndToolsScreen(
             LiuxiaSectionCard(
                 title = "安全压缩解压与文件校验",
                 subtitle = "防路径穿越与压缩炸弹，支持大文件流式指纹计算",
-                leadingIcon = Icons.Rounded.FolderZip
+                leadingIcon = Icons.Rounded.FolderZip,
+                iconTint = LiuxiaColors.Success
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     LiuxiaPrimaryButton(
@@ -452,7 +459,8 @@ fun VaultAndToolsScreen(
             LiuxiaSectionCard(
                 title = "实时扫码与离线二维码生成",
                 subtitle = "扫描电脑网页二维码自动连线，也可本地生成并保存二维码",
-                leadingIcon = Icons.Rounded.QrCode2
+                leadingIcon = Icons.Rounded.QrCode2,
+                iconTint = LiuxiaColors.Azure
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     LiuxiaPrimaryButton(

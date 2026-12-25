@@ -84,12 +84,15 @@ fun DeviceContentPickerPanel(
     val repo = remember(context) { DeviceMediaRepository(context) }
     var activeCategory by remember { mutableStateOf(PickerCategory.PHOTOS) }
     var manualTick by remember { mutableStateOf(0) }
+    var isLoading by remember { mutableStateOf(false) }
     var items by remember { mutableStateOf<List<SelectableDeviceItem>>(emptyList()) }
     var searchQuery by remember { mutableStateOf("") }
     val selected = remember { mutableStateListOf<SelectableDeviceItem>() }
 
     LaunchedEffect(activeCategory, refreshTick, manualTick) {
+        isLoading = true
         items = repo.loadCategory(activeCategory)
+        isLoading = false
     }
 
     val filteredItems = remember(items, searchQuery) {
@@ -104,7 +107,12 @@ fun DeviceContentPickerPanel(
                 LiuxiaChoicePill(
                     label = cat.label,
                     selected = activeCategory == cat,
-                    onClick = { activeCategory = cat }
+                    onClick = {
+                        if (activeCategory != cat) {
+                            activeCategory = cat
+                            searchQuery = ""
+                        }
+                    }
                 )
             }
         }
@@ -154,6 +162,20 @@ fun DeviceContentPickerPanel(
                         )
                     }
                 }
+            }
+        } else if (isLoading && items.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer
+            ) {
+                Text(
+                    text = "正在扫描${activeCategory.label}...",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 16.dp)
+                )
             }
         } else if (filteredItems.isEmpty()) {
             Surface(

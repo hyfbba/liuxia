@@ -7,10 +7,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/liuxia/server/internal/analytics"
+	"github.com/liuxia/server/internal/announcements"
 	"github.com/liuxia/server/internal/auth"
 	"github.com/liuxia/server/internal/cloudcfg"
 	"github.com/liuxia/server/internal/config"
@@ -23,32 +26,66 @@ import (
 )
 
 type Deps struct {
-	Config    config.Config
-	DB        *store.DB
-	Auth      *auth.Manager
-	Signaling *signaling.Hub
-	Relay     *relay.Broker
-	Releases  *release.Service
-	Resources *resources.Service
-	CloudCfg  *cloudcfg.Service
-	Telemetry *telemetry.Service
+	Config        config.Config
+	DB            *store.DB
+	Auth          *auth.Manager
+	Signaling     *signaling.Hub
+	Relay         *relay.Broker
+	Releases      *release.Service
+	Resources     *resources.Service
+	CloudCfg      *cloudcfg.Service
+	Telemetry     *telemetry.Service
+	Analytics     *analytics.Service
+	Announcements *announcements.Service
+	StartedAt     time.Time
 }
 
 func NewHandler(deps Deps) http.Handler {
 	mux := http.NewServeMux()
+	startedAt := deps.StartedAt
+	if startedAt.IsZero() {
+		startedAt = time.Now()
+	}
+
+	recordUsage := func(r *http.Request, eventType, clientType, appVersion, visitorSeed string) {
+		if deps.Analytics == nil {
+			return
+		}
+		ip := extractClientIP(r, deps.Config.TrustProxy)
+		deps.Analytics.RecordEvent(ip, r.UserAgent(), eventType, clientType, appVersion, r.URL.Path, visitorSeed)
+	}
 
 	mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":          "ok",
 			"service":         "liuxia-server",
 			"storedUserBytes": 0,
+			"uptimeSec":       int64(time.Since(startedAt).Seconds()),
 			"time":            time.Now().UTC().Format(time.RFC3339),
 		})
 	})
 
+	// Lightweight visitor usage beacon (web/mobile)
+	mux.HandleFunc("POST /api/v1/public/ping", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Path       string `json:"path"`
+			ClientType string `json:"clientType"`
+			AppVersion string `json:"appVersion"`
+		}
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&body)
+		if deps.Analytics != nil {
+			ip := extractClientIP(r, deps.Config.TrustProxy)
+			deps.Analytics.RecordEvent(ip, r.UserAgent(), "web_visit", body.ClientType, body.AppVersion, body.Path, "")
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+
 	// WebSocket endpoints
 	if deps.Signaling != nil {
-		mux.HandleFunc("GET /api/v1/ws/signal", deps.Signaling.ServeWS)
+		mux.HandleFunc("GET /api/v1/ws/signal", func(w http.ResponseWriter, r *http.Request) {
+			recordUsage(r, "signal_connect", r.URL.Query().Get("deviceType"), "", "")
+			deps.Signaling.ServeWS(w, r)
+		})
 	}
 	if deps.Relay != nil {
 		mux.HandleFunc("GET /api/v1/ws/relay/{sessionId}", deps.Relay.ServeWS)
@@ -89,6 +126,7 @@ func NewHandler(deps Deps) http.Handler {
 				writeError(w, http.StatusInternalServerError, "读取安装包失败")
 				return
 			}
+			recordUsage(r, "apk_download", "", rel.VersionName, "")
 			serveReleaseAPK(w, r, deps.Releases, rel)
 		})
 
@@ -107,6 +145,7 @@ func NewHandler(deps Deps) http.Handler {
 				writeError(w, http.StatusInternalServerError, "读取安装包失败")
 				return
 			}
+			recordUsage(r, "apk_download", "", rel.VersionName, "")
 			serveReleaseAPK(w, r, deps.Releases, rel)
 		})
 
@@ -114,6 +153,7 @@ func NewHandler(deps Deps) http.Handler {
 			q := r.URL.Query()
 			curVer, _ := strconv.Atoi(q.Get("versionCode"))
 			sdk, _ := strconv.Atoi(q.Get("sdk"))
+			recordUsage(r, "app_launch", "android", strconv.Itoa(curVer), q.Get("deviceHash"))
 			matched, err := deps.Releases.CheckUpdate(r.Context(), release.CheckQuery{
 				CurrentVersionCode: curVer,
 				DeviceHash:         q.Get("deviceHash"),
@@ -181,6 +221,7 @@ func NewHandler(deps Deps) http.Handler {
 		mux.HandleFunc("GET /api/v1/client/cloud-config", func(w http.ResponseWriter, r *http.Request) {
 			q := r.URL.Query()
 			sdk, _ := strconv.Atoi(q.Get("sdk"))
+			recordUsage(r, "app_launch", "android", "", "")
 			res, err := deps.CloudCfg.Match(r.Context(), q.Get("brand"), q.Get("model"), sdk)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, "读取云控规则失败")
@@ -190,20 +231,42 @@ func NewHandler(deps Deps) http.Handler {
 		})
 	}
 
-	// Client Opt-In Telemetry endpoint
+	// Client Active Announcements endpoint
+	if deps.Announcements != nil {
+		mux.HandleFunc("GET /api/v1/client/announcements", func(w http.ResponseWriter, r *http.Request) {
+			list, err := deps.Announcements.List(r.Context(), true)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "读取公告失败")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"announcements": list})
+		})
+	}
+
+	// Client Opt-In / Manual Diagnostic Log Upload with Instant Auto-Parsing
 	if deps.Telemetry != nil {
 		mux.HandleFunc("POST /api/v1/client/telemetry", func(w http.ResponseWriter, r *http.Request) {
 			var rep telemetry.Report
-			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&rep); err != nil {
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&rep); err != nil {
 				writeError(w, http.StatusBadRequest, "诊断日志格式无效")
 				return
 			}
 			ip := extractClientIP(r, deps.Config.TrustProxy)
-			if err := deps.Telemetry.Ingest(r.Context(), rep, ip); err != nil {
+			saved, err := deps.Telemetry.Ingest(r.Context(), rep, ip)
+			if err != nil {
 				writeError(w, http.StatusTooManyRequests, err.Error())
 				return
 			}
-			writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
+			recordUsage(r, "diagnostic_upload", "android", rep.AppVersion, "")
+			writeJSON(w, http.StatusAccepted, map[string]any{
+				"status":           "accepted",
+				"reportId":         saved.ID,
+				"fingerprint":      saved.Fingerprint,
+				"category":         saved.Category,
+				"severity":         saved.Severity,
+				"diagnosisSummary": saved.DiagnosisSummary,
+				"suggestedFix":     saved.SuggestedFix,
+			})
 		})
 	}
 
@@ -318,11 +381,16 @@ func NewHandler(deps Deps) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"username": finalUser, "status": "updated"})
 	})))
 
-	// Admin Dashboard
+	// Admin Dashboard (with Go runtime health, storage breakdown, diagnostics & visitor summary)
 	mux.Handle("GET /api/v1/admin/dashboard", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var sigStats signaling.SignalStats
+		var livePeers []signaling.LivePeerSnapshot
 		if deps.Signaling != nil {
 			sigStats = deps.Signaling.Stats()
+			livePeers = deps.Signaling.ListLivePeers()
+		}
+		if livePeers == nil {
+			livePeers = []signaling.LivePeerSnapshot{}
 		}
 		var relayStats relay.RelayStats
 		if deps.Relay != nil {
@@ -333,17 +401,133 @@ func NewHandler(deps Deps) http.Handler {
 			totalDownloads = deps.Releases.TotalDownloads(r.Context())
 		}
 		var crashCount int64
+		var diagSummary telemetry.DiagnosticsSummary
 		if deps.Telemetry != nil {
 			crashCount = deps.Telemetry.CountCrashes(r.Context())
+			diagSummary = deps.Telemetry.Summary(r.Context())
 		}
+		var analyticsSum analytics.Summary
+		if deps.Analytics != nil {
+			analyticsSum = deps.Analytics.Summary(r.Context())
+		}
+		var activeAnnouncements int64
+		if deps.Announcements != nil {
+			activeAnnouncements = deps.Announcements.CountActive(r.Context())
+		}
+
+		var mem runtime.MemStats
+		runtime.ReadMemStats(&mem)
+		dataDir := deps.Config.DataDir
+		diskReleases := dirSizeBytes(filepath.Join(dataDir, "releases"))
+		diskResources := dirSizeBytes(filepath.Join(dataDir, "resources"))
+		diskDb := fileSizeBytes(filepath.Join(dataDir, "liuxia.db"))
+
 		writeJSON(w, http.StatusOK, map[string]any{
-			"signaling":      sigStats,
-			"relay":          relayStats,
-			"totalDownloads": totalDownloads,
-			"crashCount":     crashCount,
-			"serverTime":     time.Now().UTC().Format(time.RFC3339),
+			"signaling":           sigStats,
+			"livePeers":           livePeers,
+			"relay":               relayStats,
+			"totalDownloads":      totalDownloads,
+			"crashCount":          crashCount,
+			"diagnostics":         diagSummary,
+			"analytics":           analyticsSum,
+			"activeAnnouncements": activeAnnouncements,
+			"system": map[string]any{
+				"uptimeSec":          int64(time.Since(startedAt).Seconds()),
+				"goroutines":         runtime.NumGoroutine(),
+				"heapAllocBytes":     mem.HeapAlloc,
+				"diskReleasesBytes":  diskReleases,
+				"diskResourcesBytes": diskResources,
+				"diskDbBytes":        diskDb,
+				"goVersion":          runtime.Version(),
+			},
+			"serverTime": time.Now().UTC().Format(time.RFC3339),
 		})
 	})))
+
+	// Admin Visitor & Geo-IP Analytics
+	if deps.Analytics != nil {
+		mux.Handle("GET /api/v1/admin/analytics", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			days, _ := strconv.Atoi(r.URL.Query().Get("days"))
+			ov, err := deps.Analytics.GetOverview(r.Context(), days)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "查询用户与地域统计失败")
+				return
+			}
+			writeJSON(w, http.StatusOK, ov)
+		})))
+	}
+
+	// Admin Announcements CRUD
+	if deps.Announcements != nil {
+		mux.Handle("GET /api/v1/admin/announcements", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			list, err := deps.Announcements.List(r.Context(), false)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "读取公告列表失败")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"announcements": list})
+		})))
+
+		mux.Handle("POST /api/v1/admin/announcements", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var in announcements.Announcement
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&in); err != nil {
+				writeError(w, http.StatusBadRequest, "公告格式无效")
+				return
+			}
+			created, err := deps.Announcements.Create(r.Context(), in)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "announcement.create", created.Title, created, extractClientIP(r, deps.Config.TrustProxy))
+			writeJSON(w, http.StatusCreated, created)
+		})))
+
+		mux.Handle("PUT /api/v1/admin/announcements/{id}", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "公告 ID 无效")
+				return
+			}
+			var in announcements.Announcement
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&in); err != nil {
+				writeError(w, http.StatusBadRequest, "公告格式无效")
+				return
+			}
+			updated, err := deps.Announcements.Update(r.Context(), id, in)
+			if errors.Is(err, announcements.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "公告不存在")
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "announcement.update", updated.Title, updated, extractClientIP(r, deps.Config.TrustProxy))
+			writeJSON(w, http.StatusOK, updated)
+		})))
+
+		mux.Handle("DELETE /api/v1/admin/announcements/{id}", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "公告 ID 无效")
+				return
+			}
+			if err := deps.Announcements.Delete(r.Context(), id); err != nil {
+				if errors.Is(err, announcements.ErrNotFound) {
+					writeError(w, http.StatusNotFound, "公告不存在")
+					return
+				}
+				writeError(w, http.StatusInternalServerError, "删除公告失败")
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "announcement.delete", fmt.Sprintf("%d", id), map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+		})))
+	}
 
 	// Admin Relay Settings
 	mux.Handle("GET /api/v1/admin/relay-settings", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -636,16 +820,124 @@ func NewHandler(deps Deps) http.Handler {
 		})))
 	}
 
-	// Admin Crashes & Audit Logs
+	// Admin Smart Diagnostics, Issue Clustering, Instant Log Parser & Audit Logs
 	if deps.Telemetry != nil {
 		mux.Handle("GET /api/v1/admin/crashes", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-			list, err := deps.Telemetry.ListCrashes(r.Context(), limit)
+			q := r.URL.Query()
+			limit, _ := strconv.Atoi(q.Get("limit"))
+			list, err := deps.Telemetry.ListFiltered(r.Context(), telemetry.ListFilter{
+				Severity:    q.Get("severity"),
+				Status:      q.Get("status"),
+				Category:    q.Get("category"),
+				Fingerprint: q.Get("fingerprint"),
+				Query:       q.Get("q"),
+				Limit:       limit,
+			})
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, "查询诊断记录失败")
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"crashes": list})
+			groups, _ := deps.Telemetry.ListIssueGroups(r.Context(), 50)
+			summary := deps.Telemetry.Summary(r.Context())
+			writeJSON(w, http.StatusOK, map[string]any{
+				"crashes": list,
+				"groups":  groups,
+				"summary": summary,
+			})
+		})))
+
+		mux.Handle("POST /api/v1/admin/crashes/analyze", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Module     string `json:"module"`
+				ErrorType  string `json:"errorType"`
+				StackTrace string `json:"stackTrace"`
+				UserNote   string `json:"userNote"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024)).Decode(&body); err != nil {
+				writeError(w, http.StatusBadRequest, "日志内容格式无效")
+				return
+			}
+			if strings.TrimSpace(body.StackTrace) == "" && strings.TrimSpace(body.UserNote) == "" {
+				writeError(w, http.StatusBadRequest, "请粘贴异常堆栈或运行日志")
+				return
+			}
+			parsed := telemetry.AnalyzeDiagnostic(body.Module, body.ErrorType, body.StackTrace, body.UserNote)
+			writeJSON(w, http.StatusOK, parsed)
+		})))
+
+		mux.Handle("PUT /api/v1/admin/crashes/{id}", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "记录 ID 无效")
+				return
+			}
+			var body struct {
+				Status    string `json:"status"`
+				AdminNote string `json:"adminNote"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&body); err != nil {
+				writeError(w, http.StatusBadRequest, "参数无效")
+				return
+			}
+			if err := deps.Telemetry.UpdateStatus(r.Context(), id, body.Status, body.AdminNote); err != nil {
+				if errors.Is(err, telemetry.ErrNotFound) {
+					writeError(w, http.StatusNotFound, "诊断记录不存在")
+					return
+				}
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "crash.status.update", fmt.Sprintf("%d", id), body, extractClientIP(r, deps.Config.TrustProxy))
+			writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+		})))
+
+		mux.Handle("PUT /api/v1/admin/crashes/groups/{fp}", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fp := r.PathValue("fp")
+			var body struct {
+				Status    string `json:"status"`
+				AdminNote string `json:"adminNote"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&body); err != nil {
+				writeError(w, http.StatusBadRequest, "参数无效")
+				return
+			}
+			affected, err := deps.Telemetry.UpdateGroupStatus(r.Context(), fp, body.Status, body.AdminNote)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "crash.group.update", fp, map[string]any{"status": body.Status, "affected": affected}, extractClientIP(r, deps.Config.TrustProxy))
+			writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "affected": affected})
+		})))
+
+		mux.Handle("DELETE /api/v1/admin/crashes/{id}", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "记录 ID 无效")
+				return
+			}
+			if err := deps.Telemetry.DeleteCrash(r.Context(), id); err != nil {
+				if errors.Is(err, telemetry.ErrNotFound) {
+					writeError(w, http.StatusNotFound, "诊断记录不存在")
+					return
+				}
+				writeError(w, http.StatusInternalServerError, "删除诊断记录失败")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+		})))
+
+		mux.Handle("POST /api/v1/admin/crashes/prune", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			deleted, err := deps.Telemetry.PruneResolved(r.Context())
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "清理已解决日志失败")
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "crash.prune", "resolved", map[string]any{"deleted": deleted}, extractClientIP(r, deps.Config.TrustProxy))
+			writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
 		})))
 
 		mux.Handle("GET /api/v1/admin/audit-logs", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -707,4 +999,31 @@ func spaFileServer(webDir string) http.Handler {
 		}
 		http.NotFound(w, r)
 	})
+}
+
+func dirSizeBytes(root string) int64 {
+	if strings.TrimSpace(root) == "" {
+		return 0
+	}
+	var total int64
+	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, e := d.Info(); e == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+func fileSizeBytes(path string) int64 {
+	if strings.TrimSpace(path) == "" {
+		return 0
+	}
+	if info, err := os.Stat(path); err == nil {
+		return info.Size()
+	}
+	return 0
 }

@@ -1,58 +1,59 @@
 :root {
-  /* Warm Editorial Alabaster Palette (inspired by flagship hardware/AI editorial craft) */
-  --surface-page: #fcfaf8;
+  /* Crisp Porcelain + Sapphire-Azure + Emerald Flagship Palette (Unified with TG × iOS 26 App) */
+  --surface-page: #f4f7fb;
   --surface-primary: #ffffff;
-  --surface-secondary: #f4efe9;
+  --surface-secondary: #eaf0f7;
   --surface-elevated: #ffffff;
-  --surface-subtle: #eae3db;
-  --surface-tile: #f4f2ee;
-  --surface-tile-hover: #e9e4dc;
-  --surface-obsidian: #0d0d0c;
-  --surface-obsidian-soft: #1a1917;
+  --surface-subtle: #dfe8f3;
+  --surface-tile: #f6f9fd;
+  --surface-tile-hover: #ebf2fa;
+  --surface-obsidian: #0f172a;
+  --surface-obsidian-soft: #172133;
 
   /* Ink Hierarchy */
-  --ink-primary: #111111;
-  --ink-secondary: #5c5854;
-  --ink-tertiary: #8a847d;
-  --ink-inverse: #faf8f5;
-  --ink-inverse-muted: rgba(250, 248, 245, 0.62);
+  --ink-primary: #0f172a;
+  --ink-secondary: #4e5f78;
+  --ink-tertiary: #7f90a8;
+  --ink-inverse: #f8fafc;
+  --ink-inverse-muted: rgba(248, 250, 252, 0.68);
 
-  /* Signature Botanical Sage & Warm Ember Accents */
-  --accent: #3d5e3e;
-  --accent-hover: #2f4b30;
-  --accent-tint: rgba(61, 94, 62, 0.1);
-  --sage-glass: rgba(82, 110, 62, 0.12);
-  --sage-border: rgba(82, 110, 62, 0.22);
-  --ember: #df6936;
-  --ember-tint: rgba(223, 105, 54, 0.11);
+  /* Signature Sapphire-Azure & Mint-Emerald Accents */
+  --accent: #007aff;
+  --accent-hover: #0062d1;
+  --accent-tint: rgba(0, 122, 255, 0.1);
+  --sage-glass: rgba(0, 122, 255, 0.1);
+  --sage-border: rgba(0, 122, 255, 0.22);
+  --ember: #6366f1;
+  --ember-tint: rgba(99, 102, 241, 0.11);
 
   /* Semantic Status Colors */
-  --success: #2f6f3e;
-  --success-tint: rgba(47, 111, 62, 0.1);
-  --warning: #a36210;
-  --warning-tint: rgba(163, 98, 16, 0.1);
-  --danger: #c43628;
-  --danger-tint: rgba(196, 54, 40, 0.09);
+  --success: #0d9668;
+  --success-tint: rgba(16, 185, 129, 0.12);
+  --warning: #c27803;
+  --warning-tint: rgba(245, 158, 11, 0.12);
+  --danger: #dc2626;
+  --danger-tint: rgba(239, 68, 68, 0.1);
 
-  /* Warm Hairline Borders & Layered Shadows */
-  --border-hairline: #ece5dd;
-  --border-strong: rgba(17, 17, 17, 0.2);
-  --border-ink: #111111;
-  --shadow-soft: 0 2px 12px rgba(24, 20, 16, 0.035);
-  --shadow-card: 0 12px 36px rgba(24, 20, 16, 0.06);
-  --shadow-hover: 0 18px 46px rgba(24, 20, 16, 0.09);
-  --shadow-modal: 0 28px 72px rgba(13, 13, 12, 0.22);
+  /* Crisp Cool Hairline Borders & Layered Shadows */
+  --border-hairline: #e2eaf3;
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --border-ink: #0f172a;
+  --shadow-soft: 0 2px 12px rgba(15, 23, 42, 0.04);
+  --shadow-card: 0 12px 36px rgba(15, 23, 42, 0.065);
+  --shadow-hover: 0 18px 48px rgba(0, 122, 255, 0.1);
+  --shadow-modal: 0 28px 72px rgba(15, 23, 42, 0.24);
 
-  /* Geometry & Motion Curves */
+  /* Geometry & TG-Grade Fluid Spring Motion Curves */
   --radius-sm: 10px;
   --radius-md: 16px;
-  --radius-lg: 24px;
+  --radius-lg: 22px;
   --radius-xl: 28px;
   --radius-pill: 999px;
   --nav-height: 64px;
   --target-size: 36px;
   --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-fluid: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.22, 1.18, 0.36, 1);
 
   /* Humanist Editorial Chinese Font Stack (zero external CDN dependency) */
   --font-display: "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Hiragino Sans GB", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;

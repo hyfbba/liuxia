@@ -39,6 +39,22 @@ data class CloudConfigDto(
     val maxVideoHeight: Int?
 )
 
+data class AnnouncementDto(
+    val id: Long,
+    val title: String,
+    val content: String,
+    val level: String
+)
+
+data class DiagnosticUploadResult(
+    val reportId: Long,
+    val fingerprint: String,
+    val category: String,
+    val severity: String,
+    val diagnosisSummary: String,
+    val suggestedFix: String
+)
+
 class LiuxiaApiClient(
     private val trustBoundaryProvider: () -> ServerTrustBoundary
 ) {
@@ -173,6 +189,32 @@ class LiuxiaApiClient(
         }
     }
 
+    suspend fun fetchActiveAnnouncements(): Result<List<AnnouncementDto>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val origin = trustBoundaryProvider().resolveCloudConfigOrigin()
+            val req = Request.Builder().url("$origin/api/v1/client/announcements").get().build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("拉取公告失败（${resp.code}）")
+                val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("announcements")
+                val out = mutableListOf<AnnouncementDto>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        out.add(
+                            AnnouncementDto(
+                                id = o.getLong("id"),
+                                title = o.optString("title", ""),
+                                content = o.optString("content", ""),
+                                level = o.optString("level", "info")
+                            )
+                        )
+                    }
+                }
+                out
+            }
+        }
+    }
+
     suspend fun submitOptInTelemetry(
         appVersion: String,
         versionCode: Int,
@@ -182,8 +224,10 @@ class LiuxiaApiClient(
         module: String,
         errorType: String,
         rawStackTrace: String,
-        durationMs: Long
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+        durationMs: Long,
+        severity: String = "error",
+        userNote: String = ""
+    ): Result<DiagnosticUploadResult> = withContext(Dispatchers.IO) {
         runCatching {
             val origin = trustBoundaryProvider().resolveUpdateOrigin()
             val payload = JSONObject().apply {
@@ -194,6 +238,8 @@ class LiuxiaApiClient(
                 put("androidSdk", sdk)
                 put("module", module)
                 put("errorType", errorType)
+                put("severity", severity)
+                put("userNote", userNote.take(800))
                 put("stackTrace", PiiScrubber.scrubStackTrace(rawStackTrace))
                 put("durationMs", durationMs)
             }.toString()
@@ -203,6 +249,15 @@ class LiuxiaApiClient(
                 .build()
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("上报诊断失败（${resp.code}）")
+                val body = JSONObject(resp.body?.string().orEmpty())
+                DiagnosticUploadResult(
+                    reportId = body.optLong("reportId", 0L),
+                    fingerprint = body.optString("fingerprint", ""),
+                    category = body.optString("category", "已收录"),
+                    severity = body.optString("severity", severity),
+                    diagnosisSummary = body.optString("diagnosisSummary", "服务端已完成日志解析归档"),
+                    suggestedFix = body.optString("suggestedFix", "")
+                )
             }
         }
     }

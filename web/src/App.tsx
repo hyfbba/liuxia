@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, type ReleaseInfo } from './api/client';
+import { api, type AnnouncementInfo, type ReleaseInfo } from './api/client';
 import { Navbar, type RoutePath } from './components/Navbar';
 import { EditorialFooter } from './components/EditorialFooter';
 import { WeChatGuideOverlay } from './components/WeChatGuideOverlay';
@@ -17,6 +17,8 @@ function normalizeRoute(pathname: string): RoutePath {
 export function App() {
   const [route, setRoute] = useState<RoutePath>(() => normalizeRoute(window.location.pathname));
   const [latestRelease, setLatestRelease] = useState<ReleaseInfo | null>(null);
+  const [announcements, setAnnouncements] = useState<AnnouncementInfo[]>([]);
+  const [dismissedAnn, setDismissedAnn] = useState(false);
   const [releaseChecked, setReleaseChecked] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
   const [wechatGuideUrl, setWechatGuideUrl] = useState<string | null>(null);
@@ -30,11 +32,16 @@ export function App() {
 
   useEffect(() => {
     if (route === '/admin') return;
+    api.pingVisit(route);
     api
       .getLatestRelease('arm64-v8a')
       .then(setLatestRelease)
       .catch(() => setLatestRelease(null))
       .finally(() => setReleaseChecked(true));
+    api
+      .getActiveAnnouncements()
+      .then((res) => setAnnouncements(res.announcements || []))
+      .catch(() => setAnnouncements([]));
   }, [route]);
 
   useEffect(() => {
@@ -83,6 +90,45 @@ export function App() {
   return (
     <div style={{ minBlockSize: '100dvh', display: 'flex', flexDirection: 'column' }}>
       <Navbar currentPath={route} onNavigate={navigate} onDownload={() => triggerDownload()} />
+
+      {!dismissedAnn && announcements.length > 0 && route !== '/admin' && (
+        <div
+          role="status"
+          style={{
+            background:
+              announcements[0].level === 'urgent'
+                ? 'var(--danger-tint)'
+                : announcements[0].level === 'warning'
+                  ? 'var(--warning-tint)'
+                  : 'var(--accent-tint)',
+            color:
+              announcements[0].level === 'urgent'
+                ? 'var(--danger)'
+                : announcements[0].level === 'warning'
+                  ? 'var(--warning)'
+                  : 'var(--accent)',
+            padding: '9px 16px',
+            fontSize: 13,
+            display: 'flex',
+            justifyContent: 'center',
+            alignItems: 'center',
+            gap: 12,
+            flexWrap: 'wrap',
+            borderBlockEnd: '1px solid var(--border-hairline)'
+          }}
+        >
+          <strong>{announcements[0].title}</strong>
+          <span>{announcements[0].content}</span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            style={{ minBlockSize: 28, padding: '2px 10px' }}
+            onClick={() => setDismissedAnn(true)}
+          >
+            收起
+          </button>
+        </div>
+      )}
 
       {downloadNotice && route !== '/admin' && (
         <div

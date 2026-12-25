@@ -9,6 +9,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import com.liuxia.core.common.CacheGovernance
+import com.liuxia.core.common.CrashLogStore
 import com.liuxia.core.common.LocalMediaSaver
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.network.EndpointStore
@@ -144,7 +145,10 @@ class TransferCoordinator(
     private val rxDigests = ConcurrentHashMap<Int, MessageDigest>()
     private val rxMeta = ConcurrentHashMap<Int, Pair<String, String>>()
     private val rxBytes = ConcurrentHashMap<Int, Long>()
+    private val rxExpectedBytes = ConcurrentHashMap<Int, Long>()
     private val rxStartMs = ConcurrentHashMap<Int, Long>()
+    @Volatile
+    private var lastRxUiUpdateMs: Long = 0L
 
     private val _uiState = MutableStateFlow(
         TransferUiState(
@@ -180,6 +184,7 @@ class TransferCoordinator(
                     _uiState.update { it.copy(statusMessage = "信令连接已断开，可点击刷新重连或使用纯内网直连") }
                 }
                 override fun onFailure(message: String) {
+                    CrashLogStore.logEvent(context, "transfer", "WARN", "信令连接失败：$message")
                     _uiState.update { it.copy(statusMessage = "信令未连接：$message（推荐直接用下方「纯内网双向直连」）") }
                 }
             }
@@ -342,7 +347,9 @@ class TransferCoordinator(
         rxDigests.clear()
         rxMeta.clear()
         rxBytes.clear()
+        rxExpectedBytes.clear()
         rxStartMs.clear()
+        lastRxUiUpdateMs = 0L
 
         val existing = existingTargetNames().toMutableSet()
         offer.items.forEach { item ->
@@ -354,6 +361,7 @@ class TransferCoordinator(
                 rxDigests[item.fileId] = MessageDigest.getInstance("SHA-256")
                 rxMeta[item.fileId] = safeName to locationRef
                 rxBytes[item.fileId] = 0L
+                rxExpectedBytes[item.fileId] = item.size.coerceAtLeast(1L)
                 rxStartMs[item.fileId] = System.currentTimeMillis()
             }
         }
@@ -601,6 +609,7 @@ class TransferCoordinator(
             override fun onChannelOpen() {
                 channelState.onP2pConnected()
                 iceTimeoutJob?.cancel()
+                CrashLogStore.logEvent(context, "transfer", "INFO", "WebRTC 局域网直连已建立（0 服务器流量）")
                 _uiState.update {
                     it.copy(
                         channelMode = AndroidChannelMode.LAN_WEBRTC,
@@ -659,6 +668,7 @@ class TransferCoordinator(
         ) return
 
         iceTimeoutJob?.cancel()
+        CrashLogStore.logEvent(context, "transfer", "WARN", "WebRTC 局域网 ICE 直连协商超时或被隔离（strictLanOnly=${_uiState.value.strictLanOnly}）")
         if (_uiState.value.strictLanOnly) {
             _uiState.update {
                 it.copy(
@@ -851,13 +861,22 @@ class TransferCoordinator(
         rxDigests[frame.fileId]?.update(frame.payload)
         val total = (rxBytes[frame.fileId] ?: 0L) + frame.payload.size
         rxBytes[frame.fileId] = total
-        val start = rxStartMs[frame.fileId] ?: System.currentTimeMillis()
-        val bps = (total * 1000L) / maxOf(50L, System.currentTimeMillis() - start)
-        _uiState.update {
-            it.copy(
-                activeLabel = "已接收 ${SafeFileNames.formatBytes(total)}",
-                activeSpeedBps = bps
-            )
+        val expected = rxExpectedBytes[frame.fileId] ?: 0L
+        val now = System.currentTimeMillis()
+        if (now - lastRxUiUpdateMs >= 120L || (expected > 0L && total >= expected)) {
+            lastRxUiUpdateMs = now
+            val start = rxStartMs[frame.fileId] ?: now
+            val bps = (total * 1000L) / maxOf(50L, now - start)
+            val ratio = if (expected > 0L) (total.toFloat() / expected).coerceIn(0f, 1f) else 0f
+            val fileName = rxMeta[frame.fileId]?.first ?: "文件"
+            _uiState.update {
+                it.copy(
+                    activeProgress = ratio,
+                    activeLabel = "正在接收 $fileName（${SafeFileNames.formatBytes(total)}）",
+                    activeSpeedBps = bps
+                )
+            }
+            TransferForegroundService.update(context, "正在接收 $fileName", (ratio * 100).toInt())
         }
     }
 
@@ -868,6 +887,7 @@ class TransferCoordinator(
         val verified = expectedSha.isBlank() || expectedSha.equals(actualSha, ignoreCase = true)
         val (name, ref) = rxMeta.remove(fileId) ?: ("已接收文件" to "")
         val size = rxBytes.remove(fileId) ?: 0L
+        rxExpectedBytes.remove(fileId)
         rxStartMs.remove(fileId)
 
         if (!verified) {
@@ -906,6 +926,7 @@ class TransferCoordinator(
         rxStreams.values.forEach { runCatching { it.close() } }
         rxStreams.clear()
         rxDigests.clear()
+        rxExpectedBytes.clear()
         rxStartMs.clear()
     }
 

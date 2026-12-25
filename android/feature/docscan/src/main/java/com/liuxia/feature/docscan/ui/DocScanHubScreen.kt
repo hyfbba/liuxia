@@ -78,7 +78,9 @@ import com.liuxia.core.network.LiuxiaApiClient
 import com.liuxia.core.network.ResourcePackDto
 import com.liuxia.core.ui.LiuxiaChoicePill
 import com.liuxia.core.ui.LiuxiaColors
-import com.liuxia.core.ui.LiuxiaObsidianHeroCard
+import com.liuxia.core.ui.LiuxiaFeedbackBanner
+import com.liuxia.core.ui.LiuxiaHeroCard
+import com.liuxia.core.ui.LiuxiaHeroTone
 import com.liuxia.core.ui.LiuxiaOutlineButton
 import com.liuxia.core.ui.LiuxiaPrimaryButton
 import com.liuxia.core.ui.LiuxiaSectionCard
@@ -418,24 +420,12 @@ fun DocScanHubScreen(
     ) {
         // Status tip bar
         item {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer
-            ) {
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 11.dp)
-                )
-            }
+            LiuxiaFeedbackBanner(text = statusText)
         }
 
-        // Obsidian Hero — Smart Document Scanner (Camera with permission guard + Gallery)
+        // Luminous Indigo Hero — Smart Document Scanner
         item {
-            LiuxiaObsidianHeroCard {
+            LiuxiaHeroCard(tone = LiuxiaHeroTone.INDIGO) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -567,7 +557,8 @@ fun DocScanHubScreen(
             LiuxiaSectionCard(
                 title = "证件水印模板与隐私脱敏",
                 subtitle = "选模板或自由调节样式、颜色与透明度，支持不传输直接存相册",
-                leadingIcon = Icons.Rounded.Shield
+                leadingIcon = Icons.Rounded.Shield,
+                iconTint = LiuxiaColors.Amber
             ) {
                 LiuxiaOutlineButton(
                     text = if (wmSourceThumb == null) "先从相册选择图片（实时预览水印）" else "更换待加水印的图片",
@@ -737,7 +728,8 @@ fun DocScanHubScreen(
             LiuxiaSectionCard(
                 title = "文档合并、签章、加密与拆分",
                 subtitle = "支持手写透明签名叠加、多份合并、口令加密及按页码提取",
-                leadingIcon = Icons.Rounded.Draw
+                leadingIcon = Icons.Rounded.Draw,
+                iconTint = LiuxiaColors.Violet
             ) {
                 SignatureCanvas(
                     strokes = sigStrokes,
@@ -803,7 +795,8 @@ fun DocScanHubScreen(
                 title = "离线文字识别与双层可检索文档",
                 subtitle = if (packManager.isLanguageInstalled("chi_sim")) "中文离线识别包已就绪，全程零流量本地识别"
                 else "识别语言包不占用初始安装包，需要时按需下载",
-                leadingIcon = Icons.Rounded.TextSnippet
+                leadingIcon = Icons.Rounded.TextSnippet,
+                iconTint = LiuxiaColors.Cyan
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     LiuxiaOutlineButton(

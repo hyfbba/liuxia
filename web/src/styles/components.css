@@ -56,13 +56,14 @@
 }
 
 .btn-primary {
-  background: var(--ink-primary);
+  background: linear-gradient(135deg, #007aff, #258eff);
   color: #ffffff;
+  box-shadow: 0 4px 14px rgba(0, 122, 255, 0.24);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: #262523;
-  box-shadow: 0 8px 22px rgba(17, 17, 17, 0.16);
+  background: linear-gradient(135deg, #0066db, #187ff2);
+  box-shadow: 0 10px 26px rgba(0, 122, 255, 0.32);
 }
 
 .btn-dark {
@@ -71,8 +72,8 @@
 }
 
 .btn-dark:hover:not(:disabled) {
-  background: #2b2927;
-  box-shadow: 0 8px 20px rgba(17, 17, 17, 0.14);
+  background: #1e293b;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.18);
 }
 
 .btn-outline {
@@ -242,9 +243,9 @@
   margin-block-start: 34px;
   border-radius: var(--radius-xl);
   overflow: hidden;
-  border: 1px solid rgba(82, 110, 62, 0.15);
-  background: #edf1ea;
-  box-shadow: 0 24px 64px rgba(24, 28, 22, 0.08);
+  border: 1px solid rgba(0, 122, 255, 0.16);
+  background: linear-gradient(155deg, #eef6ff 0%, #f5f9ff 52%, #edf5ff 100%);
+  box-shadow: 0 24px 64px rgba(15, 23, 42, 0.08);
   text-align: start;
 }
 
@@ -262,9 +263,9 @@
   padding: 28px 34px 34px;
   background: radial-gradient(
     ellipse 86% 78% at 50% 48%,
-    rgba(252, 250, 248, 0.52) 0%,
-    rgba(237, 241, 234, 0.14) 68%,
-    rgba(227, 234, 223, 0.28) 100%
+    rgba(255, 255, 255, 0.62) 0%,
+    rgba(238, 246, 255, 0.18) 68%,
+    rgba(224, 240, 255, 0.34) 100%
   );
 }
 
@@ -308,9 +309,9 @@
 }
 
 .stage-mode-tab[aria-selected="true"] {
-  background: var(--ink-primary);
+  background: linear-gradient(135deg, #007aff, #258eff);
   color: #ffffff;
-  box-shadow: 0 4px 12px rgba(17, 17, 17, 0.14);
+  box-shadow: 0 4px 14px rgba(0, 122, 255, 0.26);
 }
 
 .motion-toggle-btn {
@@ -425,8 +426,8 @@
 .bridge-stream-track {
   position: relative;
   inline-size: 96px;
-  block-size: 2px;
-  background: rgba(61, 94, 62, 0.22);
+  block-size: 2.5px;
+  background: rgba(0, 122, 255, 0.22);
   border-radius: var(--radius-pill);
   overflow: hidden;
 }
@@ -434,9 +435,9 @@
 .bridge-stream-pulse {
   position: absolute;
   inset-block: -1px;
-  inline-size: 36px;
+  inline-size: 42px;
   border-radius: var(--radius-pill);
-  background: linear-gradient(90deg, transparent, var(--accent), var(--ember), transparent);
+  background: linear-gradient(90deg, transparent, var(--accent), #10b981, transparent);
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -501,10 +502,10 @@
   margin-block-start: 4px;
   padding: 5px;
   border-radius: var(--radius-pill);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.82), rgba(240, 237, 232, 0.72));
-  border: 1px solid rgba(255, 255, 255, 0.95);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.92), rgba(242, 246, 252, 0.86));
+  border: 1px solid rgba(255, 255, 255, 0.96);
   box-shadow:
-    0 8px 22px rgba(17, 17, 17, 0.09),
+    0 8px 22px rgba(15, 23, 42, 0.09),
     inset 0 1px 0 rgba(255, 255, 255, 0.95);
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -515,12 +516,11 @@
 }
 
 .phone-glass-nav .active-pill {
-  background: #ffffff;
-  color: var(--ink-primary);
+  background: rgba(0, 122, 255, 0.13);
+  color: var(--accent);
   font-weight: 600;
   border-radius: var(--radius-pill);
   padding: 5px 0;
-  box-shadow: 0 2px 8px rgba(17, 17, 17, 0.08);
 }
 
 .phone-glass-nav span {

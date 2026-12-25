@@ -9,6 +9,8 @@ import android.os.Build
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -63,8 +65,10 @@ import com.liuxia.core.network.CloudConfigDto
 import com.liuxia.core.network.LiuxiaApiClient
 import com.liuxia.core.ui.LiuxiaChoicePill
 import com.liuxia.core.ui.LiuxiaColors
+import com.liuxia.core.ui.LiuxiaFeedbackBanner
+import com.liuxia.core.ui.LiuxiaHeroCard
+import com.liuxia.core.ui.LiuxiaHeroTone
 import com.liuxia.core.ui.LiuxiaKeyValueRow
-import com.liuxia.core.ui.LiuxiaObsidianHeroCard
 import com.liuxia.core.ui.LiuxiaOutlineButton
 import com.liuxia.core.ui.LiuxiaPrimaryButton
 import com.liuxia.core.ui.LiuxiaSectionCard
@@ -134,24 +138,12 @@ fun MediaStudioScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer
-            ) {
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 11.dp)
-                )
-            }
+            LiuxiaFeedbackBanner(text = statusText)
         }
 
-        // Obsidian Hero Video Picker & Cover Preview
+        // Luminous Cyan-Slate Hero Video Picker & Cover Preview
         item {
-            LiuxiaObsidianHeroCard {
+            LiuxiaHeroCard(tone = LiuxiaHeroTone.CYAN) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -227,7 +219,8 @@ fun MediaStudioScreen(
         item {
             LiuxiaSectionCard(
                 title = "处理模式与参数设定",
-                leadingIcon = Icons.Rounded.Movie
+                leadingIcon = Icons.Rounded.Movie,
+                iconTint = LiuxiaColors.Coral
             ) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(MediaOperationMode.entries) { m ->
@@ -286,9 +279,14 @@ fun MediaStudioScreen(
                 }
 
                 progress?.let { p ->
+                    val smoothP by animateFloatAsState(
+                        targetValue = p.coerceIn(0f, 1f),
+                        animationSpec = tween(durationMillis = 180),
+                        label = "media_progress_anim"
+                    )
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         LinearProgressIndicator(
-                            progress = { p },
+                            progress = { smoothP },
                             color = LiuxiaColors.Sage,
                             trackColor = MaterialTheme.colorScheme.surfaceVariant,
                             modifier = Modifier
@@ -296,7 +294,7 @@ fun MediaStudioScreen(
                                 .clip(CircleShape)
                         )
                         Text(
-                            text = "处理进度：${(p * 100).toInt()}%",
+                            text = "处理进度：${(smoothP * 100).toInt()}%",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

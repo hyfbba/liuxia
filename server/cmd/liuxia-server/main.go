@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/liuxia/server/internal/analytics"
+	"github.com/liuxia/server/internal/announcements"
 	"github.com/liuxia/server/internal/auth"
 	"github.com/liuxia/server/internal/cloudcfg"
 	"github.com/liuxia/server/internal/config"
@@ -54,17 +56,22 @@ func main() {
 	resSvc := resources.NewService(db, filepath.Join(cfg.DataDir, "resources"))
 	cfgSvc := cloudcfg.NewService(db)
 	telSvc := telemetry.NewService(db)
+	analyticsSvc := analytics.NewService(db)
+	annSvc := announcements.NewService(db)
 
 	handler := httpapi.NewHandler(httpapi.Deps{
-		Config:    cfg,
-		DB:        db,
-		Auth:      authMgr,
-		Signaling: sigHub,
-		Relay:     relayBroker,
-		Releases:  relSvc,
-		Resources: resSvc,
-		CloudCfg:  cfgSvc,
-		Telemetry: telSvc,
+		Config:        cfg,
+		DB:            db,
+		Auth:          authMgr,
+		Signaling:     sigHub,
+		Relay:         relayBroker,
+		Releases:      relSvc,
+		Resources:     resSvc,
+		CloudCfg:      cfgSvc,
+		Telemetry:     telSvc,
+		Analytics:     analyticsSvc,
+		Announcements: annSvc,
+		StartedAt:     time.Now(),
 	})
 
 	srv := &http.Server{

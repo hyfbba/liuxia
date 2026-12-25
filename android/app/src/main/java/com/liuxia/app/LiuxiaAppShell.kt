@@ -1,13 +1,17 @@
 package com.liuxia.app
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +21,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
@@ -40,7 +45,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.liuxia.app.profile.ProfileScreen
 import com.liuxia.core.common.CacheGovernance
@@ -61,6 +69,7 @@ import com.liuxia.feature.vault.ui.QrCameraScannerDialog
 import com.liuxia.feature.vault.ui.VaultAndToolsScreen
 import kotlinx.coroutines.launch
 import java.io.File
+import kotlin.math.abs
 
 @Composable
 fun LiuxiaAppShell(
@@ -71,9 +80,12 @@ fun LiuxiaAppShell(
     ocrRootDir: File,
     themeMode: String = "system",
     resolvedDarkTheme: Boolean = false,
+    hapticsEnabled: Boolean = true,
+    onHapticsChanged: (Boolean) -> Unit = {},
     onThemeModeChanged: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val backdrop = rememberLiuxiaBackdrop()
     val coordinator = remember(context) {
@@ -110,26 +122,34 @@ fun LiuxiaAppShell(
     var processingSubTab by remember { mutableIntStateOf(0) } // 0 = 文档与水印, 1 = 视频工坊
     var pendingShareUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var lowPowerGlass by remember { mutableStateOf(endpointStore.isLowPowerGlassEnabled()) }
-    var hapticsEnabled by remember { mutableStateOf(endpointStore.isHapticsEnabled()) }
     var showLiveQrScanner by remember { mutableStateOf(false) }
     var scannedNonTransferQr by remember { mutableStateOf<String?>(null) }
 
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+
     val contentPadding = PaddingValues(
         start = 18.dp,
         end = 18.dp,
         top = statusBarTop + 16.dp,
-        bottom = navBarBottom + 110.dp
+        bottom = if (imeVisible) 24.dp else navBarBottom + 108.dp
     )
 
     fun switchToTab(index: Int) {
+        val clamped = index.coerceIn(0, tabs.lastIndex)
+        if (clamped == pagerState.currentPage && abs(pagerState.currentPageOffsetFraction) < 0.01f) return
         scope.launch {
             pagerState.animateScrollToPage(
-                page = index.coerceIn(0, tabs.lastIndex),
-                animationSpec = spring(dampingRatio = 0.86f, stiffness = 360f)
+                page = clamped,
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = 380f)
             )
         }
+    }
+
+    // Standard Android back behavior: return to home tab before exiting app
+    BackHandler(enabled = pagerState.currentPage != 0 && !showLiveQrScanner) {
+        switchToTab(0)
     }
 
     val sendToComputer: (List<Uri>) -> Unit = { uris ->
@@ -142,136 +162,159 @@ fun LiuxiaAppShell(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // HorizontalPager wrapped in `liuxiaBackdropSource` so the Liquid Glass bar refracts live scrolling content
-        HorizontalPager(
-            state = pagerState,
-            beyondViewportPageCount = 1,
+        // IMPORTANT: `liuxiaBackdropSource(backdrop)` MUST wrap `.background(...)` so the
+        // captured backdrop layer includes the solid warm-alabaster/obsidian ground without holes.
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .liuxiaBackdropSource(backdrop)
-        ) { page ->
-            when (page) {
-                0 -> TransferScreen(
-                    coordinator = coordinator,
-                    pendingShareUris = pendingShareUris,
-                    onConsumePendingShares = { pendingShareUris = emptyList() },
-                    onOpenQrScanner = { showLiveQrScanner = true },
-                    contentPadding = contentPadding
-                )
-                1 -> Column(modifier = Modifier.fillMaxSize()) {
-                    Column(
-                        modifier = Modifier.padding(
-                            start = 18.dp,
-                            end = 18.dp,
-                            top = statusBarTop + 16.dp,
-                            bottom = 10.dp
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        LiuxiaPageHeader(
-                            title = "本地工坊",
-                            subtitle = "全离线文档扫描、模板水印脱敏与硬件视频处理"
-                        )
-                        LiuxiaSegmentedTabs(
-                            labels = listOf("文档与水印", "视频工坊"),
-                            selectedIndex = processingSubTab,
-                            onSelect = { processingSubTab = it }
-                        )
-                    }
-                    val subPadding = PaddingValues(
-                        start = 18.dp,
-                        end = 18.dp,
-                        top = 6.dp,
-                        bottom = navBarBottom + 110.dp
-                    )
-                    AnimatedContent(
-                        targetState = processingSubTab,
-                        transitionSpec = {
-                            val dir = if (targetState > initialState) 1 else -1
-                            (slideInHorizontally(tween(240)) { it / 6 * dir } + fadeIn(tween(220)))
-                                .togetherWith(slideOutHorizontally(tween(180)) { -it / 6 * dir } + fadeOut(tween(140)))
-                        },
-                        label = "processing_subtab_transition"
-                    ) { sub ->
-                        if (sub == 0) {
-                            DocScanHubScreen(
-                                workDir = processingWorkDir,
-                                ocrRootDir = ocrRootDir,
-                                apiClient = apiClient,
-                                onSendToComputer = sendToComputer,
-                                contentPadding = subPadding
-                            )
-                        } else {
-                            MediaStudioScreen(
-                                workDir = processingWorkDir,
-                                apiClient = apiClient,
-                                onSendToComputer = sendToComputer,
-                                contentPadding = subPadding
-                            )
+                .background(MaterialTheme.colorScheme.background)
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                beyondViewportPageCount = 1,
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val pageOffset = abs(pagerState.getOffsetDistanceInPages(page)).coerceIn(0f, 1f)
+                            val scale = 1f - 0.022f * pageOffset
+                            scaleX = scale
+                            scaleY = scale
+                            alpha = 1f - 0.14f * pageOffset
                         }
+                ) {
+                    when (page) {
+                        0 -> TransferScreen(
+                            coordinator = coordinator,
+                            pendingShareUris = pendingShareUris,
+                            onConsumePendingShares = { pendingShareUris = emptyList() },
+                            onOpenQrScanner = { showLiveQrScanner = true },
+                            contentPadding = contentPadding
+                        )
+                        1 -> Column(modifier = Modifier.fillMaxSize()) {
+                            Column(
+                                modifier = Modifier.padding(
+                                    start = 18.dp,
+                                    end = 18.dp,
+                                    top = statusBarTop + 16.dp,
+                                    bottom = 10.dp
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                LiuxiaPageHeader(
+                                    title = "本地工坊",
+                                    subtitle = "全离线文档扫描、模板水印脱敏与硬件视频处理"
+                                )
+                                LiuxiaSegmentedTabs(
+                                    labels = listOf("文档与水印", "视频工坊"),
+                                    selectedIndex = processingSubTab,
+                                    onSelect = { processingSubTab = it }
+                                )
+                            }
+                            val subPadding = PaddingValues(
+                                start = 18.dp,
+                                end = 18.dp,
+                                top = 6.dp,
+                                bottom = if (imeVisible) 24.dp else navBarBottom + 108.dp
+                            )
+                            AnimatedContent(
+                                targetState = processingSubTab,
+                                transitionSpec = {
+                                    val dir = if (targetState > initialState) 1 else -1
+                                    val slideSpring = spring<IntOffset>(dampingRatio = 0.86f, stiffness = 420f)
+                                    (slideInHorizontally(slideSpring) { it / 7 * dir } + fadeIn(tween(200)))
+                                        .togetherWith(slideOutHorizontally(slideSpring) { -it / 7 * dir } + fadeOut(tween(140)))
+                                },
+                                label = "processing_subtab_transition"
+                            ) { sub ->
+                                if (sub == 0) {
+                                    DocScanHubScreen(
+                                        workDir = processingWorkDir,
+                                        ocrRootDir = ocrRootDir,
+                                        apiClient = apiClient,
+                                        onSendToComputer = sendToComputer,
+                                        contentPadding = subPadding
+                                    )
+                                } else {
+                                    MediaStudioScreen(
+                                        workDir = processingWorkDir,
+                                        apiClient = apiClient,
+                                        onSendToComputer = sendToComputer,
+                                        contentPadding = subPadding
+                                    )
+                                }
+                            }
+                        }
+                        2 -> VaultAndToolsScreen(
+                            workDir = processingWorkDir,
+                            externalScannedQrText = scannedNonTransferQr,
+                            onConsumeExternalScannedQr = { scannedNonTransferQr = null },
+                            onSendToComputer = sendToComputer,
+                            onOpenLiveQrScanner = { showLiveQrScanner = true },
+                            onTransferQrScanned = { rawQr ->
+                                coordinator.handleScannedQr(rawQr)
+                                switchToTab(0)
+                            },
+                            contentPadding = contentPadding
+                        )
+                        else -> ProfileScreen(
+                            endpointStore = endpointStore,
+                            cacheGovernance = cacheGovernance,
+                            apiClient = apiClient,
+                            offlineLanUrl = transferState.offlineLanUrl,
+                            strictLanOnly = transferState.strictLanOnly,
+                            saveLocationLabel = transferState.saveLocationLabel,
+                            autoCleanTemp = transferState.autoCleanTemp,
+                            deleteSourceAfterSend = transferState.deleteSourceAfterSend,
+                            lowPowerGlass = lowPowerGlass,
+                            hapticsEnabled = hapticsEnabled,
+                            themeMode = themeMode,
+                            isVisible = pagerState.currentPage == 3,
+                            onToggleStrictLanOnly = coordinator::setStrictLanOnly,
+                            onUpdateSaveTreeUri = coordinator::updateSaveTreeUri,
+                            onToggleAutoCleanTemp = coordinator::setAutoCleanTemp,
+                            onToggleDeleteSourceAfterSend = coordinator::setDeleteSourceAfterSend,
+                            onToggleLowPowerGlass = { enabled ->
+                                lowPowerGlass = enabled
+                                endpointStore.setLowPowerGlassEnabled(enabled)
+                            },
+                            onToggleHaptics = onHapticsChanged,
+                            onThemeModeChanged = onThemeModeChanged,
+                            onTransferServerSaved = {
+                                coordinator.connectSignaling()
+                            },
+                            onNavigateTab = ::switchToTab,
+                            contentPadding = contentPadding
+                        )
                     }
                 }
-                2 -> VaultAndToolsScreen(
-                    workDir = processingWorkDir,
-                    externalScannedQrText = scannedNonTransferQr,
-                    onConsumeExternalScannedQr = { scannedNonTransferQr = null },
-                    onSendToComputer = sendToComputer,
-                    onOpenLiveQrScanner = { showLiveQrScanner = true },
-                    onTransferQrScanned = { rawQr ->
-                        coordinator.handleScannedQr(rawQr)
-                        switchToTab(0)
-                    },
-                    contentPadding = contentPadding
-                )
-                else -> ProfileScreen(
-                    endpointStore = endpointStore,
-                    cacheGovernance = cacheGovernance,
-                    apiClient = apiClient,
-                    offlineLanUrl = transferState.offlineLanUrl,
-                    strictLanOnly = transferState.strictLanOnly,
-                    saveLocationLabel = transferState.saveLocationLabel,
-                    autoCleanTemp = transferState.autoCleanTemp,
-                    deleteSourceAfterSend = transferState.deleteSourceAfterSend,
-                    lowPowerGlass = lowPowerGlass,
-                    hapticsEnabled = hapticsEnabled,
-                    themeMode = themeMode,
-                    onToggleStrictLanOnly = coordinator::setStrictLanOnly,
-                    onUpdateSaveTreeUri = coordinator::updateSaveTreeUri,
-                    onToggleAutoCleanTemp = coordinator::setAutoCleanTemp,
-                    onToggleDeleteSourceAfterSend = coordinator::setDeleteSourceAfterSend,
-                    onToggleLowPowerGlass = { enabled ->
-                        lowPowerGlass = enabled
-                        endpointStore.setLowPowerGlassEnabled(enabled)
-                    },
-                    onToggleHaptics = { enabled ->
-                        hapticsEnabled = enabled
-                        endpointStore.setHapticsEnabled(enabled)
-                    },
-                    onThemeModeChanged = onThemeModeChanged,
-                    onTransferServerSaved = {
-                        coordinator.connectSignaling()
-                    },
-                    onNavigateTab = ::switchToTab,
-                    contentPadding = contentPadding
-                )
             }
         }
 
         // Top subtle status-bar gradient scrim per edge-to-edge guidelines
         LiuxiaStatusBarProtection(modifier = Modifier.align(Alignment.TopCenter))
 
-        // True Kyant0/AndroidLiquidGlass floating refraction droplet bar synced 1:1 with HorizontalPager
-        LiquidGlassBottomBar(
-            tabs = tabs,
-            selectedIndex = pagerState.currentPage,
-            pageOffsetFraction = pagerState.currentPageOffsetFraction,
-            backdrop = backdrop,
-            hapticsEnabled = hapticsEnabled,
-            lowPowerMode = lowPowerGlass,
-            darkThemeOverride = resolvedDarkTheme,
-            onSelect = ::switchToTab,
+        // Floating Liquid Glass / Low-Power Capsule Bar — glides down automatically when keyboard opens
+        AnimatedVisibility(
+            visible = !imeVisible,
+            enter = slideInVertically(spring(dampingRatio = 0.84f, stiffness = 420f)) { it } + fadeIn(tween(180)),
+            exit = slideOutVertically(spring(dampingRatio = 0.90f, stiffness = 480f)) { it } + fadeOut(tween(130)),
             modifier = Modifier.align(Alignment.BottomCenter)
-        )
+        ) {
+            LiquidGlassBottomBar(
+                tabs = tabs,
+                selectedIndex = pagerState.currentPage,
+                pageOffsetFraction = pagerState.currentPageOffsetFraction,
+                backdrop = backdrop,
+                hapticsEnabled = hapticsEnabled,
+                lowPowerMode = lowPowerGlass,
+                darkThemeOverride = resolvedDarkTheme,
+                onSelect = ::switchToTab
+            )
+        }
 
         // Real Live CameraX + ZXing QR Scanner Overlay (reachable from both Transfer & Tools)
         if (showLiveQrScanner) {

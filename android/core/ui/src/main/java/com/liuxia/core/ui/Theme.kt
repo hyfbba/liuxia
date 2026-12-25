@@ -6,67 +6,85 @@ import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 /**
- * Warm Editorial Alabaster + Obsidian + Botanical Sage design palette,
- * visually unified 1:1 with the flagship web presence (zero generic blue).
+ * Resolved dark-theme state honoring in-app manual Light/Dark/System override.
+ * Always read this instead of calling `isSystemInDarkTheme()` directly inside components.
+ */
+val LocalLiuxiaDarkTheme = staticCompositionLocalOf { false }
+
+/**
+ * Flagship Telegram × iOS 26 "清透琉璃白 / 深空星夜" palette:
+ * Crisp cool porcelain canvas, pure luminous cards, vibrant sapphire-azure accent,
+ * fresh emerald LAN indicators, and refined Telegram Dark Night surface depth.
  */
 object LiuxiaColors {
-    // Light Mode — Warm Alabaster Paper
-    val LightBackground = Color(0xFFFCFAF8)
+    // Light Mode — Crisp Cool Porcelain & Floating White
+    val LightBackground = Color(0xFFF2F5F9)
     val LightSurface = Color(0xFFFFFFFF)
-    val LightSurfaceWarm = Color(0xFFF4EFE9)
-    val LightSurfaceTile = Color(0xFFF4F2EE)
-    val LightInk = Color(0xFF111111)
-    val LightInkSecondary = Color(0xFF5C5854)
-    val LightInkTertiary = Color(0xFF8A847D)
-    val LightHairline = Color(0xFFECE5DD)
+    val LightSurfaceWarm = Color(0xFFEAF0F7)
+    val LightSurfaceTile = Color(0xFFF5F8FC)
+    val LightInk = Color(0xFF0F172A)
+    val LightInkSecondary = Color(0xFF56667D)
+    val LightInkTertiary = Color(0xFF8A99AE)
+    val LightHairline = Color(0xFFE4ECF4)
 
-    // Dark Mode — Warm Obsidian Studio
-    val DarkBackground = Color(0xFF0D0D0C)
-    val DarkSurface = Color(0xFF171615)
-    val DarkSurfaceWarm = Color(0xFF211F1D)
-    val DarkSurfaceTile = Color(0xFF262422)
-    val DarkInk = Color(0xFFFAF8F5)
-    val DarkInkSecondary = Color(0xFFA8A29A)
-    val DarkInkTertiary = Color(0xFF77716B)
-    val DarkHairline = Color(0x1FFAFAF8)
+    // Dark Mode — Authentic Telegram Night Slate
+    val DarkBackground = Color(0xFF0E1621)
+    val DarkSurface = Color(0xFF17212B)
+    val DarkSurfaceWarm = Color(0xFF202E3D)
+    val DarkSurfaceTile = Color(0xFF1E2A38)
+    val DarkInk = Color(0xFFF3F6FA)
+    val DarkInkSecondary = Color(0xFF93A7BE)
+    val DarkInkTertiary = Color(0xFF64788E)
+    val DarkHairline = Color(0x18FFFFFF)
 
-    // Signature Accents (Obsidian Primary + Botanical Sage + Warm Ember)
-    val Obsidian = Color(0xFF141413)
-    val ObsidianSoft = Color(0xFF252422)
-    val Sage = Color(0xFF3D5E3E)
-    val SageLight = Color(0xFF8AB87E)
-    val SageTint = Color(0x1C3D5E3E)
-    val Ember = Color(0xFFDF6936)
-    val EmberTint = Color(0x1CDF6936)
+    // Signature TG × iOS Accents
+    val Azure = Color(0xFF007AFF)
+    val AzureLight = Color(0xFF40A7E3)
+    val AzureTint = Color(0x1A007AFF)
+    val Indigo = Color(0xFF4F6BFF)
+    val Violet = Color(0xFF7B61FF)
+    val Cyan = Color(0xFF06B6D4)
+    val Coral = Color(0xFFFF5A6E)
+    val Amber = Color(0xFFF59E0B)
 
     // Semantic Status
-    val Success = Color(0xFF2F6F3E)
-    val SuccessTint = Color(0x1A2F6F3E)
-    val Warning = Color(0xFFA36210)
-    val WarningTint = Color(0x1AA36210)
-    val Danger = Color(0xFFC43628)
-    val DangerTint = Color(0x18C43628)
+    val Success = Color(0xFF10B981)
+    val SuccessLight = Color(0xFF34D399)
+    val SuccessTint = Color(0x1A10B981)
+    val Warning = Color(0xFFD97706)
+    val WarningTint = Color(0x1AD97706)
+    val Danger = Color(0xFFEF4444)
+    val DangerTint = Color(0x1AEF4444)
 
-    // Kept as semantic alias for backward module compatibility (mapped to Sage, not generic blue)
-    val BrandBlue = Sage
+    // Legacy semantic aliases mapped cleanly to the new crisp palette
+    val Obsidian = Azure
+    val ObsidianSoft = Color(0xFF1A2838)
+    val Sage = Azure
+    val SageLight = Color(0xFF67E8F9)
+    val SageTint = AzureTint
+    val Ember = Coral
+    val EmberTint = Color(0x1AFF5A6E)
+    val BrandBlue = Azure
 }
 
 private val LightScheme = lightColorScheme(
-    primary = LiuxiaColors.Obsidian,
-    onPrimary = Color(0xFFFCFAF8),
-    primaryContainer = LiuxiaColors.LightSurfaceWarm,
-    onPrimaryContainer = LiuxiaColors.LightInk,
-    secondary = LiuxiaColors.Sage,
+    primary = LiuxiaColors.Azure,
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFE6F2FF),
+    onPrimaryContainer = Color(0xFF0055B8),
+    secondary = LiuxiaColors.Success,
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFEAF0E8),
-    onSecondaryContainer = LiuxiaColors.Sage,
-    tertiary = LiuxiaColors.Ember,
+    secondaryContainer = Color(0xFFE7F7F0),
+    onSecondaryContainer = Color(0xFF0B7A54),
+    tertiary = LiuxiaColors.Violet,
     onTertiary = Color.White,
     background = LiuxiaColors.LightBackground,
     onBackground = LiuxiaColors.LightInk,
@@ -79,22 +97,22 @@ private val LightScheme = lightColorScheme(
     surfaceContainer = LiuxiaColors.LightSurfaceTile,
     surfaceContainerHigh = LiuxiaColors.LightSurfaceWarm,
     outline = LiuxiaColors.LightHairline,
-    outlineVariant = Color(0xFFDCD5CC),
+    outlineVariant = Color(0xFFD0DCEB),
     error = LiuxiaColors.Danger,
     onError = Color.White
 )
 
 private val DarkScheme = darkColorScheme(
-    primary = Color(0xFFFAF8F5),
-    onPrimary = Color(0xFF111111),
-    primaryContainer = LiuxiaColors.DarkSurfaceWarm,
-    onPrimaryContainer = LiuxiaColors.DarkInk,
-    secondary = LiuxiaColors.SageLight,
-    onSecondary = Color(0xFF0E1B0E),
-    secondaryContainer = Color(0xFF1F2B1E),
-    onSecondaryContainer = LiuxiaColors.SageLight,
-    tertiary = Color(0xFFF08757),
-    onTertiary = Color(0xFF1E0D06),
+    primary = LiuxiaColors.AzureLight,
+    onPrimary = Color(0xFF061524),
+    primaryContainer = Color(0xFF1A3550),
+    onPrimaryContainer = Color(0xFF8AD2FF),
+    secondary = LiuxiaColors.SuccessLight,
+    onSecondary = Color(0xFF052117),
+    secondaryContainer = Color(0xFF14352C),
+    onSecondaryContainer = Color(0xFF6EE7B7),
+    tertiary = Color(0xFFA78BFA),
+    onTertiary = Color(0xFF1A1038),
     background = LiuxiaColors.DarkBackground,
     onBackground = LiuxiaColors.DarkInk,
     surface = LiuxiaColors.DarkSurface,
@@ -103,30 +121,30 @@ private val DarkScheme = darkColorScheme(
     onSurfaceVariant = LiuxiaColors.DarkInkSecondary,
     surfaceContainerLowest = LiuxiaColors.DarkBackground,
     surfaceContainerLow = LiuxiaColors.DarkSurface,
-    surfaceContainer = LiuxiaColors.DarkSurfaceWarm,
-    surfaceContainerHigh = LiuxiaColors.DarkSurfaceTile,
+    surfaceContainer = LiuxiaColors.DarkSurfaceTile,
+    surfaceContainerHigh = LiuxiaColors.DarkSurfaceWarm,
     outline = LiuxiaColors.DarkHairline,
-    outlineVariant = Color(0x2EFFFFFF),
-    error = Color(0xFFFF7A6E),
-    onError = Color(0xFF280805)
+    outlineVariant = Color(0x2CFFFFFF),
+    error = Color(0xFFFF7B7B),
+    onError = Color(0xFF280808)
 )
 
 private val LiuxiaTypography = Typography(
     displaySmall = TextStyle(
         fontSize = 30.sp,
         lineHeight = 36.sp,
-        fontWeight = FontWeight.Medium,
-        letterSpacing = (-0.6).sp
-    ),
-    headlineLarge = TextStyle(
-        fontSize = 26.sp,
-        lineHeight = 33.sp,
         fontWeight = FontWeight.SemiBold,
         letterSpacing = (-0.5).sp
     ),
+    headlineLarge = TextStyle(
+        fontSize = 26.sp,
+        lineHeight = 32.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = (-0.4).sp
+    ),
     headlineMedium = TextStyle(
         fontSize = 21.sp,
-        lineHeight = 28.sp,
+        lineHeight = 27.sp,
         fontWeight = FontWeight.SemiBold,
         letterSpacing = (-0.3).sp
     ),
@@ -155,7 +173,7 @@ private val LiuxiaTypography = Typography(
     labelLarge = TextStyle(
         fontSize = 14.sp,
         lineHeight = 18.sp,
-        fontWeight = FontWeight.Medium
+        fontWeight = FontWeight.SemiBold
     ),
     labelMedium = TextStyle(
         fontSize = 12.sp,
@@ -167,11 +185,17 @@ private val LiuxiaTypography = Typography(
 @Composable
 fun LiuxiaTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
+    hapticsEnabled: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    MaterialTheme(
-        colorScheme = if (darkTheme) DarkScheme else LightScheme,
-        typography = LiuxiaTypography,
-        content = content
-    )
+    CompositionLocalProvider(
+        LocalLiuxiaDarkTheme provides darkTheme,
+        LocalLiuxiaHapticsEnabled provides hapticsEnabled
+    ) {
+        MaterialTheme(
+            colorScheme = if (darkTheme) DarkScheme else LightScheme,
+            typography = LiuxiaTypography,
+            content = content
+        )
+    }
 }

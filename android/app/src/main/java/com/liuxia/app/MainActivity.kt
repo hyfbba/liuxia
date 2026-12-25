@@ -1,11 +1,14 @@
 package com.liuxia.app
 
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -23,13 +26,34 @@ class MainActivity : ComponentActivity() {
         val app = application as LiuxiaApplication
         setContent {
             var themeMode by remember { mutableStateOf(app.endpointStore.getThemeMode()) }
+            var hapticsEnabled by remember { mutableStateOf(app.endpointStore.isHapticsEnabled()) }
             val systemDark = isSystemInDarkTheme()
             val resolvedDark = when (themeMode) {
                 "dark" -> true
                 "light" -> false
                 else -> systemDark
             }
-            LiuxiaTheme(darkTheme = resolvedDark) {
+
+            // Keep system status-bar & navigation-bar icon luminance in sync with manual theme override
+            LaunchedEffect(resolvedDark) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (resolvedDark) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (resolvedDark) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    }
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    window.isNavigationBarContrastEnforced = false
+                }
+            }
+
+            LiuxiaTheme(darkTheme = resolvedDark, hapticsEnabled = hapticsEnabled) {
                 LiuxiaAppShell(
                     endpointStore = app.endpointStore,
                     cacheGovernance = app.cacheGovernance,
@@ -38,6 +62,11 @@ class MainActivity : ComponentActivity() {
                     ocrRootDir = app.ocrRootDir,
                     themeMode = themeMode,
                     resolvedDarkTheme = resolvedDark,
+                    hapticsEnabled = hapticsEnabled,
+                    onHapticsChanged = { enabled ->
+                        hapticsEnabled = enabled
+                        app.endpointStore.setHapticsEnabled(enabled)
+                    },
                     onThemeModeChanged = { next ->
                         themeMode = next
                         app.endpointStore.setThemeMode(next)

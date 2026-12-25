@@ -3,7 +3,10 @@ import type { ReleaseInfo } from '../api/client';
 import { formatBytes } from '../protocol/filename';
 import type { RoutePath } from '../components/Navbar';
 import { HeroKineticStage } from '../components/HeroKineticStage';
+import { HomeQuickToolsBand } from '../components/HomeQuickToolsBand';
 import { ProductMatrixAccordion } from '../components/ProductMatrixAccordion';
+import { WatermarkStudioModal } from '../components/WatermarkStudioModal';
+import { VaultDrawer } from '../components/VaultDrawer';
 import { useScrollReveal } from '../hooks/useScrollReveal';
 import {
   IconArrowRight,
@@ -69,6 +72,8 @@ const CAPABILITY_TILES = [
 export function HomePage({ latestRelease, onNavigate, onTriggerDownload }: HomePageProps) {
   useScrollReveal('home');
   const [activeStep, setActiveStep] = useState(0);
+  const [watermarkOpen, setWatermarkOpen] = useState(false);
+  const [vaultOpen, setVaultOpen] = useState(false);
 
   const versionText = latestRelease ? `v${latestRelease.versionName}` : 'v1.0.0';
   const sizeText = latestRelease ? formatBytes(latestRelease.fileSize) : '精简轻量化包体';
@@ -156,6 +161,13 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload }: HomeP
           </div>
         </div>
       </section>
+
+      {/* Band 2.5 — Instant Zero-Upload Interactive Browser Mini-Workbench */}
+      <HomeQuickToolsBand
+        onOpenWatermark={() => setWatermarkOpen(true)}
+        onOpenVault={() => setVaultOpen(true)}
+        onOpenTransfer={() => onNavigate('/transfer')}
+      />
 
       {/* Band 3 — Sticky Editorial Split: Zero-Retention Philosophy & 3-Step Transfer */}
       <section id="workflow" className="band band-tinted" aria-labelledby="section-workflow-title">
@@ -350,8 +362,8 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload }: HomeP
               <svg width="128" height="128" viewBox="0 0 128 128" fill="none">
                 <circle cx="64" cy="64" r="52" stroke="rgba(17,17,17,0.12)" strokeWidth="1" />
                 <g className="manifesto-orbit">
-                  <ellipse cx="64" cy="64" rx="46" ry="22" stroke="#3d5e3e" strokeWidth="1.25" />
-                  <circle cx="110" cy="64" r="3.5" fill="#df6936" />
+                  <ellipse cx="64" cy="64" rx="46" ry="22" stroke="#007aff" strokeWidth="1.35" />
+                  <circle cx="110" cy="64" r="3.8" fill="#10b981" />
                 </g>
                 <ellipse
                   cx="64"
@@ -403,6 +415,8 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload }: HomeP
           <span>立即下载</span>
         </button>
       </div>
+      <WatermarkStudioModal open={watermarkOpen} connected={false} onClose={() => setWatermarkOpen(false)} />
+      <VaultDrawer open={vaultOpen} onClose={() => setVaultOpen(false)} />
     </main>
   );
 }
