@@ -1,6 +1,7 @@
 package com.liuxia.feature.transfer.engine
 
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -66,7 +67,9 @@ class OfflineLanHttpServer(
         sharedFile = fileToShare
         failedAttempts.clear()
         pinCode = "%06d".format(SecureRandom().nextInt(1_000_000))
-        val ss = ServerSocket(0)
+        val ss = ServerSocket()
+        runCatching { ss.receiveBufferSize = SOCKET_BUF_BYTES }
+        ss.bind(null)
         serverSocket = ss
         running = true
         val ip = resolveLanIpv4() ?: "127.0.0.1"
@@ -78,11 +81,16 @@ class OfflineLanHttpServer(
                 thread(isDaemon = true) {
                     sock.use { client ->
                         runCatching {
+                            runCatching {
+                                client.tcpNoDelay = true
+                                client.sendBufferSize = SOCKET_BUF_BYTES
+                                client.receiveBufferSize = SOCKET_BUF_BYTES
+                            }
                             val remoteIp = client.inetAddress?.hostAddress ?: "unknown"
-                            val input = BufferedInputStream(client.getInputStream(), 64 * 1024)
+                            val input = BufferedInputStream(client.getInputStream(), STREAM_BUF_BYTES)
                             val requestLine = readHttpLine(input) ?: return@runCatching
                             val headers = readHttpHeaders(input)
-                            val out = client.getOutputStream()
+                            val out = BufferedOutputStream(client.getOutputStream(), STREAM_BUF_BYTES)
 
                             val parts = requestLine.split(" ")
                             val method = parts.getOrNull(0).orEmpty().uppercase()
@@ -140,7 +148,7 @@ class OfflineLanHttpServer(
             append("Connection: close\r\n\r\n")
         }
         out.write(header.toByteArray(Charsets.UTF_8))
-        file.inputStream().buffered().use { it.copyTo(out, 64 * 1024) }
+        file.inputStream().buffered(STREAM_BUF_BYTES).use { it.copyTo(out, STREAM_BUF_BYTES) }
         out.flush()
     }
 
@@ -169,8 +177,8 @@ class OfflineLanHttpServer(
         }
         var remaining = contentLength
         var written = 0L
-        val buf = ByteArray(64 * 1024)
-        sink.use { os ->
+        val buf = ByteArray(STREAM_BUF_BYTES)
+        BufferedOutputStream(sink, STREAM_BUF_BYTES).use { os ->
             while (remaining > 0L) {
                 val toRead = minOf(buf.size.toLong(), remaining).toInt()
                 val n = input.read(buf, 0, toRead)
@@ -201,25 +209,26 @@ class OfflineLanHttpServer(
             }.joinToString("")
         }
         return """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>流匣 · 纯内网局域网满速互传</title>
+<title>流匣 · 千兆纯内网满速互传</title>
 <style>
-body{margin:0;background:#fcfaf8;color:#111;font-family:-apple-system,"PingFang SC","Microsoft YaHei UI",sans-serif;line-height:1.6}
-.wrap{max-width:680px;margin:28px auto;padding:0 18px;display:grid;gap:18px}
-.hero{background:#141413;color:#faf8f5;border-radius:24px;padding:24px}
-.pill{display:inline-block;padding:4px 12px;border-radius:999px;background:rgba(138,184,126,.18);color:#8ab87e;font-size:12px}
-.card{background:#fff;border:1px solid #ece5dd;border-radius:22px;padding:20px;display:grid;gap:12px}
-.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 14px;border-radius:14px;background:#fcfaf8;border:1px solid #ece5dd}
-.btn{display:inline-flex;align-items:center;justify-content:center;padding:9px 18px;border-radius:999px;background:#141413;color:#fff;text-decoration:none;font-size:13px;border:none;cursor:pointer;white-space:nowrap}
-.drop{border:1.5px dashed #b9b1a7;border-radius:16px;padding:28px 16px;text-align:center;cursor:pointer;background:#fcfaf8}
-.drop.over{border-color:#3d5e3e;background:rgba(61,94,62,.08)}
-.muted{font-size:12.5px;color:#7a746c}
-.bar{height:6px;background:#eae3db;border-radius:999px;overflow:hidden}.fill{height:100%;background:#3d5e3e;width:0;transition:width .15s}
+*{box-sizing:border-box}
+body{margin:0;background:#fafafa;color:#0a0a0a;font-family:-apple-system,"PingFang SC","Microsoft YaHei UI",sans-serif;line-height:1.6}
+.wrap{max-width:720px;margin:28px auto;padding:0 18px;display:grid;gap:16px}
+.hero{background:#0b0b0d;color:#fafafa;border-radius:16px;padding:24px;border:1px solid #27272a}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:6px;background:rgba(22,163,74,.16);color:#4ade80;border:1px solid rgba(74,222,128,.25);font-size:12px}
+.card{background:#fff;border:1px solid #e4e4e7;border-radius:12px;padding:20px;display:grid;gap:12px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:11px 14px;border-radius:8px;background:#fafafa;border:1px solid #e4e4e7}
+.btn{display:inline-flex;align-items:center;justify-content:center;padding:8px 16px;border-radius:8px;background:#0a0a0a;color:#fff;text-decoration:none;font-size:13px;border:none;cursor:pointer;white-space:nowrap}
+.drop{border:1.5px dashed #d4d4d8;border-radius:10px;padding:28px 16px;text-align:center;cursor:pointer;background:#fafafa}
+.drop.over{border-color:#0a0a0a;background:#f4f4f5}
+.muted{font-size:12.5px;color:#71717a;font-variant-numeric:tabular-nums}
+.bar{height:6px;background:#f4f4f5;border-radius:999px;overflow:hidden}.fill{height:100%;background:#0a0a0a;width:0;transition:width .12s}
 </style></head><body><div class="wrap">
-<div class="hero"><span class="pill">局域网直连 · 0 字节服务器流量</span><h2 style="margin:10px 0 4px">流匣纯内网双向互传</h2><div style="opacity:.72;font-size:13.5px">直接与手机点对点高速互传，无需外网、不限速、不经过任何云端服务器。</div></div>
-<div class="card"><h3 style="margin:0">从电脑发送文件到手机</h3>
-<div id="drop" class="drop"><input id="fi" type="file" multiple hidden><div style="font-weight:600">拖拽文件到这里，或点击选择电脑文件</div><div class="muted">支持多选原图、视频、文档、安装包，发完直存手机流匣目录</div></div>
+<div class="hero"><span class="pill">千兆纯内网 TCP 直连 · 0 B 服务器流量</span><h2 style="margin:10px 0 4px">流匣纯内网满速互传</h2><div style="opacity:.68;font-size:13px">直接走路由器内网满速 TCP 通道，无外网中转、无加密封装损耗，可跑满千兆局域网带宽。</div></div>
+<div class="card"><h3 style="margin:0;font-size:16px">从电脑发送文件到手机</h3>
+<div id="drop" class="drop"><input id="fi" type="file" multiple hidden><div style="font-weight:600">拖拽文件到这里，或点击选择电脑文件</div><div class="muted">支持多选原图、大视频、文档、安装包，发完直存手机流匣目录</div></div>
 <div class="bar"><div id="fill" class="fill"></div></div><div id="tip" class="muted">就绪</div></div>
-<div class="card"><h3 style="margin:0">从手机下载文件到电脑（${files.size}）</h3>$filesHtml</div>
+<div class="card"><h3 style="margin:0;font-size:16px">从手机下载文件到电脑（${files.size}）</h3>$filesHtml</div>
 </div><script>
 const pin="$pinCode",drop=document.getElementById("drop"),fi=document.getElementById("fi"),tip=document.getElementById("tip"),fill=document.getElementById("fill");
 drop.onclick=()=>fi.click();
@@ -230,11 +239,11 @@ fi.onchange=()=>uploadAll(fi.files);
 async function uploadAll(list){
   if(!list||!list.length)return;
   for(let i=0;i<list.length;i++){
-    const f=list[i];tip.textContent="正在发送 "+(i+1)+"/"+list.length+"："+f.name;
+    const f=list[i],t0=performance.now();tip.textContent="正在发送 "+(i+1)+"/"+list.length+"："+f.name;
     await new Promise((res,rej)=>{
       const xhr=new XMLHttpRequest();
       xhr.open("POST","/upload?pin="+encodeURIComponent(pin)+"&name="+encodeURIComponent(f.name));
-      xhr.upload.onprogress=e=>{if(e.lengthComputable)fill.style.width=Math.round(e.loaded/e.total*100)+"%"};
+      xhr.upload.onprogress=e=>{if(e.lengthComputable){const pct=Math.round(e.loaded/e.total*100);const mbps=(e.loaded/1048576/Math.max(0.05,(performance.now()-t0)/1000)).toFixed(1);fill.style.width=pct+"%";tip.textContent="正在发送 "+(i+1)+"/"+list.length+"："+f.name+"（"+pct+"% · "+mbps+" MB/s）";}};
       xhr.onload=()=>xhr.status===200?res():rej(new Error("上传失败"));
       xhr.onerror=()=>rej(new Error("网络中断"));
       xhr.send(f);
@@ -316,6 +325,9 @@ async function uploadAll(list){
     }
 
     companion object {
+        private const val SOCKET_BUF_BYTES = 1024 * 1024
+        private const val STREAM_BUF_BYTES = 512 * 1024
+
         fun parseQueryParam(requestTarget: String, paramName: String): String? {
             val query = requestTarget.substringAfter('?', missingDelimiterValue = "")
             if (query.isEmpty()) return null

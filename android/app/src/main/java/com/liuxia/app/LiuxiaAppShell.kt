@@ -31,8 +31,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -45,18 +51,25 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import com.liuxia.app.profile.AppUpdater
 import com.liuxia.app.profile.ProfileScreen
 import com.liuxia.core.common.CacheGovernance
+import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.network.EndpointStore
 import com.liuxia.core.network.LiuxiaApiClient
+import com.liuxia.core.network.ReleaseDto
 import com.liuxia.core.ui.LiquidGlassBottomBar
 import com.liuxia.core.ui.LiquidNavTab
+import com.liuxia.core.ui.LiuxiaCardDefaults
+import com.liuxia.core.ui.LiuxiaColors
 import com.liuxia.core.ui.LiuxiaPageHeader
+import com.liuxia.core.ui.LiuxiaPrimaryButton
 import com.liuxia.core.ui.LiuxiaSegmentedTabs
 import com.liuxia.core.ui.LiuxiaStatusBarProtection
 import com.liuxia.core.ui.liuxiaBackdropSource
@@ -97,6 +110,11 @@ fun LiuxiaAppShell(
         onDispose { coordinator.close() }
     }
 
+    var startupUpdate by remember { mutableStateOf<ReleaseDto?>(null) }
+    var startupUpdateProgress by remember { mutableStateOf<Float?>(null) }
+    var startupUpdateError by remember { mutableStateOf<String?>(null) }
+    val startupUpdater = remember(context, cacheGovernance) { AppUpdater(context, apiClient, cacheGovernance) }
+
     LaunchedEffect(Unit) {
         if (endpointStore.isAutoCheckUpdateEnabled()) {
             runCatching {
@@ -105,6 +123,18 @@ fun LiuxiaAppShell(
                     model = android.os.Build.MODEL,
                     sdk = android.os.Build.VERSION.SDK_INT
                 )
+            }
+            val primaryAbi = android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
+            apiClient.checkUpdate(
+                versionCode = BuildConfig.VERSION_CODE,
+                deviceHash = endpointStore.getDeviceHash(),
+                model = android.os.Build.MODEL,
+                sdk = android.os.Build.VERSION.SDK_INT,
+                abi = primaryAbi
+            ).onSuccess { rel ->
+                if (rel != null) {
+                    startupUpdate = rel
+                }
             }
         }
     }
@@ -334,6 +364,75 @@ fun LiuxiaAppShell(
                     switchToTab(2)
                 },
                 onDismiss = { showLiveQrScanner = false }
+            )
+        }
+
+        // Automatic Startup Update Dialog (triggered when Admin Console publishes a newer versionCode)
+        startupUpdate?.let { rel ->
+            AlertDialog(
+                onDismissRequest = {
+                    if (!rel.forceUpdate && startupUpdateProgress == null) startupUpdate = null
+                },
+                shape = LiuxiaCardDefaults.CardShape,
+                containerColor = MaterialTheme.colorScheme.surface,
+                title = { Text("发现新版流匣 v${rel.versionName}") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "安装包体积 ${SafeFileNames.formatBytes(rel.fileSize)}（${rel.abi}），下载后自动校验 SHA-256 完整性。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (rel.changelog.isNotBlank()) {
+                            Text(
+                                text = rel.changelog,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                        startupUpdateProgress?.let { p ->
+                            LinearProgressIndicator(
+                                progress = { p },
+                                color = LiuxiaColors.Azure,
+                                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(CircleShape)
+                            )
+                        }
+                        startupUpdateError?.let { err ->
+                            Text(err, style = MaterialTheme.typography.labelMedium, color = LiuxiaColors.Danger)
+                        }
+                    }
+                },
+                dismissButton = {
+                    if (!rel.forceUpdate) {
+                        TextButton(
+                            enabled = startupUpdateProgress == null,
+                            onClick = { startupUpdate = null }
+                        ) { Text("稍后更新") }
+                    }
+                },
+                confirmButton = {
+                    LiuxiaPrimaryButton(
+                        text = if (startupUpdateProgress != null) "正在下载校验..." else "立即更新",
+                        enabled = startupUpdateProgress == null,
+                        onClick = {
+                            startupUpdateError = null
+                            startupUpdateProgress = 0.05f
+                            scope.launch {
+                                startupUpdater.downloadVerifyAndInstall(rel) { startupUpdateProgress = it }
+                                    .onSuccess {
+                                        startupUpdateProgress = null
+                                        startupUpdate = null
+                                    }
+                                    .onFailure { err ->
+                                        startupUpdateProgress = null
+                                        startupUpdateError = err.message ?: "更新失败"
+                                    }
+                            }
+                        }
+                    )
+                }
             )
         }
     }

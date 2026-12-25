@@ -103,18 +103,24 @@ interface PendingReceiveState {
   transferHash: number;
   items: Map<number, FileOfferItem>;
   writers: Map<number, FileSystemWritableFileStream | null>;
+  writeBuffers: Map<number, { parts: Uint8Array[]; bytes: number }>;
   finalNames: Map<number, string>;
   hashers: Map<number, StreamingSha256>;
   chunks: Map<number, Uint8Array[]>;
   receivedBytes: Map<number, number>;
   startedAt: Map<number, number>;
+  lastUiUpdateAt: Map<number, number>;
   targetDir: FileSystemDirectoryHandle | null;
   usedNames: Set<string>;
 }
 
 const ICE_TIMEOUT_MS = 10_000;
-const HIGH_WATER_BYTES = 2 * 1024 * 1024;
-const LOW_WATER_BYTES = 512 * 1024;
+// 8 MB / 2 MB WebRTC SCTP watermarks keep Gigabit LAN pipelines saturated without starving
+const HIGH_WATER_BYTES = 8 * 1024 * 1024;
+const LOW_WATER_BYTES = 2 * 1024 * 1024;
+const DISK_READ_BATCH_BYTES = 4 * 1024 * 1024;
+const DISK_WRITE_BATCH_BYTES = 2 * 1024 * 1024;
+const PROGRESS_THROTTLE_MS = 100;
 const SIGNAL_HEARTBEAT_MS = 25_000;
 
 // Domestic-reachable STUN endpoints alongside pure LAN host candidates (never rely on blocked Google STUN)
@@ -338,11 +344,13 @@ export class TransferClient {
       transferHash: hashTransferId(offer.transferId),
       items,
       writers: new Map(),
+      writeBuffers: new Map(),
       finalNames: new Map(),
       hashers: new Map(),
       chunks: new Map(),
       receivedBytes: new Map(),
       startedAt: new Map(),
+      lastUiUpdateAt: new Map(),
       targetDir,
       usedNames: new Set()
     };
@@ -909,10 +917,15 @@ export class TransferClient {
             resolve();
           };
           dc.addEventListener('bufferedamountlow', finish, { once: true });
-          window.setTimeout(finish, 40);
+          window.setTimeout(finish, 25);
         });
       }
-      this.dc.send(toArrayBuffer(frame));
+      // Zero-copy send when frame owns its entire ArrayBuffer (the fast path from encodeChunkFrame)
+      if (frame.byteOffset === 0 && frame.byteLength === frame.buffer.byteLength) {
+        this.dc.send(frame.buffer as ArrayBuffer);
+      } else {
+        this.dc.send(toArrayBuffer(frame));
+      }
       return;
     }
     if (this.channelMode === 'relay_encrypted' && this.relayWs && this.relayWs.readyState === WebSocket.OPEN) {
@@ -920,11 +933,15 @@ export class TransferClient {
         throw new Error('端到端加密尚未完成握手，拒绝明文转发');
       }
       while (this.relayWs.bufferedAmount > HIGH_WATER_BYTES) {
-        await new Promise((r) => window.setTimeout(r, 12));
+        await new Promise((r) => window.setTimeout(r, 8));
       }
       const enc = await encryptRelayBinary(this.relayAesKey, frame, this.relayEncCounter++);
       this.serverRelayBytes += enc.byteLength;
-      this.relayWs.send(toArrayBuffer(enc));
+      if (enc.byteOffset === 0 && enc.byteLength === enc.buffer.byteLength) {
+        this.relayWs.send(enc.buffer as ArrayBuffer);
+      } else {
+        this.relayWs.send(toArrayBuffer(enc));
+      }
     }
   }
 
@@ -991,30 +1008,43 @@ export class TransferClient {
     for (const [fileId, file] of entry.files.entries()) {
       if (!acceptedIds.has(fileId) || entry.cancelled) continue;
       const startTime = performance.now();
+      let lastUiUpdate = 0;
       const hasher = new StreamingSha256();
+      const safeName = sanitizeFileName(file.name);
       let offset = 0;
       let chunkIndex = 0;
 
+      // Batch disk reads in 4 MB slabs to cut browser IPC round-trips by 32x on Gigabit LAN
       while (offset < file.size && !entry.cancelled) {
-        const end = Math.min(offset + DEFAULT_CHUNK_SIZE, file.size);
-        const sliceBytes = new Uint8Array(await file.slice(offset, end).arrayBuffer());
-        hasher.update(sliceBytes);
-        const frame = encodeChunkFrame(tHash, fileId, chunkIndex, sliceBytes);
-        await this.sendBinaryPayload(frame);
-        offset = end;
-        chunkIndex++;
+        const batchEnd = Math.min(offset + DISK_READ_BATCH_BYTES, file.size);
+        const batchBytes = new Uint8Array(await file.slice(offset, batchEnd).arrayBuffer());
+        hasher.update(batchBytes);
 
-        const elapsedSec = Math.max(0.05, (performance.now() - startTime) / 1000);
-        this.callbacks.onProgress?.({
-          transferId,
-          fileId,
-          fileName: sanitizeFileName(file.name),
-          direction: 'send',
-          transferredBytes: offset,
-          totalBytes: file.size,
-          bytesPerSec: Math.round(offset / elapsedSec),
-          status: 'active'
-        });
+        let localOff = 0;
+        while (localOff < batchBytes.byteLength && !entry.cancelled) {
+          const nextLocal = Math.min(localOff + DEFAULT_CHUNK_SIZE, batchBytes.byteLength);
+          const sliceBytes = batchBytes.subarray(localOff, nextLocal);
+          const frame = encodeChunkFrame(tHash, fileId, chunkIndex++, sliceBytes);
+          await this.sendBinaryPayload(frame);
+          offset += sliceBytes.byteLength;
+          localOff = nextLocal;
+
+          const now = performance.now();
+          if (now - lastUiUpdate >= PROGRESS_THROTTLE_MS || offset >= file.size) {
+            lastUiUpdate = now;
+            const elapsedSec = Math.max(0.05, (now - startTime) / 1000);
+            this.callbacks.onProgress?.({
+              transferId,
+              fileId,
+              fileName: safeName,
+              direction: 'send',
+              transferredBytes: offset,
+              totalBytes: file.size,
+              bytesPerSec: Math.round(offset / elapsedSec),
+              status: 'active'
+            });
+          }
+        }
       }
 
       if (entry.cancelled) {
@@ -1078,6 +1108,28 @@ export class TransferClient {
     return candidate;
   }
 
+  private async flushWriteBuffer(
+    rx: PendingReceiveState,
+    fileId: number,
+    writer: FileSystemWritableFileStream
+  ): Promise<void> {
+    const buf = rx.writeBuffers.get(fileId);
+    if (!buf || buf.bytes === 0) return;
+    if (buf.parts.length === 1) {
+      await writer.write(toArrayBuffer(buf.parts[0]));
+    } else {
+      const merged = new Uint8Array(buf.bytes);
+      let off = 0;
+      for (const p of buf.parts) {
+        merged.set(p, off);
+        off += p.byteLength;
+      }
+      await writer.write(merged.buffer);
+    }
+    buf.parts = [];
+    buf.bytes = 0;
+  }
+
   private async handleBinaryChunk(raw: Uint8Array): Promise<void> {
     const rx = this.activeReceive;
     if (!rx) return;
@@ -1097,6 +1149,7 @@ export class TransferClient {
           const fh = await rx.targetDir.getFileHandle(finalName, { create: true });
           const writer = await fh.createWritable();
           rx.writers.set(frame.fileId, writer);
+          rx.writeBuffers.set(frame.fileId, { parts: [], bytes: 0 });
         } catch {
           rx.writers.set(frame.fileId, null);
         }
@@ -1108,33 +1161,43 @@ export class TransferClient {
     }
 
     const writer = rx.writers.get(frame.fileId);
-    const payloadCopy = new Uint8Array(frame.payload);
-    rx.hashers.get(frame.fileId)?.update(payloadCopy);
+    const payload = frame.payload;
+    rx.hashers.get(frame.fileId)?.update(payload);
 
     if (writer) {
-      await writer.write(toArrayBuffer(payloadCopy));
+      const buf = rx.writeBuffers.get(frame.fileId)!;
+      buf.parts.push(payload);
+      buf.bytes += payload.byteLength;
+      if (buf.bytes >= DISK_WRITE_BATCH_BYTES) {
+        await this.flushWriteBuffer(rx, frame.fileId, writer);
+      }
     } else {
       const list = rx.chunks.get(frame.fileId) || [];
-      list.push(payloadCopy);
+      list.push(payload);
       rx.chunks.set(frame.fileId, list);
     }
 
     const prev = rx.receivedBytes.get(frame.fileId) || 0;
-    const next = prev + payloadCopy.byteLength;
+    const next = prev + payload.byteLength;
     rx.receivedBytes.set(frame.fileId, next);
 
-    const displayName = rx.finalNames.get(frame.fileId) || sanitizeFileName(item.name);
-    const elapsedSec = Math.max(0.05, (performance.now() - (rx.startedAt.get(frame.fileId) || performance.now())) / 1000);
-    this.callbacks.onProgress?.({
-      transferId: rx.transferId,
-      fileId: frame.fileId,
-      fileName: displayName,
-      direction: 'receive',
-      transferredBytes: next,
-      totalBytes: item.size,
-      bytesPerSec: Math.round(next / elapsedSec),
-      status: 'active'
-    });
+    const now = performance.now();
+    const lastUi = rx.lastUiUpdateAt.get(frame.fileId) || 0;
+    if (now - lastUi >= PROGRESS_THROTTLE_MS || next >= item.size) {
+      rx.lastUiUpdateAt.set(frame.fileId, now);
+      const displayName = rx.finalNames.get(frame.fileId) || sanitizeFileName(item.name);
+      const elapsedSec = Math.max(0.05, (now - (rx.startedAt.get(frame.fileId) || now)) / 1000);
+      this.callbacks.onProgress?.({
+        transferId: rx.transferId,
+        fileId: frame.fileId,
+        fileName: displayName,
+        direction: 'receive',
+        transferredBytes: next,
+        totalBytes: item.size,
+        bytesPerSec: Math.round(next / elapsedSec),
+        status: 'active'
+      });
+    }
   }
 
   private async finalizeReceivedFile(
@@ -1157,6 +1220,7 @@ export class TransferClient {
     let savedToDirectory = false;
     if (writer) {
       if (verified) {
+        await this.flushWriteBuffer(rx, fileId, writer);
         await writer.close();
         savedToDirectory = true;
       } else {
@@ -1174,6 +1238,7 @@ export class TransferClient {
         }
       }
     }
+    rx.writeBuffers.delete(fileId);
 
     const totalReceived = rx.receivedBytes.get(fileId) || 0;
     let blobUrl: string | undefined;

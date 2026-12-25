@@ -36,6 +36,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -947,11 +949,12 @@ class TransferCoordinator(
     }
 
     private fun openSourceStream(item: SelectableDeviceItem): InputStream? {
-        return when {
+        val raw = when {
             item.filePath != null -> runCatching { File(item.filePath).inputStream() }.getOrNull()
             item.uri != null -> runCatching { context.contentResolver.openInputStream(item.uri) }.getOrNull()
             else -> null
-        }
+        } ?: return null
+        return BufferedInputStream(raw, 512 * 1024)
     }
 
     private fun openTargetOutputStream(safeName: String, mime: String): Pair<OutputStream?, String> {
@@ -961,7 +964,7 @@ class TransferCoordinator(
             val doc = tree?.createFile(mime, safeName)
             if (doc != null) {
                 val os = context.contentResolver.openOutputStream(doc.uri)
-                if (os != null) return os to doc.uri.toString()
+                if (os != null) return BufferedOutputStream(os, 512 * 1024) to doc.uri.toString()
             }
         }
         val fallbackDir = File(
@@ -969,7 +972,7 @@ class TransferCoordinator(
             "流匣"
         ).apply { mkdirs() }
         val file = File(fallbackDir, safeName)
-        return file.outputStream() to file.absolutePath
+        return BufferedOutputStream(file.outputStream(), 512 * 1024) to file.absolutePath
     }
 
     private fun existingTargetNames(): Set<String> {

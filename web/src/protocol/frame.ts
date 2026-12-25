@@ -1,5 +1,6 @@
 export const CHUNK_HEADER_BYTES = 12;
-export const DEFAULT_CHUNK_SIZE = 64 * 1024;
+// 128 KB payload (+12 B header) stays safely below WebRTC's universal 256 KB SCTP limit while maximizing Gigabit LAN throughput
+export const DEFAULT_CHUNK_SIZE = 128 * 1024;
 
 export interface ChunkFrame {
   transferHash: number;

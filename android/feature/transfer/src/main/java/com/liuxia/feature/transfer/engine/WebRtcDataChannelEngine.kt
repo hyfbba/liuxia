@@ -31,6 +31,7 @@ class WebRtcDataChannelEngine(
     private var dataChannel: DataChannel? = null
 
     private val pendingRemoteIce = CopyOnWriteArrayList<IceCandidate>()
+    private val bufferLock = Object()
     @Volatile
     private var remoteDescriptionSet = false
 
@@ -174,15 +175,22 @@ class WebRtcDataChannelEngine(
     fun sendBinary(bytes: ByteArray): Boolean {
         val dc = dataChannel ?: return false
         if (dc.state() != DataChannel.State.OPEN) return false
-        while (dc.bufferedAmount() > 2 * 1024 * 1024) {
-            Thread.sleep(6)
+        // Event-driven 8 MB high-water backpressure saturates Gigabit Wi-Fi without Thread.sleep stalls
+        if (dc.bufferedAmount() > HIGH_WATER_BYTES) {
+            synchronized(bufferLock) {
+                while (dc.state() == DataChannel.State.OPEN && dc.bufferedAmount() > LOW_WATER_BYTES) {
+                    bufferLock.wait(8)
+                }
+            }
         }
+        if (dc.state() != DataChannel.State.OPEN) return false
         return dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true))
     }
 
     fun close() {
         remoteDescriptionSet = false
         pendingRemoteIce.clear()
+        synchronized(bufferLock) { bufferLock.notifyAll() }
         runCatching { dataChannel?.close() }
         runCatching { dataChannel?.dispose() }
         runCatching { peerConnection?.close() }
@@ -197,11 +205,18 @@ class WebRtcDataChannelEngine(
         dataChannel = channel
         channel.registerObserver(
             object : DataChannel.Observer {
-                override fun onBufferedAmountChange(previousAmount: Long) = Unit
+                override fun onBufferedAmountChange(previousAmount: Long) {
+                    if (channel.bufferedAmount() <= LOW_WATER_BYTES) {
+                        synchronized(bufferLock) { bufferLock.notifyAll() }
+                    }
+                }
                 override fun onStateChange() {
                     when (channel.state()) {
                         DataChannel.State.OPEN -> listener.onChannelOpen()
-                        DataChannel.State.CLOSED -> listener.onDisconnected("CLOSED")
+                        DataChannel.State.CLOSED -> {
+                            synchronized(bufferLock) { bufferLock.notifyAll() }
+                            listener.onDisconnected("CLOSED")
+                        }
                         else -> Unit
                     }
                 }
@@ -226,6 +241,8 @@ class WebRtcDataChannelEngine(
     }
 
     companion object {
+        private const val HIGH_WATER_BYTES = 8L * 1024L * 1024L
+        private const val LOW_WATER_BYTES = 2L * 1024L * 1024L
         private val factoryInitialized = AtomicBoolean(false)
 
         private fun ensureFactoryInitialized(appContext: Context) {
