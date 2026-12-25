@@ -11,6 +11,8 @@ import org.webrtc.RtpReceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import java.nio.ByteBuffer
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 
 interface DataTransportListener {
     fun onChannelOpen()
@@ -28,15 +30,20 @@ class WebRtcDataChannelEngine(
     private var peerConnection: PeerConnection? = null
     private var dataChannel: DataChannel? = null
 
+    private val pendingRemoteIce = CopyOnWriteArrayList<IceCandidate>()
+    @Volatile
+    private var remoteDescriptionSet = false
+
     fun start(initiator: Boolean) {
         close()
-        PeerConnectionFactory.initialize(
-            PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
-                .createInitializationOptions()
-        )
+        ensureFactoryInitialized(context.applicationContext)
         factory = PeerConnectionFactory.builder().createPeerConnectionFactory()
+
+        // Pure LAN host candidates work immediately; domestic STUN servers help NAT/dual-stack without GFW timeout
         val iceServers = listOf(
-            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
+            PeerConnection.IceServer.builder("stun:stun.miwifi.com:3478").createIceServer(),
+            PeerConnection.IceServer.builder("stun:stun.qq.com:3478").createIceServer(),
+            PeerConnection.IceServer.builder("stun:stun.chat.bilibili.com:3478").createIceServer()
         )
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
@@ -47,9 +54,7 @@ class WebRtcDataChannelEngine(
             object : PeerConnection.Observer {
                 override fun onSignalingChange(state: PeerConnection.SignalingState?) = Unit
                 override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
-                    if (state == PeerConnection.IceConnectionState.FAILED ||
-                        state == PeerConnection.IceConnectionState.DISCONNECTED
-                    ) {
+                    if (state == PeerConnection.IceConnectionState.FAILED) {
                         listener.onDisconnected("ICE_FAILED")
                     }
                 }
@@ -102,6 +107,8 @@ class WebRtcDataChannelEngine(
         peerConnection?.setRemoteDescription(
             object : SimpleSdpObserver() {
                 override fun onSetSuccess() {
+                    remoteDescriptionSet = true
+                    flushPendingIce()
                     peerConnection?.createAnswer(
                         object : SimpleSdpObserver() {
                             override fun onCreateSuccess(answer: SessionDescription?) {
@@ -126,7 +133,15 @@ class WebRtcDataChannelEngine(
 
     fun onRemoteAnswer(payload: JSONObject) {
         val desc = SessionDescription(SessionDescription.Type.ANSWER, payload.getString("sdp"))
-        peerConnection?.setRemoteDescription(SimpleSdpObserver(), desc)
+        peerConnection?.setRemoteDescription(
+            object : SimpleSdpObserver() {
+                override fun onSetSuccess() {
+                    remoteDescriptionSet = true
+                    flushPendingIce()
+                }
+            },
+            desc
+        )
     }
 
     fun onRemoteIce(payload: JSONObject) {
@@ -135,7 +150,18 @@ class WebRtcDataChannelEngine(
             payload.optInt("sdpMLineIndex", 0),
             payload.getString("candidate")
         )
-        peerConnection?.addIceCandidate(cand)
+        if (!remoteDescriptionSet || peerConnection == null) {
+            pendingRemoteIce.add(cand)
+        } else {
+            runCatching { peerConnection?.addIceCandidate(cand) }
+        }
+    }
+
+    private fun flushPendingIce() {
+        val pc = peerConnection ?: return
+        val snapshot = pendingRemoteIce.toList()
+        pendingRemoteIce.clear()
+        snapshot.forEach { c -> runCatching { pc.addIceCandidate(c) } }
     }
 
     fun sendText(text: String): Boolean {
@@ -148,13 +174,15 @@ class WebRtcDataChannelEngine(
     fun sendBinary(bytes: ByteArray): Boolean {
         val dc = dataChannel ?: return false
         if (dc.state() != DataChannel.State.OPEN) return false
-        while (dc.bufferedAmount() > 1024 * 1024) {
-            Thread.sleep(10)
+        while (dc.bufferedAmount() > 2 * 1024 * 1024) {
+            Thread.sleep(6)
         }
         return dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true))
     }
 
     fun close() {
+        remoteDescriptionSet = false
+        pendingRemoteIce.clear()
         runCatching { dataChannel?.close() }
         runCatching { dataChannel?.dispose() }
         runCatching { peerConnection?.close() }
@@ -195,5 +223,18 @@ class WebRtcDataChannelEngine(
         override fun onSetSuccess() = Unit
         override fun onCreateFailure(error: String?) = Unit
         override fun onSetFailure(error: String?) = Unit
+    }
+
+    companion object {
+        private val factoryInitialized = AtomicBoolean(false)
+
+        private fun ensureFactoryInitialized(appContext: Context) {
+            if (factoryInitialized.compareAndSet(false, true)) {
+                PeerConnectionFactory.initialize(
+                    PeerConnectionFactory.InitializationOptions.builder(appContext)
+                        .createInitializationOptions()
+                )
+            }
+        }
     }
 }

@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.EnhancedEncryption
@@ -36,7 +37,7 @@ import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -58,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import com.liuxia.core.common.LocalMediaSaver
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.common.StreamingHash
 import com.liuxia.core.ui.LiuxiaColors
@@ -342,17 +344,34 @@ fun VaultAndToolsScreen(
             }
         }
 
-        // Latest Output Card
+        // Latest Output Card (Save Locally without transfer + Send to PC + Share)
         lastOutput?.let { out ->
             item {
                 LiuxiaSectionCard(
-                    title = "最新工具输出",
+                    title = "处理结果已就绪",
                     subtitle = "${out.name} · ${SafeFileNames.formatBytes(out.length())}"
                 ) {
+                    LiuxiaPrimaryButton(
+                        text = "不传输，直接保存到本地目录",
+                        icon = Icons.Rounded.SaveAlt,
+                        onClick = {
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    LocalMediaSaver.saveToPublicStorage(context, out)
+                                }
+                                res.onSuccess { saved ->
+                                    statusText = "已永久保存到本地：${saved.displayPath}"
+                                }.onFailure { err ->
+                                    statusText = "保存本地失败：${err.message}"
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        LiuxiaPrimaryButton(
+                        LiuxiaOutlineButton(
                             text = "传给电脑",
-                            icon = Icons.Rounded.Send,
+                            icon = Icons.AutoMirrored.Rounded.Send,
                             onClick = {
                                 val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", out)
                                 onSendToComputer(listOf(uri))

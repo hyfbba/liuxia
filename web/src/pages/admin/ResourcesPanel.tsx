@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, type ResourcePackInfo } from '../../api/client';
 import { formatBytes } from '../../protocol/filename';
+import { FileDropInput } from '../../components/FileDropInput';
 
 export function ResourcesPanel() {
   const [packs, setPacks] = useState<ResourcePackInfo[]>([]);
@@ -82,9 +83,14 @@ export function ResourcesPanel() {
           </div>
 
           <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap' }}>
-            <div className="field" style={{ flex: 1, minInlineSize: 220 }}>
-              <label htmlFor="res-file">资源文件</label>
-              <input id="res-file" type="file" className="input" onChange={(e) => setFile(e.target.files?.[0] || null)} />
+            <div style={{ flex: 1, minInlineSize: 240 }}>
+              <FileDropInput
+                id="res-file"
+                label="资源包文件（如 .traineddata 或预设配置）"
+                hint="上传后自动计算完整校验值并向客户端按需分发"
+                file={file}
+                onChange={setFile}
+              />
             </div>
             <button type="submit" className="btn btn-primary">
               上传资源包

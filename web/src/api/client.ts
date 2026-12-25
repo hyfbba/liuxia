@@ -126,6 +126,16 @@ export const api = {
       body: JSON.stringify({ username, password })
     }),
   adminLogout: () => requestJSON<{ status: string }>('/api/v1/admin/logout', { method: 'POST' }),
+  adminUpdateCredentials: (body: {
+    currentPassword: string;
+    newUsername: string;
+    newPassword: string;
+  }) =>
+    requestJSON<{ username: string; status: string }>('/api/v1/admin/credentials', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }),
   adminDashboard: () => requestJSON<DashboardData>('/api/v1/admin/dashboard'),
   adminUpdateRelaySettings: (settings: RelaySettingsInfo) =>
     requestJSON<RelaySettingsInfo>('/api/v1/admin/relay-settings', {

@@ -30,7 +30,7 @@ enum class MediaOperationMode(val label: String) {
     TRIM("时间轴裁剪"),
     EXTRACT_AUDIO("提取纯音频"),
     REMOVE_AUDIO("一键消除原声"),
-    TO_GIF("视频转 GIF")
+    TO_GIF("视频转动态图")
 }
 
 data class MediaTransformRequest(
@@ -79,12 +79,17 @@ class MediaTransformerEngine(private val context: Context) {
 
         val (durationMs, srcHeight) = probeDurationAndHeight(req.sourceUri)
         val effectiveDuration = if (req.trimEndMs > req.trimStartMs) req.trimEndMs - req.trimStartMs else durationMs
-        val plan = TargetBitrateCalculator.compute(
-            durationMs = effectiveDuration,
-            targetBytes = req.targetBytes,
-            sourceHeight = srcHeight,
-            cloudConfig = req.cloudConfig
-        ).getOrThrow()
+        val isAudioOnly = req.mode == MediaOperationMode.EXTRACT_AUDIO
+        val plan = if (req.mode == MediaOperationMode.COMPRESS) {
+            TargetBitrateCalculator.compute(
+                durationMs = effectiveDuration.coerceAtLeast(1_000L),
+                targetBytes = req.targetBytes,
+                sourceHeight = srcHeight,
+                cloudConfig = req.cloudConfig
+            ).getOrThrow()
+        } else {
+            null
+        }
 
         return suspendCancellableCoroutine { cont ->
             val mainHandler = Handler(Looper.getMainLooper())
@@ -100,10 +105,10 @@ class MediaTransformerEngine(private val context: Context) {
                 }
 
                 val videoEffects = buildList {
-                    if (req.mode == MediaOperationMode.COMPRESS && plan.targetHeight < srcHeight) {
+                    if (!isAudioOnly && plan != null && plan.targetHeight < srcHeight) {
                         add(Presentation.createForHeight(plan.targetHeight))
                     }
-                    if (req.rotationDegrees != 0f) {
+                    if (!isAudioOnly && req.rotationDegrees != 0f) {
                         add(
                             ScaleAndRotateTransformation.Builder()
                                 .setRotationDegrees(req.rotationDegrees)
@@ -114,24 +119,30 @@ class MediaTransformerEngine(private val context: Context) {
 
                 val editedItem = EditedMediaItem.Builder(mediaItemBuilder.build())
                     .setRemoveAudio(req.mode == MediaOperationMode.REMOVE_AUDIO)
-                    .setRemoveVideo(req.mode == MediaOperationMode.EXTRACT_AUDIO)
+                    .setRemoveVideo(isAudioOnly)
                     .setEffects(Effects(emptyList(), videoEffects))
-                    .build()
-
-                val encoderFactory = DefaultEncoderFactory.Builder(context)
-                    .setRequestedVideoEncoderSettings(
-                        VideoEncoderSettings.Builder()
-                            .setBitrate(plan.videoBitrateBps)
-                            .build()
-                    )
                     .build()
 
                 val progressHolder = ProgressHolder()
                 var poller: Runnable? = null
 
-                val transformer = Transformer.Builder(context)
-                    .setEncoderFactory(encoderFactory)
-                    .setVideoMimeType(plan.preferredVideoMimeType)
+                val builder = Transformer.Builder(context)
+                // Only attach video encoder settings & MIME when video compression is requested;
+                // never bind video encoder config on EXTRACT_AUDIO (avoids Media3 crash on audio-only exports)
+                if (!isAudioOnly && plan != null) {
+                    val encoderFactory = DefaultEncoderFactory.Builder(context)
+                        .setRequestedVideoEncoderSettings(
+                            VideoEncoderSettings.Builder()
+                                .setBitrate(plan.videoBitrateBps)
+                                .build()
+                        )
+                        .build()
+                    builder
+                        .setEncoderFactory(encoderFactory)
+                        .setVideoMimeType(plan.preferredVideoMimeType)
+                }
+
+                val transformer = builder
                     .addListener(object : Transformer.Listener {
                         override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                             poller?.let(mainHandler::removeCallbacks)

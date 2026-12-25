@@ -2,15 +2,14 @@ package com.liuxia.core.ui
 
 import android.os.Build
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,7 +21,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,8 +29,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,8 +44,14 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -49,11 +59,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
+import com.kyant.backdrop.highlight.Highlight
+import com.kyant.backdrop.shadow.InnerShadow
+import com.kyant.backdrop.shadow.Shadow
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 data class LiquidNavTab(
     val id: String,
@@ -67,13 +84,13 @@ fun rememberLiuxiaBackdrop(): LayerBackdrop = rememberLayerBackdrop()
 fun Modifier.liuxiaBackdropSource(backdrop: LayerBackdrop): Modifier = this.layerBackdrop(backdrop)
 
 /**
- * Floating iOS 26/27-aligned crystal Liquid Glass capsule bottom navigation bar powered by
- * `Kyant0/AndroidLiquidGlass` (`io.github.kyant0:backdrop`).
- *
- * Strictly monochrome crystal glass + warm alabaster/obsidian contrast (zero generic blue tint):
- * - Android 13+ (API 33+): Real-time AGSL vibrancy, crystal blur, and subtle optical edge refraction.
- * - Android 12 (API 31–32): Backdrop blur with dual specular rim highlight.
- * - Android <12 or low-power mode: Crisp high-translucency frosted warm glass capsule.
+ * Flagship iOS 26/27 & Kyant0/AndroidLiquidGlass (`LiquidBottomTabs`) floating refraction capsule bar:
+ * - Real-time 1:1 sync with `HorizontalPager` swipe (`selectedIndex + pageOffsetFraction`).
+ * - Direct finger press & horizontal drag across the glass bar: the active crystal lens expands
+ *   into a magnifying liquid droplet with optical `lens(..., chromaticAberration = true)` dispersion,
+ *   velocity-coupled rubber-band stretch, haptic tab ticks, and damped spring settling.
+ * - Dual-layer backdrop (`rememberCombinedBackdrop(backdrop, tabsBackdrop)`) so the active droplet
+ *   genuinely refracts both scrolled page content AND the underlying tab icons/labels.
  */
 @Composable
 fun LiquidGlassBottomBar(
@@ -82,84 +99,111 @@ fun LiquidGlassBottomBar(
     backdrop: LayerBackdrop,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
-    lowPowerMode: Boolean = false
+    pageOffsetFraction: Float = 0f,
+    hapticsEnabled: Boolean = true,
+    lowPowerMode: Boolean = false,
+    darkThemeOverride: Boolean? = null
 ) {
-    val isDark = isSystemInDarkTheme()
-    val capsuleShape = RoundedCornerShape(34.dp)
+    val isDark = darkThemeOverride ?: isSystemInDarkTheme()
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val tabCount = tabs.size.coerceAtLeast(1)
+    val maxIdx = (tabCount - 1).toFloat()
 
+    val tabsBackdrop = rememberLayerBackdrop()
+    val combinedBackdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop)
+
+    // Gesture & spring-physics droplet state
+    var isDragging by remember { mutableStateOf(false) }
+    var dragVelocity by remember { mutableFloatStateOf(0f) }
+    var lastHapticTab by remember { mutableIntStateOf(selectedIndex) }
+    val pressAnim = remember { Animatable(0f) }
+    val dropletIndexAnim = remember { Animatable(selectedIndex.toFloat()) }
+
+    val pagerContinuousIndex = (selectedIndex.toFloat() + pageOffsetFraction).coerceIn(0f, maxIdx)
+
+    LaunchedEffect(pagerContinuousIndex, isDragging) {
+        if (!isDragging) {
+            if (abs(pageOffsetFraction) > 0.001f) {
+                dropletIndexAnim.snapTo(pagerContinuousIndex)
+            } else {
+                dropletIndexAnim.animateTo(
+                    targetValue = selectedIndex.toFloat().coerceIn(0f, maxIdx),
+                    animationSpec = spring(
+                        dampingRatio = 0.72f,
+                        stiffness = 380f
+                    )
+                )
+            }
+        }
+    }
+
+    val capsuleShape = RoundedCornerShape(34.dp)
     val outerRimBrush = remember(isDark) {
         if (isDark) {
             Brush.verticalGradient(
-                listOf(Color.White.copy(alpha = 0.26f), Color.White.copy(alpha = 0.05f), Color.White.copy(alpha = 0.12f))
+                listOf(Color.White.copy(alpha = 0.28f), Color.White.copy(alpha = 0.06f), Color.White.copy(alpha = 0.14f))
             )
         } else {
             Brush.verticalGradient(
-                listOf(Color.White.copy(alpha = 0.96f), Color(0xFF1A1816).copy(alpha = 0.06f), Color.White.copy(alpha = 0.72f))
+                listOf(Color.White.copy(alpha = 0.96f), Color(0xFF1A1816).copy(alpha = 0.07f), Color.White.copy(alpha = 0.78f))
             )
         }
     }
 
-    val surfaceWash = if (isDark) {
-        Color(0xFF191817).copy(alpha = 0.44f)
+    val barSurfaceWash = if (isDark) {
+        Color(0xFF181716).copy(alpha = 0.42f)
     } else {
-        Color(0xFFFCFAF8).copy(alpha = 0.42f)
+        Color(0xFFFCFAF8).copy(alpha = 0.48f)
     }
-    val fallbackFill = if (isDark) {
+    val fallbackBarFill = if (isDark) {
         Color(0xFF1C1B1A).copy(alpha = 0.90f)
     } else {
         Color(0xFFFCFAF8).copy(alpha = 0.88f)
     }
 
-    // Crystal frosted sliding pill — pure luminous white on light mode, translucent glass on dark mode
-    val activePillFill = if (isDark) {
-        Color.White.copy(alpha = 0.16f)
+    val restingPillFill = if (isDark) {
+        Color.White.copy(alpha = 0.14f)
     } else {
-        Color.White.copy(alpha = 0.88f)
-    }
-    val activePillRim = remember(isDark) {
-        if (isDark) {
-            Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.04f)))
-        } else {
-            Brush.verticalGradient(listOf(Color.White, Color.Black.copy(alpha = 0.06f)))
-        }
+        Color.White.copy(alpha = 0.76f)
     }
     val activeContentColor = if (isDark) Color(0xFFFAF8F5) else Color(0xFF111111)
-    val inactiveContentColor = if (isDark) Color(0xFFA09A93) else Color(0xFF706A63)
+    val inactiveContentColor = if (isDark) Color(0xFFA09A93) else Color(0xFF6B655E)
 
     val useLiquidGlass = !lowPowerMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
     val useBlurOnly = !lowPowerMode && Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2
 
-    val glassModifier = when {
+    val outerGlassModifier = when {
         useLiquidGlass -> Modifier.drawBackdrop(
             backdrop = backdrop,
             shape = { capsuleShape },
             effects = {
                 vibrancy()
-                blur(12.dp.toPx())
-                lens(refractionHeight = 12.dp.toPx(), refractionAmount = 22.dp.toPx())
+                blur(14.dp.toPx())
+                lens(refractionHeight = 14.dp.toPx(), refractionAmount = 22.dp.toPx())
+            },
+            highlight = {
+                Highlight.Default.copy(alpha = if (isDark) 0.35f else 0.6f)
             },
             onDrawSurface = {
-                drawRect(surfaceWash)
+                drawRect(barSurfaceWash)
             }
         )
         useBlurOnly -> Modifier.drawBackdrop(
             backdrop = backdrop,
             shape = { capsuleShape },
-            effects = {
-                blur(16.dp.toPx())
-            },
-            onDrawSurface = {
-                drawRect(surfaceWash)
-            }
+            effects = { blur(16.dp.toPx()) },
+            onDrawSurface = { drawRect(barSurfaceWash) }
         )
-        else -> Modifier.background(fallbackFill, capsuleShape)
+        else -> Modifier.background(fallbackBarFill, capsuleShape)
     }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 22.dp, vertical = 12.dp),
+            .padding(horizontal = 20.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center
     ) {
         BoxWithConstraints(
@@ -167,83 +211,118 @@ fun LiquidGlassBottomBar(
                 .fillMaxWidth()
                 .height(66.dp)
                 .shadow(
-                    elevation = if (isDark) 20.dp else 16.dp,
+                    elevation = if (isDark) 22.dp else 18.dp,
                     shape = capsuleShape,
-                    ambientColor = Color.Black.copy(alpha = if (isDark) 0.35f else 0.10f),
-                    spotColor = Color.Black.copy(alpha = if (isDark) 0.42f else 0.13f)
+                    ambientColor = Color.Black.copy(alpha = if (isDark) 0.42f else 0.11f),
+                    spotColor = Color.Black.copy(alpha = if (isDark) 0.48f else 0.14f)
                 )
                 .clip(capsuleShape)
-                .then(glassModifier)
+                .then(outerGlassModifier)
                 .border(width = 1.dp, brush = outerRimBrush, shape = capsuleShape)
                 .padding(5.dp)
         ) {
-            val tabCount = tabs.size.coerceAtLeast(1)
+            val innerWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
             val slotWidth = maxWidth / tabCount
-            val indicatorOffset by animateDpAsState(
-                targetValue = slotWidth * selectedIndex.coerceIn(0, tabCount - 1),
-                animationSpec = spring(
-                    dampingRatio = 0.78f,
-                    stiffness = 380f
-                ),
-                label = "liquid_glass_pill_offset"
-            )
+            val slotWidthPx = innerWidthPx / tabCount
+            val currentHighlightedIdx = dropletIndexAnim.value.roundToInt().coerceIn(0, tabCount - 1)
 
-            // Sliding crystal inner capsule
-            Box(
-                modifier = Modifier
-                    .offset(x = indicatorOffset)
-                    .width(slotWidth)
-                    .fillMaxHeight()
-                    .shadow(
-                        elevation = if (isDark) 0.dp else 4.dp,
-                        shape = CircleShape,
-                        ambientColor = Color.Black.copy(alpha = 0.08f),
-                        spotColor = Color.Black.copy(alpha = 0.08f)
-                    )
-                    .clip(CircleShape)
-                    .background(activePillFill)
-                    .border(width = 0.85.dp, brush = activePillRim, shape = CircleShape)
-            )
-
+            // Layer 1: Tab icons & labels captured into `tabsBackdrop` so the liquid droplet can refract them
             Row(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .layerBackdrop(tabsBackdrop)
+                    .pointerInput(tabCount, innerWidthPx, hapticsEnabled) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val initialIdx = (down.position.x / slotWidthPx).toInt().coerceIn(0, tabCount - 1)
+                            isDragging = true
+                            dragVelocity = 0f
+                            lastHapticTab = initialIdx
+                            if (hapticsEnabled) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            scope.launch {
+                                pressAnim.animateTo(
+                                    1f,
+                                    spring(dampingRatio = 0.64f, stiffness = 460f)
+                                )
+                            }
+                            scope.launch {
+                                dropletIndexAnim.animateTo(
+                                    initialIdx.toFloat(),
+                                    spring(dampingRatio = 0.76f, stiffness = 420f)
+                                )
+                            }
+
+                            var lastX = down.position.x
+                            var lastTime = down.uptimeMillis
+                            var targetIdx = initialIdx
+
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    break
+                                }
+                                val curX = change.position.x
+                                val dt = (change.uptimeMillis - lastTime).coerceAtLeast(1L)
+                                val vx = ((curX - lastX) / dt).coerceIn(-2.5f, 2.5f)
+                                dragVelocity = dragVelocity * 0.65f + vx * 0.35f
+                                lastX = curX
+                                lastTime = change.uptimeMillis
+
+                                val continuous = ((curX / slotWidthPx) - 0.5f).coerceIn(0f, maxIdx)
+                                targetIdx = continuous.roundToInt().coerceIn(0, tabCount - 1)
+                                if (targetIdx != lastHapticTab) {
+                                    lastHapticTab = targetIdx
+                                    if (hapticsEnabled) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                }
+                                scope.launch { dropletIndexAnim.snapTo(continuous) }
+                                change.consume()
+                            }
+
+                            isDragging = false
+                            dragVelocity = 0f
+                            onSelect(targetIdx)
+                            scope.launch {
+                                pressAnim.animateTo(
+                                    0f,
+                                    spring(dampingRatio = 0.68f, stiffness = 360f)
+                                )
+                            }
+                            scope.launch {
+                                dropletIndexAnim.animateTo(
+                                    targetIdx.toFloat(),
+                                    spring(dampingRatio = 0.70f, stiffness = 360f)
+                                )
+                            }
+                        }
+                    },
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 tabs.forEachIndexed { idx, tab ->
-                    val isSelected = idx == selectedIndex
-                    val interaction = remember { MutableInteractionSource() }
-                    val isPressed by interaction.collectIsPressedAsState()
-
+                    val isSelected = idx == currentHighlightedIdx
                     val contentColor by animateColorAsState(
                         targetValue = if (isSelected) activeContentColor else inactiveContentColor,
-                        label = "nav_tab_color"
+                        label = "liquid_tab_color"
                     )
-                    val tabScale by animateFloatAsState(
-                        targetValue = when {
-                            isPressed -> 0.92f
-                            isSelected -> 1.04f
-                            else -> 1.0f
-                        },
-                        animationSpec = spring(
-                            dampingRatio = 0.72f,
-                            stiffness = Spring.StiffnessMedium
-                        ),
-                        label = "nav_tab_scale"
+                    val iconScale by animateFloatAsState(
+                        targetValue = if (isSelected) 1.08f else 0.96f,
+                        animationSpec = spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMedium),
+                        label = "liquid_tab_scale"
                     )
 
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .clip(CircleShape)
-                            .scale(tabScale)
-                            .semantics { selected = isSelected }
-                            .clickable(
-                                interactionSource = interaction,
-                                indication = null,
-                                role = Role.Tab,
-                                onClick = { onSelect(idx) }
-                            ),
+                            .scale(iconScale)
+                            .semantics {
+                                role = Role.Tab
+                                selected = isSelected
+                            },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
@@ -263,6 +342,74 @@ fun LiquidGlassBottomBar(
                     }
                 }
             }
+
+            // Layer 2: Floating Crystal Liquid-Glass Droplet Lens riding above tabs (real optical refraction + dispersion)
+            val p = pressAnim.value
+            val velStretch = (abs(dragVelocity) * 0.08f).coerceIn(0f, 0.14f)
+            val dropletModifier = if (useLiquidGlass) {
+                Modifier.drawBackdrop(
+                    backdrop = combinedBackdrop,
+                    shape = { CircleShape },
+                    effects = {
+                        val activeP = pressAnim.value
+                        val rHeight = (6f + 10f * activeP).dp.toPx()
+                        val rAmount = (10f + 18f * activeP).dp.toPx()
+                        lens(
+                            refractionHeight = rHeight,
+                            refractionAmount = rAmount,
+                            depthEffect = true,
+                            chromaticAberration = true
+                        )
+                    },
+                    highlight = {
+                        Highlight.Default.copy(alpha = 0.42f + 0.58f * pressAnim.value)
+                    },
+                    shadow = {
+                        Shadow(alpha = 0.08f + 0.18f * pressAnim.value)
+                    },
+                    innerShadow = {
+                        InnerShadow(
+                            radius = (4f + 6f * pressAnim.value).dp,
+                            alpha = 0.12f + 0.34f * pressAnim.value
+                        )
+                    },
+                    layerBlock = {
+                        val activeP = pressAnim.value
+                        val baseScale = 1f + 0.14f * activeP
+                        scaleX = baseScale * (1f + velStretch)
+                        scaleY = baseScale * (1f - velStretch * 0.55f)
+                    },
+                    onDrawSurface = {
+                        // Resting: luminous frosted glass pill; Pressed/Dragged: clear magnifying optical lens
+                        val restingAlpha = (1f - pressAnim.value * 0.86f).coerceIn(0.08f, 1f)
+                        drawRect(restingPillFill.copy(alpha = restingPillFill.alpha * restingAlpha))
+                    }
+                )
+            } else {
+                Modifier
+                    .graphicsLayer {
+                        val baseScale = 1f + 0.10f * p
+                        scaleX = baseScale * (1f + velStretch)
+                        scaleY = baseScale * (1f - velStretch * 0.5f)
+                    }
+                    .clip(CircleShape)
+                    .background(restingPillFill.copy(alpha = (restingPillFill.alpha * (1f - 0.35f * p)).coerceIn(0.18f, 0.9f)))
+                    .border(
+                        width = 1.dp,
+                        color = Color.White.copy(alpha = if (isDark) 0.24f else 0.88f),
+                        shape = CircleShape
+                    )
+            }
+
+            Box(
+                modifier = Modifier
+                    .graphicsLayer {
+                        translationX = dropletIndexAnim.value * slotWidthPx
+                    }
+                    .width(slotWidth)
+                    .fillMaxHeight()
+                    .then(dropletModifier)
+            )
         }
     }
 }

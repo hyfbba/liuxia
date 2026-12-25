@@ -6,6 +6,7 @@ import {
   encryptVaultStream
 } from '../crypto/lxvault';
 import { formatBytes, sanitizeFileName } from '../protocol/filename';
+import { FileDropInput } from './FileDropInput';
 import { IconLock } from './Icons';
 
 declare global {
@@ -155,17 +156,17 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
           </button>
         </div>
 
-        <div className="field">
-          <label htmlFor="vault-file-input">
-            {mode === 'decrypt' ? '选择收到的 .lxvault 加密包' : '选择要加密的本地文件'}
-          </label>
-          <input
-            id="vault-file-input"
-            type="file"
-            className="input"
-            onChange={(e) => setFile(e.target.files?.[0] || null)}
-          />
-        </div>
+        <FileDropInput
+          id="vault-file-input"
+          label={mode === 'decrypt' ? '选择收到的加密包（.lxvault）' : '选择要离线加密并保存到本地的文件'}
+          hint={mode === 'decrypt' ? '解密后将直接保存到本机，全程不上传' : '加密生成后将直接保存到本机，不强制传输'}
+          file={file}
+          onChange={(f) => {
+            setFile(f);
+            setError('');
+            setMessage('');
+          }}
+        />
 
         <div className="field">
           <label htmlFor="vault-password-input">加密口令</label>
@@ -193,7 +194,7 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
           关闭
         </button>
         <button type="button" className="btn btn-primary" disabled={busy} onClick={handleRun}>
-          {busy ? '处理中...' : mode === 'decrypt' ? '开始离线解密' : '开始离线加密'}
+          {busy ? '处理中...' : mode === 'decrypt' ? '离线解密并保存本地' : '离线加密并保存本地'}
         </button>
       </div>
     </dialog>

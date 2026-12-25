@@ -6,15 +6,17 @@ import { ReleasesPanel } from './ReleasesPanel';
 import { ResourcesPanel } from './ResourcesPanel';
 import { CloudConfigPanel } from './CloudConfigPanel';
 import { CrashesPanel } from './CrashesPanel';
+import { AccountSecurityPanel } from './AccountSecurityPanel';
 
-type AdminTab = 'dashboard' | 'releases' | 'resources' | 'cloud' | 'crashes';
+type AdminTab = 'dashboard' | 'releases' | 'resources' | 'cloud' | 'crashes' | 'account';
 
 const TABS: Array<{ id: AdminTab; label: string }> = [
   { id: 'dashboard', label: '概览与流控' },
   { id: 'releases', label: '版本与灰度发布' },
   { id: 'resources', label: '按需资源与预设' },
   { id: 'cloud', label: '机型云控降级' },
-  { id: 'crashes', label: '诊断与审计日志' }
+  { id: 'crashes', label: '诊断与审计日志' },
+  { id: 'account', label: '账号与安全' }
 ];
 
 export function AdminLayout() {
@@ -89,6 +91,12 @@ export function AdminLayout() {
         {activeTab === 'resources' && <ResourcesPanel />}
         {activeTab === 'cloud' && <CloudConfigPanel />}
         {activeTab === 'crashes' && <CrashesPanel />}
+        {activeTab === 'account' && (
+          <AccountSecurityPanel
+            currentUsername={adminUser}
+            onUsernameUpdated={(next) => setAdminUser(next)}
+          />
+        )}
       </main>
     </div>
   );

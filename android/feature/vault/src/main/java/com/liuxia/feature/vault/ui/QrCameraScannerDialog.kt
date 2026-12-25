@@ -148,7 +148,9 @@ fun QrCameraScannerDialog(
                                         setHints(
                                             mapOf(
                                                 DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                                                DecodeHintType.CHARACTER_SET to "UTF-8"
+                                                DecodeHintType.CHARACTER_SET to "UTF-8",
+                                                DecodeHintType.TRY_HARDER to true,
+                                                DecodeHintType.ALSO_INVERTED to true
                                             )
                                         )
                                     }
@@ -338,11 +340,21 @@ private fun decodeQrFromImageProxy(proxy: ImageProxy, reader: MultiFormatReader)
             }
         }
     }
-    return runCatching {
-        val source = PlanarYUVLuminanceSource(packed, width, height, 0, 0, width, height, false)
+    fun tryDecode(buf: ByteArray, w: Int, h: Int): String? = runCatching {
+        val source = PlanarYUVLuminanceSource(buf, w, h, 0, 0, w, h, false)
         val bitmap = BinaryBitmap(HybridBinarizer(source))
         reader.decodeWithState(bitmap).text
-    }.getOrNull().also {
-        reader.reset()
+    }.getOrNull().also { reader.reset() }
+
+    tryDecode(packed, width, height)?.let { return it }
+
+    // Rotate 90 degrees clockwise for portrait camera sensors when horizontal decode misses
+    val rotated = ByteArray(width * height)
+    for (y in 0 until height) {
+        val rowOff = y * width
+        for (x in 0 until width) {
+            rotated[x * height + (height - 1 - y)] = packed[rowOff + x]
+        }
     }
+    return tryDecode(rotated, height, width)
 }

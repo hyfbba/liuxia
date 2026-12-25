@@ -2,6 +2,7 @@ package com.liuxia.app
 
 import android.app.Application
 import com.liuxia.core.common.CacheGovernance
+import com.liuxia.core.common.CrashLogStore
 import com.liuxia.core.network.EndpointStore
 import com.liuxia.core.network.LiuxiaApiClient
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
@@ -22,7 +23,8 @@ class LiuxiaApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        PDFBoxResourceLoader.init(applicationContext)
+        CrashLogStore.installGlobalHandler(this, BuildConfig.VERSION_NAME)
+        runCatching { PDFBoxResourceLoader.init(applicationContext) }
 
         processingWorkDir = File(cacheDir, "processing_work").apply { mkdirs() }
         val transferTempDir = File(cacheDir, "transfer_temp").apply { mkdirs() }

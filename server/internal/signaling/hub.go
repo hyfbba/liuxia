@@ -491,8 +491,17 @@ func (h *Hub) extractIP(r *http.Request) string {
 }
 
 func (h *Hub) hashLAN(ip string) string {
+	// Normalize IPv6 addresses to their /64 LAN prefix so phones & PCs on the same Wi-Fi router discover each other
+	lanKey := strings.TrimSpace(ip)
+	if parsed := net.ParseIP(lanKey); parsed != nil {
+		if v4 := parsed.To4(); v4 != nil {
+			lanKey = v4.String()
+		} else if v6 := parsed.To16(); v6 != nil {
+			lanKey = v6.Mask(net.CIDRMask(64, 128)).String()
+		}
+	}
 	mac := hmac.New(sha256.New, h.salt)
-	mac.Write([]byte(ip))
+	mac.Write([]byte(lanKey))
 	return hex.EncodeToString(mac.Sum(nil))[:24]
 }
 

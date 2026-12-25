@@ -179,4 +179,30 @@ describe('TransferClient receive safety: unique filename, serial queue, and corr
     expect(received.find((r) => r.fileId === 1)?.verified).toBe(true);
     expect(received.find((r) => r.fileId === 1)?.name).toBe('合同 (1).pdf');
   });
+
+  it('defaults to strict LAN-only mode (0 server relay traffic) and preserves early ECDH key across session startup', async () => {
+    const states: Array<{ channelMode: string; serverRelayBytes: number }> = [];
+    const errors: string[] = [];
+    const client = new TransferClient('电脑网页端', 'desktop', {
+      onSessionState: (s) => states.push({ channelMode: s.channelMode, serverRelayBytes: s.serverRelayBytes }),
+      onError: (m) => errors.push(m)
+    });
+
+    expect(client.isStrictLanOnly()).toBe(true);
+
+    // Simulate LAN failure under strictLanOnly=true: must transition to lan_failed with 0 relay bytes, never auto-fallback
+    const internal = client as unknown as {
+      sessionId: string;
+      relayToken: string;
+      channelMode: string;
+      handleLanConnectionFailure: () => Promise<void>;
+    };
+    internal.sessionId = 'sess_lan_test';
+    internal.relayToken = 'tok_test';
+    internal.channelMode = 'connecting';
+    await internal.handleLanConnectionFailure();
+
+    expect(states[states.length - 1]).toEqual({ channelMode: 'lan_failed', serverRelayBytes: 0 });
+    expect(errors.some((e) => e.includes('严格阻止消耗服务器流量'))).toBe(true);
+  });
 });

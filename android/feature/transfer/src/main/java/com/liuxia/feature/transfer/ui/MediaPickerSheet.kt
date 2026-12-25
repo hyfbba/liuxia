@@ -26,14 +26,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -76,16 +77,18 @@ fun DeviceContentPickerPanel(
     onSendItems: (List<SelectableDeviceItem>) -> Unit,
     onOpenSystemSafPicker: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    refreshTick: Int = 0
 ) {
     val context = LocalContext.current
     val repo = remember(context) { DeviceMediaRepository(context) }
     var activeCategory by remember { mutableStateOf(PickerCategory.PHOTOS) }
+    var manualTick by remember { mutableStateOf(0) }
     var items by remember { mutableStateOf<List<SelectableDeviceItem>>(emptyList()) }
     var searchQuery by remember { mutableStateOf("") }
     val selected = remember { mutableStateListOf<SelectableDeviceItem>() }
 
-    LaunchedEffect(activeCategory) {
+    LaunchedEffect(activeCategory, refreshTick, manualTick) {
         items = repo.loadCategory(activeCategory)
     }
 
@@ -165,14 +168,17 @@ fun DeviceContentPickerPanel(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (searchQuery.isNotBlank()) "未找到匹配项" else "该分类暂未扫描到内容，可点右侧选任意文件",
+                        text = if (searchQuery.isNotBlank()) "未找到匹配项" else "该分类暂未扫描到内容，授予权限后可点刷新或直接选文件",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier
                             .weight(1f)
                             .padding(end = 10.dp)
                     )
-                    LiuxiaOutlineButton(text = "选文件", onClick = onOpenSystemSafPicker)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LiuxiaOutlineButton(text = "刷新", icon = Icons.Rounded.Refresh, onClick = { manualTick++ })
+                        LiuxiaOutlineButton(text = "选文件", onClick = onOpenSystemSafPicker)
+                    }
                 }
             }
         } else {
@@ -223,7 +229,7 @@ fun DeviceContentPickerPanel(
             )
             LiuxiaPrimaryButton(
                 text = if (selected.isEmpty()) "请先勾选文件" else "发送已选（${selected.size}）",
-                icon = Icons.Rounded.Send,
+                icon = Icons.AutoMirrored.Rounded.Send,
                 enabled = selected.isNotEmpty(),
                 onClick = {
                     val payload = selected.toList()

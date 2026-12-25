@@ -1,9 +1,11 @@
 package com.liuxia.feature.docscan.ui
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Rect
@@ -14,6 +16,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -22,13 +25,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
@@ -37,16 +41,20 @@ import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Draw
 import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.TextSnippet
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -62,7 +70,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.liuxia.core.common.LocalMediaSaver
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.network.LiuxiaApiClient
 import com.liuxia.core.network.ResourcePackDto
@@ -80,7 +90,10 @@ import com.liuxia.feature.docscan.cv.EnhanceMode
 import com.liuxia.feature.docscan.cv.HomographyPerspectiveWarp
 import com.liuxia.feature.docscan.cv.ImagePrivacyProcessor
 import com.liuxia.feature.docscan.cv.TargetImageFormat
+import com.liuxia.feature.docscan.cv.WatermarkColorPreset
 import com.liuxia.feature.docscan.cv.WatermarkConfig
+import com.liuxia.feature.docscan.cv.WatermarkStyle
+import com.liuxia.feature.docscan.cv.WatermarkTemplatePreset
 import com.liuxia.feature.docscan.ocr.OcrPackManager
 import com.liuxia.feature.docscan.ocr.OfflineOcrEngine
 import com.liuxia.feature.docscan.pdf.PdfEngine
@@ -105,15 +118,29 @@ fun DocScanHubScreen(
     val packManager = remember(ocrRootDir) { OcrPackManager(ocrRootDir, apiClient) }
     val ocrEngine = remember(packManager) { OfflineOcrEngine(packManager) }
 
+    // Scanner state
     var activeMode by remember { mutableStateOf(EnhanceMode.SHADOW_REMOVE) }
+
+    // Watermark Studio state (templates + full custom + live preview + local save)
+    var wmTemplate by remember { mutableStateOf(WatermarkTemplatePreset.ID_CARD) }
+    var wmStyle by remember { mutableStateOf(WatermarkTemplatePreset.ID_CARD.style) }
+    var wmColor by remember { mutableStateOf(WatermarkTemplatePreset.ID_CARD.colorPreset) }
+    var wmText by remember { mutableStateOf(WatermarkTemplatePreset.ID_CARD.resolvedText()) }
+    var wmAlpha by remember { mutableFloatStateOf(WatermarkTemplatePreset.ID_CARD.alpha.toFloat()) }
+    var wmTextSize by remember { mutableFloatStateOf(WatermarkTemplatePreset.ID_CARD.textSizeSp) }
+    var wmAngle by remember { mutableFloatStateOf(WatermarkTemplatePreset.ID_CARD.angleDegrees) }
+    var wmSpacing by remember { mutableFloatStateOf(WatermarkTemplatePreset.ID_CARD.spacingPx.toFloat()) }
     var redactionPreset by remember { mutableStateOf(RedactionZonePreset.NONE) }
-    var watermarkText by remember { mutableStateOf("仅供办理业务使用，他用无效") }
-    var targetKbInput by remember { mutableStateOf("500") }
+    var targetKbInput by remember { mutableStateOf("800") }
+    var wmSourceUri by remember { mutableStateOf<Uri?>(null) }
+    var wmSourceThumb by remember { mutableStateOf<Bitmap?>(null) }
+    var wmLivePreview by remember { mutableStateOf<Bitmap?>(null) }
+
+    // PDF & OCR state
     var pdfPassword by remember { mutableStateOf("") }
     var splitStartPage by remember { mutableStateOf("1") }
     var splitEndPage by remember { mutableStateOf("1") }
-
-    var statusText by remember { mutableStateOf("所有文档扫描、图像脱敏与文字识别均在手机本地离线完成") }
+    var statusText by remember { mutableStateOf("文档扫描、模板加水印、脱敏与签章全部本机离线完成，可直接保存本地或传给电脑") }
     var lastOutputFile by remember { mutableStateOf<File?>(null) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var lastOcrSourceBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -124,6 +151,92 @@ fun DocScanHubScreen(
     var pendingCameraPhotoFile by remember { mutableStateOf<File?>(null) }
     var sigStrokes by remember { mutableStateOf<List<List<Offset>>>(emptyList()) }
     var sigCanvasSize by remember { mutableStateOf(IntSize(600, 240)) }
+
+    // Live preview updates automatically whenever user tweaks template, text, style, color, opacity, angle, or mosaic!
+    LaunchedEffect(wmSourceThumb, wmText, wmStyle, wmColor, wmAlpha, wmTextSize, wmAngle, wmSpacing, redactionPreset) {
+        val base = wmSourceThumb ?: return@LaunchedEffect
+        wmLivePreview = withContext(Dispatchers.Default) {
+            val rects = redactionPreset.toRects(base.width, base.height)
+            val redacted = if (rects.isNotEmpty()) ImagePrivacyProcessor.applyMosaicRedaction(base, rects, blockSize = 16) else base
+            ImagePrivacyProcessor.applyTiledWatermark(
+                redacted,
+                WatermarkConfig(
+                    text = wmText,
+                    angleDegrees = wmAngle,
+                    textSizeSp = wmTextSize,
+                    alpha = wmAlpha.toInt(),
+                    spacingPx = wmSpacing.toInt(),
+                    style = wmStyle,
+                    colorRgb = wmColor.rgb
+                )
+            )
+        }
+    }
+
+    fun applyWatermarkTemplate(preset: WatermarkTemplatePreset) {
+        wmTemplate = preset
+        wmText = preset.resolvedText()
+        wmStyle = preset.style
+        wmColor = preset.colorPreset
+        wmAlpha = preset.alpha.toFloat()
+        wmTextSize = preset.textSizeSp
+        wmAngle = preset.angleDegrees
+        wmSpacing = preset.spacingPx.toFloat()
+    }
+
+    fun exportWatermarkedImage(saveDirectlyToGallery: Boolean, sendDirectlyToPc: Boolean) {
+        val uri = wmSourceUri ?: run {
+            statusText = "请先选择一张需要加水印或脱敏的图片"
+            return
+        }
+        scope.launch {
+            statusText = "正在生成高清防盗水印图并剥离拍摄定位信息..."
+            val res = withContext(Dispatchers.IO) {
+                val bmp = decodeUriBitmap(context, uri, maxSide = 2600) ?: return@withContext null
+                val rects = redactionPreset.toRects(bmp.width, bmp.height)
+                val withRedaction = if (rects.isNotEmpty()) ImagePrivacyProcessor.applyMosaicRedaction(bmp, rects) else bmp
+                val watermarked = ImagePrivacyProcessor.applyTiledWatermark(
+                    withRedaction,
+                    WatermarkConfig(
+                        text = wmText,
+                        angleDegrees = wmAngle,
+                        textSizeSp = wmTextSize,
+                        alpha = wmAlpha.toInt(),
+                        spacingPx = wmSpacing.toInt(),
+                        style = wmStyle,
+                        colorRgb = wmColor.rgb
+                    )
+                )
+                val targetBytes = (targetKbInput.toLongOrNull() ?: 800L).coerceAtLeast(80L) * 1024L
+                val outFile = File(workDir, "流匣水印_${System.currentTimeMillis()}.jpg")
+                ImagePrivacyProcessor.compressToTargetSize(watermarked, targetBytes, TargetImageFormat.JPEG, outFile)
+                runCatching { ImagePrivacyProcessor.stripAllExifMetadata(outFile) }
+                val saved = if (saveDirectlyToGallery) {
+                    LocalMediaSaver.saveToPublicStorage(context, outFile, outFile.name, "image/jpeg").getOrNull()
+                } else null
+                Triple(outFile, watermarked, saved)
+            }
+            if (res != null) {
+                lastOutputFile = res.first
+                previewBitmap = res.second
+                when {
+                    saveDirectlyToGallery && res.third != null -> {
+                        statusText = "已直接保存到本地：${res.third!!.displayPath}（已清除定位信息）"
+                    }
+                    sendDirectlyToPc -> {
+                        val fileUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", res.first)
+                        statusText = "水印图已生成，正在跳转发送给电脑..."
+                        onSendToComputer(listOf(fileUri))
+                    }
+                    else -> {
+                        statusText = "水印脱敏完成：${res.first.name}（${SafeFileNames.formatBytes(res.first.length())}）"
+                    }
+                }
+            } else {
+                statusText = "处理图片失败，请重新选择图片"
+            }
+        }
+    }
 
     fun processDocumentScanUri(uri: Uri) {
         scope.launch {
@@ -145,7 +258,7 @@ fun DocScanHubScreen(
                 lastOutputFile = result.first
                 previewBitmap = result.second
                 lastOcrSourceBitmap = result.second
-                statusText = "文档扫描拉正完成：${result.first.name}（${SafeFileNames.formatBytes(result.first.length())}）"
+                statusText = "文档扫描拉正完成：${result.first.name}（可保存到本地下载目录或传给电脑）"
             } else {
                 statusText = "读取图片失败，请重新选择或拍摄"
             }
@@ -161,33 +274,33 @@ fun DocScanHubScreen(
         }
     }
 
+    fun launchCameraScan() {
+        runCatching {
+            val photo = File(workDir, "cam_scan_${System.currentTimeMillis()}.jpg")
+            pendingCameraPhotoFile = photo
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photo)
+            takePictureLauncher.launch(uri)
+        }.onFailure { err ->
+            statusText = "无法打开相机：${err.message}"
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) launchCameraScan() else statusText = "未授予相机权限，可使用「相册选图」扫描文档"
+    }
+
     val scanImageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri?.let(::processDocumentScanUri)
     }
 
-    val privacyImageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+    val watermarkImagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
+        wmSourceUri = uri
         scope.launch {
-            statusText = "正在添加防盗水印、隐私打码并清除拍摄定位信息..."
-            val res = withContext(Dispatchers.IO) {
-                val bmp = decodeUriBitmap(context, uri) ?: return@withContext null
-                val redactionRects = redactionPreset.toRects(bmp.width, bmp.height)
-                val withRedaction = if (redactionRects.isNotEmpty()) {
-                    ImagePrivacyProcessor.applyMosaicRedaction(bmp, redactionRects)
-                } else {
-                    bmp
-                }
-                val watermarked = ImagePrivacyProcessor.applyTiledWatermark(withRedaction, WatermarkConfig(text = watermarkText))
-                val targetBytes = (targetKbInput.toLongOrNull() ?: 500L).coerceAtLeast(50L) * 1024L
-                val outFile = File(workDir, "隐私脱敏_${System.currentTimeMillis()}.jpg")
-                ImagePrivacyProcessor.compressToTargetSize(watermarked, targetBytes, TargetImageFormat.JPEG, outFile)
-                runCatching { ImagePrivacyProcessor.stripAllExifMetadata(outFile) }
-                outFile to watermarked
-            }
-            if (res != null) {
-                lastOutputFile = res.first
-                previewBitmap = res.second
-                statusText = "脱敏完成（已清除拍摄与位置信息）：${res.first.name}（${SafeFileNames.formatBytes(res.first.length())}）"
+            val thumb = withContext(Dispatchers.IO) { decodeUriBitmap(context, uri, maxSide = 960) }
+            wmSourceThumb = thumb
+            if (thumb != null) {
+                statusText = "已载入图片，可切换水印模板与滑块实时预览，满意后直接存本地"
             }
         }
     }
@@ -240,7 +353,7 @@ fun DocScanHubScreen(
                 if (out != null) {
                     lastOutputFile = out
                     previewBitmap = null
-                    statusText = "文档合并处理完成：${out.name}（${SafeFileNames.formatBytes(out.length())}）"
+                    statusText = "文档处理完成：${out.name}（点击「保存到本地」可永久保存）"
                 }
             }.onFailure { err ->
                 statusText = "文档处理失败：${err.message}"
@@ -270,7 +383,7 @@ fun DocScanHubScreen(
             }.onSuccess { out ->
                 lastOutputFile = out
                 previewBitmap = null
-                statusText = "按页拆分完成：${out.name}（${SafeFileNames.formatBytes(out.length())}）"
+                statusText = "按页拆分完成：${out.name}（可保存到本地或传给电脑）"
             }.onFailure { err ->
                 statusText = "拆分失败：${err.message}"
             }
@@ -291,7 +404,7 @@ fun DocScanHubScreen(
                 ocrResult = text
                 statusText = "离线识别完成，共提取 ${text.length} 个字符"
             }.onFailure { err ->
-                statusText = err.message ?: "识别失败，请先下载离线语言包"
+                statusText = err.message ?: "尚未下载离线中文识别语言包，请先点「获取语言包」"
             }
         }
     }
@@ -320,7 +433,7 @@ fun DocScanHubScreen(
             }
         }
 
-        // Obsidian Hero — Smart Document Scanner (Camera + Gallery)
+        // Obsidian Hero — Smart Document Scanner (Camera with permission guard + Gallery)
         item {
             LiuxiaObsidianHeroCard {
                 Row(
@@ -329,13 +442,9 @@ fun DocScanHubScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("智能文档扫描", color = Color(0xFFFAF8F5), style = MaterialTheme.typography.titleLarge)
                         Text(
-                            text = "智能文档扫描",
-                            color = Color(0xFFFAF8F5),
-                            style = MaterialTheme.typography.titleLarge
-                        )
-                        Text(
-                            text = "自动寻边、透视拉正、去除阴影并生成高清文档",
+                            "自动寻边、透视拉正、去除阴影并生成高清文档",
                             color = Color(0xFFFAF8F5).copy(alpha = 0.68f),
                             style = MaterialTheme.typography.bodyMedium
                         )
@@ -371,13 +480,12 @@ fun DocScanHubScreen(
                         icon = Icons.Rounded.CameraAlt,
                         onDarkSurface = true,
                         onClick = {
-                            runCatching {
-                                val photo = File(workDir, "cam_scan_${System.currentTimeMillis()}.jpg")
-                                pendingCameraPhotoFile = photo
-                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photo)
-                                takePictureLauncher.launch(uri)
-                            }.onFailure { err ->
-                                statusText = "无法打开相机：${err.message}"
+                            if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                                PackageManager.PERMISSION_GRANTED
+                            ) {
+                                launchCameraScan()
+                            } else {
+                                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                             }
                         },
                         modifier = Modifier.weight(1f)
@@ -393,7 +501,7 @@ fun DocScanHubScreen(
             }
         }
 
-        // Latest Output Result with Visual Preview + Send to PC + Share
+        // Latest Output Result with Save Locally + Send to PC + Share
         lastOutputFile?.let { file ->
             item {
                 LiuxiaSectionCard(
@@ -415,10 +523,28 @@ fun DocScanHubScreen(
                         )
                     }
 
+                    LiuxiaPrimaryButton(
+                        text = "不传输，直接保存到本地",
+                        icon = Icons.Rounded.SaveAlt,
+                        onClick = {
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    LocalMediaSaver.saveToPublicStorage(context, file)
+                                }
+                                res.onSuccess { saved ->
+                                    statusText = "已永久保存到本地：${saved.displayPath}"
+                                }.onFailure { err ->
+                                    statusText = "保存本地失败：${err.message}"
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        LiuxiaPrimaryButton(
+                        LiuxiaOutlineButton(
                             text = "传给电脑",
-                            icon = Icons.Rounded.Send,
+                            icon = Icons.AutoMirrored.Rounded.Send,
                             onClick = {
                                 val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
                                 onSendToComputer(listOf(uri))
@@ -436,13 +562,63 @@ fun DocScanHubScreen(
             }
         }
 
-        // Image Privacy, Watermark & Target-Size Compression
+        // Rich Watermark Studio (6 Templates + Full Customization + Live Preview + Save Locally Without Transfer)
         item {
             LiuxiaSectionCard(
-                title = "证件防盗水印与隐私脱敏",
-                subtitle = "局部打码、平铺水印、自动抹除拍摄与位置信息并按目标大小压图",
+                title = "证件水印模板与隐私脱敏",
+                subtitle = "选模板或自由调节样式、颜色与透明度，支持不传输直接存相册",
                 leadingIcon = Icons.Rounded.Shield
             ) {
+                LiuxiaOutlineButton(
+                    text = if (wmSourceThumb == null) "先从相册选择图片（实时预览水印）" else "更换待加水印的图片",
+                    icon = Icons.Rounded.PhotoLibrary,
+                    onClick = { watermarkImagePicker.launch("image/*") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                // Live WYSIWYG Watermark Preview
+                wmLivePreview?.let { bmp ->
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "水印实时预览",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainer)
+                            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp))
+                    )
+                }
+
+                Text("选择水印模板", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(WatermarkTemplatePreset.entries) { preset ->
+                        LiuxiaChoicePill(
+                            label = preset.label,
+                            selected = wmTemplate == preset,
+                            onClick = { applyWatermarkTemplate(preset) }
+                        )
+                    }
+                }
+
+                LiuxiaTextField(
+                    value = wmText,
+                    onValueChange = { wmText = it },
+                    placeholder = "自定义水印内容（可留空仅打码去定位）"
+                )
+
+                Text("排布样式与局部打码", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(WatermarkStyle.entries) { st ->
+                        LiuxiaChoicePill(
+                            label = st.label,
+                            selected = wmStyle == st,
+                            onClick = { wmStyle = st }
+                        )
+                    }
+                }
+
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(RedactionZonePreset.entries) { preset ->
                         LiuxiaChoicePill(
@@ -452,22 +628,107 @@ fun DocScanHubScreen(
                         )
                     }
                 }
-                LiuxiaTextField(
-                    value = watermarkText,
-                    onValueChange = { watermarkText = it },
-                    placeholder = "输入证件防盗平铺水印文案"
-                )
+
+                Text("水印颜色", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(WatermarkColorPreset.entries) { c ->
+                        val active = wmColor == c
+                        Surface(
+                            shape = CircleShape,
+                            color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            onClick = { wmColor = c }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(c.rgb))
+                                        .border(1.dp, Color.Black.copy(alpha = 0.25f), CircleShape)
+                                )
+                                Text(
+                                    text = c.label,
+                                    color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Sliders for opacity, size, angle
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("透明度", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("${(wmAlpha / 255f * 100).toInt()}%", style = MaterialTheme.typography.labelMedium)
+                    }
+                    Slider(
+                        value = wmAlpha,
+                        onValueChange = { wmAlpha = it },
+                        valueRange = 20f..230f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.primary,
+                            activeTrackColor = LiuxiaColors.Sage
+                        )
+                    )
+
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("字号大小", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("${wmTextSize.toInt()}", style = MaterialTheme.typography.labelMedium)
+                    }
+                    Slider(
+                        value = wmTextSize,
+                        onValueChange = { wmTextSize = it },
+                        valueRange = 16f..54f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.primary,
+                            activeTrackColor = LiuxiaColors.Sage
+                        )
+                    )
+
+                    if (wmStyle != WatermarkStyle.CORNER) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("倾斜角度", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("${wmAngle.toInt()}°", style = MaterialTheme.typography.labelMedium)
+                        }
+                        Slider(
+                            value = wmAngle,
+                            onValueChange = { wmAngle = it },
+                            valueRange = -60f..60f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = MaterialTheme.colorScheme.primary,
+                                activeTrackColor = LiuxiaColors.Sage
+                            )
+                        )
+                    }
+                }
+
                 LiuxiaTextField(
                     value = targetKbInput,
                     onValueChange = { targetKbInput = it.filter(Char::isDigit).take(5) },
-                    placeholder = "目标图片大小上限（单位 KB，如 500）"
+                    placeholder = "输出体积上限（单位 KB，如 800）"
                 )
-                LiuxiaPrimaryButton(
-                    text = "选择图片执行脱敏与水印",
-                    icon = Icons.Rounded.AutoFixHigh,
-                    onClick = { privacyImageLauncher.launch("image/*") },
-                    modifier = Modifier.fillMaxWidth()
-                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    LiuxiaPrimaryButton(
+                        text = "存到本地相册",
+                        icon = Icons.Rounded.SaveAlt,
+                        enabled = wmSourceUri != null,
+                        onClick = { exportWatermarkedImage(saveDirectlyToGallery = true, sendDirectlyToPc = false) },
+                        modifier = Modifier.weight(1.15f)
+                    )
+                    LiuxiaOutlineButton(
+                        text = "生成并传电脑",
+                        icon = Icons.AutoMirrored.Rounded.Send,
+                        enabled = wmSourceUri != null,
+                        onClick = { exportWatermarkedImage(saveDirectlyToGallery = false, sendDirectlyToPc = true) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
 
@@ -509,7 +770,6 @@ fun DocScanHubScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                // Dedicated Page-Range Split row
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -555,7 +815,7 @@ fun DocScanHubScreen(
                                 packManager.fetchAvailablePacks()
                                     .onSuccess {
                                         remotePacks = it
-                                        statusText = if (it.isEmpty()) "服务端暂未上传识别语言包，可在管理后台添加" else "已获取到 ${it.size} 个离线语言包"
+                                        statusText = if (it.isEmpty()) "服务端暂未上传识别语言包，可在管理后台「按需资源与预设」添加" else "已获取到 ${it.size} 个离线语言包"
                                     }
                                     .onFailure { statusText = it.message ?: "获取语言包失败" }
                             }
@@ -657,7 +917,7 @@ fun DocScanHubScreen(
                                                     }
                                                 }
                                                 lastOutputFile = out
-                                                statusText = "双层可检索文档已生成：${out.name}"
+                                                statusText = "双层可检索文档已生成：${out.name}（可点上方保存到本地）"
                                             }
                                         },
                                         modifier = Modifier.weight(1f)
@@ -705,12 +965,7 @@ private fun decodeUriBitmap(context: Context, uri: Uri, maxSide: Int = 2200): Bi
 private fun shareOutputFile(context: Context, file: File) {
     runCatching {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val mime = when (file.extension.lowercase()) {
-            "pdf" -> "application/pdf"
-            "jpg", "jpeg" -> "image/jpeg"
-            "png" -> "image/png"
-            else -> "*/*"
-        }
+        val mime = LocalMediaSaver.inferMimeType(file.name)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = mime
             putExtra(Intent.EXTRA_STREAM, uri)

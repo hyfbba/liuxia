@@ -268,6 +268,56 @@ func NewHandler(deps Deps) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"username": auth.AdminUserFromContext(r.Context())})
 	})))
 
+	mux.Handle("PUT /api/v1/admin/credentials", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			CurrentPassword string `json:"currentPassword"`
+			NewUsername     string `json:"newUsername"`
+			NewPassword     string `json:"newPassword"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "请求格式无效")
+			return
+		}
+		currentUser := auth.AdminUserFromContext(r.Context())
+		oldToken := ""
+		if cookie, err := r.Cookie(auth.SessionCookieName); err == nil {
+			oldToken = cookie.Value
+		}
+		freshToken, finalUser, err := deps.Auth.UpdateCredentials(
+			r.Context(),
+			currentUser,
+			body.CurrentPassword,
+			body.NewUsername,
+			body.NewPassword,
+			oldToken,
+			extractClientIP(r, deps.Config.TrustProxy),
+		)
+		if errors.Is(err, auth.ErrInvalidCredentials) {
+			writeError(w, http.StatusUnauthorized, "当前密码不正确")
+			return
+		}
+		if errors.Is(err, auth.ErrInvalidUsername) || errors.Is(err, auth.ErrWeakPassword) || errors.Is(err, auth.ErrUsernameTaken) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "修改账号或密码失败")
+			return
+		}
+
+		secureCookie := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		http.SetCookie(w, &http.Cookie{
+			Name:     auth.SessionCookieName,
+			Value:    freshToken,
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   secureCookie,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   86400,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{"username": finalUser, "status": "updated"})
+	})))
+
 	// Admin Dashboard
 	mux.Handle("GET /api/v1/admin/dashboard", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var sigStats signaling.SignalStats

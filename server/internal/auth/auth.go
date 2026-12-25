@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,11 @@ var (
 	ErrInvalidCredentials = errors.New("invalid credentials")
 	ErrRateLimited        = errors.New("too many login attempts")
 	ErrInvalidSession     = errors.New("invalid session")
+	ErrInvalidUsername    = errors.New("用户名需为 3~32 位字母、数字、下划线或短横线")
+	ErrWeakPassword       = errors.New("新密码长度至少需要 8 位")
+	ErrUsernameTaken      = errors.New("该管理员用户名已存在")
+
+	validUsernameRegexp = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,32}$`)
 )
 
 type ctxKey string
@@ -64,12 +70,11 @@ func (m *Manager) EnsureAdmin(ctx context.Context, username, password string) (s
 	if strings.TrimSpace(username) == "" {
 		username = "admin"
 	}
-	var existing int
-	err := m.db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_users WHERE username = ?;`, username).Scan(&existing)
-	if err != nil {
+	var totalAdmins int
+	if err := m.db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_users;`).Scan(&totalAdmins); err != nil {
 		return "", false, err
 	}
-	if existing > 0 {
+	if totalAdmins > 0 {
 		return "", false, nil
 	}
 
@@ -126,6 +131,80 @@ func (m *Manager) Login(ctx context.Context, username, password, clientIP string
 	_ = m.RecordAudit(ctx, username, "admin.login", username, map[string]any{"status": "ok"}, clientIP)
 
 	return m.issueToken(username)
+}
+
+func (m *Manager) UpdateCredentials(
+	ctx context.Context,
+	currentUsername, currentPassword, newUsername, newPassword, oldToken, clientIP string,
+) (string, string, error) {
+	var hash string
+	err := m.db.SQL().QueryRowContext(
+		ctx,
+		`SELECT password_hash FROM admin_users WHERE username = ?;`,
+		currentUsername,
+	).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", ErrInvalidCredentials
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(currentPassword)); err != nil {
+		return "", "", ErrInvalidCredentials
+	}
+
+	targetUser := strings.TrimSpace(newUsername)
+	if targetUser == "" {
+		targetUser = currentUsername
+	}
+	if !validUsernameRegexp.MatchString(targetUser) {
+		return "", "", ErrInvalidUsername
+	}
+	if targetUser != currentUsername {
+		var exists int
+		if err := m.db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_users WHERE username = ?;`, targetUser).Scan(&exists); err != nil {
+			return "", "", err
+		}
+		if exists > 0 {
+			return "", "", ErrUsernameTaken
+		}
+	}
+
+	targetHash := hash
+	passwordChanged := false
+	if newPassword != "" {
+		if len([]rune(newPassword)) < 8 {
+			return "", "", ErrWeakPassword
+		}
+		b, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+		if err != nil {
+			return "", "", err
+		}
+		targetHash = string(b)
+		passwordChanged = true
+	}
+
+	if _, err := m.db.SQL().ExecContext(
+		ctx,
+		`UPDATE admin_users SET username = ?, password_hash = ? WHERE username = ?;`,
+		targetUser, targetHash, currentUsername,
+	); err != nil {
+		return "", "", err
+	}
+
+	if oldToken != "" {
+		m.RevokeSession(oldToken)
+	}
+	_ = m.RecordAudit(ctx, targetUser, "admin.credentials.update", targetUser, map[string]any{
+		"usernameChanged": targetUser != currentUsername,
+		"passwordChanged": passwordChanged,
+	}, clientIP)
+
+	freshToken, err := m.issueToken(targetUser)
+	if err != nil {
+		return "", "", err
+	}
+	return freshToken, targetUser, nil
 }
 
 func (m *Manager) issueToken(username string) (string, error) {
@@ -205,12 +284,16 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cookie, err := r.Cookie(SessionCookieName)
 		if err != nil {
-			http.Error(w, `{"error":"未登录或会话已过期"}`, http.StatusUnauthorized)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"未登录或会话已过期"}`))
 			return
 		}
 		user, err := m.VerifySession(cookie.Value)
 		if err != nil {
-			http.Error(w, `{"error":"未登录或会话已过期"}`, http.StatusUnauthorized)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"未登录或会话已过期"}`))
 			return
 		}
 		ctx := context.WithValue(r.Context(), adminUserKey, user)

@@ -15,7 +15,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -29,6 +28,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -37,7 +37,6 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.WifiTethering
@@ -53,6 +52,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -94,6 +94,7 @@ fun TransferScreen(
     var textDraft by remember { mutableStateOf("") }
     var confirmDeleteSourceDialog by remember { mutableStateOf(false) }
     var copyFeedback by remember { mutableStateOf<String?>(null) }
+    var mediaPermTick by remember { mutableIntStateOf(0) }
 
     val safTreeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -115,7 +116,9 @@ fun TransferScreen(
         if (uri != null) coordinator.shareUriOverOfflineLan(uri)
     }
 
-    val mediaPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ -> }
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
+        mediaPermTick++
+    }
 
     val mediaDeleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { _ ->
         coordinator.consumePendingMediaDeleteIntent()
@@ -166,28 +169,29 @@ fun TransferScreen(
         item {
             LiuxiaPageHeader(
                 title = "跨端快传",
-                subtitle = "电脑打开网页，手机扫码或点选同网设备即刻满速互传",
+                subtitle = "默认严格局域网点对点直连，不消耗云服务器流量",
                 trailing = {
                     LiuxiaStatusPill(
                         text = when (state.channelMode) {
-                            AndroidChannelMode.LAN_WEBRTC -> "局域网直连"
-                            AndroidChannelMode.RELAY_ZERO_DISK -> "零落盘转发"
-                            AndroidChannelMode.CONNECTING -> "正在握手"
-                            AndroidChannelMode.IDLE -> "等待连接"
+                            AndroidChannelMode.LAN_WEBRTC -> "局域网直连 · 0 流量"
+                            AndroidChannelMode.RELAY_ZERO_DISK -> "跨网转发（${SafeFileNames.formatBytes(state.serverRelayBytes)}）"
+                            AndroidChannelMode.LAN_FAILED -> "已拦截服务器流量"
+                            AndroidChannelMode.CONNECTING -> "协商直连中"
+                            AndroidChannelMode.IDLE -> if (state.offlineLanUrl != null) "纯内网直连中" else "等待连接"
                         },
                         containerColor = when (state.channelMode) {
                             AndroidChannelMode.LAN_WEBRTC -> LiuxiaColors.SuccessTint
                             AndroidChannelMode.RELAY_ZERO_DISK -> LiuxiaColors.SageTint
-                            AndroidChannelMode.CONNECTING -> LiuxiaColors.WarningTint
-                            AndroidChannelMode.IDLE -> MaterialTheme.colorScheme.surfaceVariant
+                            AndroidChannelMode.LAN_FAILED, AndroidChannelMode.CONNECTING -> LiuxiaColors.WarningTint
+                            AndroidChannelMode.IDLE -> if (state.offlineLanUrl != null) LiuxiaColors.SuccessTint else MaterialTheme.colorScheme.surfaceVariant
                         },
                         contentColor = when (state.channelMode) {
                             AndroidChannelMode.LAN_WEBRTC -> LiuxiaColors.Success
                             AndroidChannelMode.RELAY_ZERO_DISK -> LiuxiaColors.Sage
-                            AndroidChannelMode.CONNECTING -> LiuxiaColors.Warning
-                            AndroidChannelMode.IDLE -> MaterialTheme.colorScheme.onSurfaceVariant
+                            AndroidChannelMode.LAN_FAILED, AndroidChannelMode.CONNECTING -> LiuxiaColors.Warning
+                            AndroidChannelMode.IDLE -> if (state.offlineLanUrl != null) LiuxiaColors.Success else MaterialTheme.colorScheme.onSurfaceVariant
                         },
-                        showDot = isConnected
+                        showDot = isConnected || state.offlineLanUrl != null
                     )
                 }
             )
@@ -217,6 +221,32 @@ fun TransferScreen(
                         if (copyFeedback != null) {
                             TextButton(onClick = { copyFeedback = null }) { Text("好") }
                         }
+                    }
+                }
+            }
+        }
+
+        // Strict-LAN Failed Opt-In Recovery Card
+        if (state.channelMode == AndroidChannelMode.LAN_FAILED) {
+            item {
+                LiuxiaSectionCard(
+                    title = "未能打通局域网直连",
+                    subtitle = "已按隐私设置阻止走服务器流量。同 Wi-Fi 推荐开「纯内网双向直连」，跨网可手动启用转发",
+                    leadingIcon = Icons.Rounded.WifiTethering
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        LiuxiaPrimaryButton(
+                            text = "开纯内网直连",
+                            onClick = {
+                                if (state.offlineLanUrl == null) coordinator.toggleOfflineLanServer()
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        LiuxiaOutlineButton(
+                            text = "临时跨网转发",
+                            onClick = coordinator::enableCrossNetworkRelayForSession,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
             }
@@ -264,7 +294,7 @@ fun TransferScreen(
                             Text(
                                 text = state.channelMode.label,
                                 color = LiuxiaColors.SageLight,
-                                style = MaterialTheme.typography.titleLarge
+                                style = MaterialTheme.typography.titleMedium
                             )
                         } else {
                             Row(
@@ -328,18 +358,18 @@ fun TransferScreen(
                         icon = Icons.Rounded.QrCodeScanner,
                         onClick = onOpenQrScanner,
                         onDarkSurface = true,
-                        modifier = Modifier.weight(1.15f)
+                        modifier = Modifier.weight(1.1f)
                     )
                     LiuxiaOutlineButton(
-                        text = if (state.offlineLanUrl != null) "关闭纯内网" else "纯内网直连",
+                        text = if (state.offlineLanUrl != null) "关闭纯内网" else "纯内网双向传",
                         icon = Icons.Rounded.WifiTethering,
                         onClick = { coordinator.toggleOfflineLanServer() },
                         onDarkSurface = true,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1.05f)
                     )
                 }
 
-                // Offline LAN direct status when active
+                // Bidirectional Pure-LAN Workbench status when active
                 AnimatedVisibility(visible = state.offlineLanUrl != null) {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
@@ -352,8 +382,8 @@ fun TransferScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = "无外网时电脑浏览器访问下方地址即可高速互传",
-                                color = Color(0xFFFAF8F5).copy(alpha = 0.72f),
+                                text = "同 Wi-Fi 电脑浏览器打开下方地址，可双向收发文件（100% 满速 · 0 服务器流量）",
+                                color = Color(0xFFFAF8F5).copy(alpha = 0.76f),
                                 style = MaterialTheme.typography.labelMedium
                             )
                             Text(
@@ -368,22 +398,22 @@ fun TransferScreen(
                                     icon = Icons.Rounded.ContentCopy,
                                     onClick = {
                                         copyToClipboard(context, "流匣纯内网地址", state.offlineLanUrl.orEmpty())
-                                        copyFeedback = "已复制纯内网访问地址"
+                                        copyFeedback = "已复制纯内网双向访问地址"
                                     },
                                     onDarkSurface = true,
                                     modifier = Modifier.weight(1f)
                                 )
                                 LiuxiaPrimaryButton(
-                                    text = state.offlineSharedName?.let { "更换文件" } ?: "选择分享文件",
+                                    text = if (state.offlineSharedCount > 0) "追加分享文件（${state.offlineSharedCount}）" else "添加分享文件",
                                     onClick = { offlineSharePicker.launch(arrayOf("*/*")) },
                                     onDarkSurface = true,
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.weight(1.15f)
                                 )
                             }
                             if (state.offlineSharedName != null) {
                                 Text(
-                                    text = "当前挂载文件：${state.offlineSharedName}",
-                                    color = Color(0xFFFAF8F5).copy(alpha = 0.78f),
+                                    text = "最新挂载：${state.offlineSharedName}（下方勾选相册/应用也可直接加入）",
+                                    color = Color(0xFFFAF8F5).copy(alpha = 0.72f),
                                     style = MaterialTheme.typography.labelMedium
                                 )
                             }
@@ -398,7 +428,7 @@ fun TransferScreen(
             item {
                 LiuxiaSectionCard(
                     title = "配对码或附近同网设备",
-                    subtitle = "输入电脑网页上的 6 位配对码，或点击同局域网发现的设备",
+                    subtitle = "输入电脑或另一台手机网页上的 6 位配对码，或点击同局域网设备",
                     leadingIcon = Icons.Rounded.Devices
                 ) {
                     Row(
@@ -458,10 +488,11 @@ fun TransferScreen(
             }
         }
 
-        // Active Transfer Progress
+        // Active Transfer Progress with Live Speed
         if (state.activeLabel.isNotBlank()) {
             item {
-                LiuxiaSectionCard(title = state.activeLabel) {
+                val speedText = if (state.activeSpeedBps > 0L) " · ${SafeFileNames.formatBytes(state.activeSpeedBps)}/秒" else ""
+                LiuxiaSectionCard(title = "${state.activeLabel}$speedText") {
                     LinearProgressIndicator(
                         progress = { state.activeProgress },
                         color = LiuxiaColors.Sage,
@@ -474,7 +505,7 @@ fun TransferScreen(
             }
         }
 
-        // Full Device Content Picker (Photos / Videos / Audio / Documents / Installed Apps)
+        // Full Device Content Picker (auto-refreshes when permissions are granted!)
         item {
             LiuxiaSectionCard(
                 title = "发送手机内容与文件",
@@ -493,7 +524,8 @@ fun TransferScreen(
                                 context.startActivity(intent)
                             }
                         }
-                    }
+                    },
+                    refreshTick = mediaPermTick
                 )
             }
         }
@@ -502,7 +534,7 @@ fun TransferScreen(
         item {
             LiuxiaSectionCard(
                 title = "双向文字与链接快传",
-                subtitle = "发往电脑或接收电脑发来的文字，一键复制",
+                subtitle = "发往电脑或接收对方发来的文字，轻点一键复制",
                 leadingIcon = Icons.Rounded.ChatBubbleOutline
             ) {
                 Row(
@@ -517,7 +549,7 @@ fun TransferScreen(
                     )
                     LiuxiaPrimaryButton(
                         text = "发送",
-                        icon = Icons.Rounded.Send,
+                        icon = Icons.AutoMirrored.Rounded.Send,
                         enabled = textDraft.isNotBlank() && isConnected,
                         onClick = {
                             coordinator.sendTextMessage(textDraft)
@@ -569,10 +601,10 @@ fun TransferScreen(
             }
         }
 
-        // Save Location & Cleanup / Delete Switches
+        // Strict LAN, Save Location & Cleanup / Delete Switches
         item {
             LiuxiaSectionCard(
-                title = "保存位置与清理开关",
+                title = "直连策略、保存位置与清理开关",
                 subtitle = state.saveLocationLabel,
                 leadingIcon = Icons.Rounded.Shield,
                 trailing = {
@@ -583,6 +615,13 @@ fun TransferScreen(
                     )
                 }
             ) {
+                LiuxiaSwitchRow(
+                    title = "严格仅局域网直连",
+                    subtitle = "默认开启，绝不偷偷消耗云服务器流量",
+                    checked = state.strictLanOnly,
+                    onCheckedChange = coordinator::setStrictLanOnly
+                )
+
                 LiuxiaSwitchRow(
                     title = "传完自动释放临时缓存",
                     subtitle = "保持软件轻盈，长期使用不越用越大",
@@ -612,7 +651,7 @@ fun TransferScreen(
                 )
             }
             items(state.records, key = { it.id }) { rec ->
-                LiuxiaSectionCard {
+                LiuxiaSectionCard(modifier = Modifier.animateItem()) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,

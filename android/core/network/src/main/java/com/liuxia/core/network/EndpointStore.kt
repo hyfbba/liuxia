@@ -45,6 +45,31 @@ class EndpointStore(context: Context, private val defaultOfficialOrigin: String)
         prefs.edit().putBoolean(KEY_LOW_POWER_GLASS, enabled).apply()
     }
 
+    fun isStrictLanOnlyEnabled(): Boolean = prefs.getBoolean(KEY_STRICT_LAN_ONLY, true)
+
+    fun setStrictLanOnlyEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_STRICT_LAN_ONLY, enabled).apply()
+    }
+
+    fun getThemeMode(): String = prefs.getString(KEY_THEME_MODE, "system") ?: "system"
+
+    fun setThemeMode(mode: String) {
+        val valid = if (mode in setOf("system", "light", "dark")) mode else "system"
+        prefs.edit().putString(KEY_THEME_MODE, valid).apply()
+    }
+
+    fun isHapticsEnabled(): Boolean = prefs.getBoolean(KEY_HAPTICS_ENABLED, true)
+
+    fun setHapticsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_HAPTICS_ENABLED, enabled).apply()
+    }
+
+    fun getCustomDeviceName(): String = prefs.getString(KEY_DEVICE_NAME, "").orEmpty()
+
+    fun setCustomDeviceName(name: String) {
+        prefs.edit().putString(KEY_DEVICE_NAME, name.trim().take(28)).apply()
+    }
+
     fun getCustomTransferOrigin(): String? = prefs.getString(KEY_CUSTOM_TRANSFER_ORIGIN, null)
 
     fun setCustomTransferOrigin(origin: String?) {
@@ -80,6 +105,10 @@ class EndpointStore(context: Context, private val defaultOfficialOrigin: String)
         private const val KEY_TELEMETRY_OPT_IN = "telemetry_opt_in"
         private const val KEY_AUTO_CHECK_UPDATE = "auto_check_update"
         private const val KEY_LOW_POWER_GLASS = "low_power_glass"
+        private const val KEY_STRICT_LAN_ONLY = "strict_lan_only"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_HAPTICS_ENABLED = "haptics_enabled"
+        private const val KEY_DEVICE_NAME = "custom_device_name"
         private const val KEY_CUSTOM_TRANSFER_ORIGIN = "custom_transfer_origin"
         private const val KEY_CUSTOM_UPDATE_ORIGIN = "custom_update_origin"
         private const val KEY_SAVE_TREE_URI = "save_tree_uri"

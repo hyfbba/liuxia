@@ -21,6 +21,15 @@ export function IconDownload({ size = 18, className }: IconProps) {
   );
 }
 
+export function IconUpload({ size = 18, className }: IconProps) {
+  return (
+    <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M12 15V3m0 0L8 7m4-4l4 4" />
+      <path d="M4 19h16" />
+    </svg>
+  );
+}
+
 export function IconShield({ size = 20, className }: IconProps) {
   return (
     <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

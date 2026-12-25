@@ -9,6 +9,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import com.liuxia.core.common.CacheGovernance
+import com.liuxia.core.common.LocalMediaSaver
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.network.EndpointStore
 import com.liuxia.core.network.SignalListener
@@ -42,9 +43,10 @@ import java.util.concurrent.ConcurrentHashMap
 
 enum class AndroidChannelMode(val label: String) {
     IDLE("等待设备配对连接"),
-    CONNECTING("正在建立加密直连通道..."),
-    LAN_WEBRTC("局域网加密直连 · 零服务器流量"),
-    RELAY_ZERO_DISK("服务器纯内存零落盘转发")
+    CONNECTING("正在协商局域网点对点直连..."),
+    LAN_WEBRTC("局域网加密直连 · 0 字节服务器流量"),
+    LAN_FAILED("未打通局域网直连 · 已拦截服务器流量"),
+    RELAY_ZERO_DISK("已手动开启跨网加密转发（0 落盘）")
 }
 
 data class PeerItem(val peerId: String, val name: String, val deviceType: String)
@@ -69,9 +71,13 @@ data class TransferUiState(
     val pendingIncomingOffer: TransferProtocol.Control.FileOffer? = null,
     val activeProgress: Float = 0f,
     val activeLabel: String = "",
+    val activeSpeedBps: Long = 0L,
+    val serverRelayBytes: Long = 0L,
+    val strictLanOnly: Boolean = true,
     val receivedTextMessages: List<Pair<String, String>> = emptyList(),
     val records: List<TransferRecord> = emptyList(),
     val offlineLanUrl: String? = null,
+    val offlineSharedCount: Int = 0,
     val offlineSharedName: String? = null,
     val pendingMediaDeleteIntent: PendingIntent? = null,
     val statusMessage: String? = null,
@@ -88,14 +94,39 @@ class TransferCoordinator(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val signalClient = SignalWsClient()
     private val channelState = TransferChannelState()
-    private val offlineServer = OfflineLanHttpServer()
+    private val offlineServer: OfflineLanHttpServer = OfflineLanHttpServer(
+        uploadSinkFactory = { fileName, _ ->
+            val safe = SafeFileNameResolver.resolveUnique(fileName, existingTargetNames())
+            openTargetOutputStream(safe, LocalMediaSaver.inferMimeType(safe))
+        },
+        onUploadCompleted = { fileName, sizeBytes, ref ->
+            _uiState.update { s ->
+                s.copy(
+                    statusMessage = "纯内网直连已接收：$fileName（${SafeFileNames.formatBytes(sizeBytes)} · 0 服务器流量）",
+                    records = listOf(
+                        TransferRecord(
+                            id = "lan_${System.currentTimeMillis()}",
+                            name = fileName,
+                            sizeBytes = sizeBytes,
+                            direction = "纯内网接收",
+                            verified = true,
+                            savedLocation = s.saveLocationLabel,
+                            localFilePath = ref.takeIf { it.startsWith("/") },
+                            documentUri = ref.takeIf { it.startsWith("content://") }
+                        )
+                    ) + s.records
+                )
+            }
+        }
+    )
 
     private var webRtcEngine: WebRtcDataChannelEngine? = null
     private var relayEngine: ZeroDiskRelayEngine? = null
     private var relayCrypto: RelayE2eeCrypto? = null
     @Volatile
     private var relayWsOpen: Boolean = false
-    private var pendingRemoteJwk: JSONObject? = null
+    private var pendingRemoteJwk: Pair<String, JSONObject>? = null
+    private var pendingRemoteOffer: Pair<String, JSONObject>? = null
     private var iceTimeoutJob: Job? = null
     @Volatile
     private var welcomeSignal: CompletableDeferred<Unit> = CompletableDeferred()
@@ -111,17 +142,25 @@ class TransferCoordinator(
     private var rxTransferHash: Int = 0
     private val rxStreams = ConcurrentHashMap<Int, OutputStream>()
     private val rxDigests = ConcurrentHashMap<Int, MessageDigest>()
-    private val rxMeta = ConcurrentHashMap<Int, Pair<String, String>>() // fileId -> (displayName, pathOrUri)
+    private val rxMeta = ConcurrentHashMap<Int, Pair<String, String>>()
     private val rxBytes = ConcurrentHashMap<Int, Long>()
+    private val rxStartMs = ConcurrentHashMap<Int, Long>()
 
     private val _uiState = MutableStateFlow(
         TransferUiState(
             saveLocationLabel = resolveSaveLocationLabel(),
             autoCleanTemp = endpointStore.isAutoCleanTempEnabled(),
-            deleteSourceAfterSend = endpointStore.isDeleteSourceAfterSendEnabled()
+            deleteSourceAfterSend = endpointStore.isDeleteSourceAfterSendEnabled(),
+            strictLanOnly = endpointStore.isStrictLanOnlyEnabled()
         )
     )
     val uiState: StateFlow<TransferUiState> = _uiState.asStateFlow()
+
+    fun resolveDeviceName(): String {
+        val custom = endpointStore.getCustomDeviceName()
+        if (custom.isNotBlank()) return custom
+        return "${Build.BRAND} ${Build.MODEL}".trim().ifBlank { "安卓设备" }
+    }
 
     fun connectSignaling(sessionOriginOverride: String? = null) {
         activeOrigin = runCatching {
@@ -131,20 +170,33 @@ class TransferCoordinator(
             return
         }
         welcomeSignal = CompletableDeferred()
-        val devName = "${Build.BRAND} ${Build.MODEL}".trim().ifBlank { "安卓设备" }
+        val devName = resolveDeviceName()
         signalClient.connect(
             origin = activeOrigin,
             deviceName = devName,
             listener = object : SignalListener {
                 override fun onMessage(json: JSONObject) = handleSignalMessage(json)
                 override fun onClosed(reason: String) {
-                    _uiState.update { it.copy(statusMessage = "信令连接已关闭") }
+                    _uiState.update { it.copy(statusMessage = "信令连接已断开，可点击刷新重连或使用纯内网直连") }
                 }
                 override fun onFailure(message: String) {
-                    _uiState.update { it.copy(statusMessage = "未能连接信令服务：$message（可使用纯内网离线直连）") }
+                    _uiState.update { it.copy(statusMessage = "信令未连接：$message（推荐直接用下方「纯内网双向直连」）") }
                 }
             }
         )
+    }
+
+    fun setStrictLanOnly(enabled: Boolean) {
+        endpointStore.setStrictLanOnlyEnabled(enabled)
+        _uiState.update { it.copy(strictLanOnly = enabled) }
+    }
+
+    fun enableCrossNetworkRelayForSession() {
+        if (currentSessionId.isEmpty() || currentRelayToken.isEmpty()) {
+            _uiState.update { it.copy(statusMessage = "当前没有待恢复的配对会话，请先重新配对") }
+            return
+        }
+        activateRelayFallback(notifyPeer = true)
     }
 
     fun handleScannedQr(rawPayload: String) {
@@ -152,14 +204,13 @@ class TransferCoordinator(
         parsed.onFailure { err ->
             _uiState.update { it.copy(statusMessage = err.message ?: "无效的配对二维码") }
         }.onSuccess { target ->
-            // Only switch transfer signaling origin; update/resource origins stay strictly isolated!
             connectSignaling(sessionOriginOverride = target.origin)
             scope.launch {
                 val ready = withTimeoutOrNull(5_000L) { welcomeSignal.await() }
                 if (ready != null) {
                     requestPairByCode(target.pairCode)
                 } else {
-                    _uiState.update { it.copy(statusMessage = "连接信令超时，请检查网络后重试") }
+                    _uiState.update { it.copy(statusMessage = "连接信令超时，请检查网络或使用纯内网直连") }
                 }
             }
         }
@@ -236,7 +287,26 @@ class TransferCoordinator(
         if (items.isEmpty()) return
         val mode = _uiState.value.channelMode
         if (mode != AndroidChannelMode.LAN_WEBRTC && mode != AndroidChannelMode.RELAY_ZERO_DISK) {
-            _uiState.update { it.copy(statusMessage = "请先配对电脑官网后再发送文件") }
+            if (_uiState.value.offlineLanUrl != null) {
+                items.forEach { item ->
+                    item.uri?.let { shareUriOverOfflineLan(it) }
+                    item.filePath?.let { path ->
+                        val f = File(path)
+                        if (f.exists()) {
+                            offlineServer.addSharedFile(f)
+                            _uiState.update {
+                                it.copy(
+                                    offlineSharedCount = offlineServer.listSharedFiles().size,
+                                    offlineSharedName = f.name,
+                                    statusMessage = "已添加到纯内网下载列表（${offlineServer.listSharedFiles().size} 个文件）"
+                                )
+                            }
+                        }
+                    }
+                }
+                return
+            }
+            _uiState.update { it.copy(statusMessage = "请先配对电脑网页，或开启「纯内网双向直连」后再发送文件") }
             return
         }
         val transferId = "tx_${System.currentTimeMillis()}"
@@ -254,7 +324,7 @@ class TransferCoordinator(
         }
         val offerJson = TransferProtocol.encodeFileOffer(
             transferId = transferId,
-            senderName = "${Build.BRAND} ${Build.MODEL}".trim(),
+            senderName = resolveDeviceName(),
             items = offerItems,
             totalSize = offerItems.sumOf { it.size }
         )
@@ -272,6 +342,7 @@ class TransferCoordinator(
         rxDigests.clear()
         rxMeta.clear()
         rxBytes.clear()
+        rxStartMs.clear()
 
         val existing = existingTargetNames().toMutableSet()
         offer.items.forEach { item ->
@@ -283,6 +354,7 @@ class TransferCoordinator(
                 rxDigests[item.fileId] = MessageDigest.getInstance("SHA-256")
                 rxMeta[item.fileId] = safeName to locationRef
                 rxBytes[item.fileId] = 0L
+                rxStartMs[item.fileId] = System.currentTimeMillis()
             }
         }
 
@@ -308,14 +380,22 @@ class TransferCoordinator(
     fun toggleOfflineLanServer(sampleFile: File? = null) {
         if (_uiState.value.offlineLanUrl != null) {
             offlineServer.stop()
-            _uiState.update { it.copy(offlineLanUrl = null, offlineSharedName = null, statusMessage = "已关闭纯内网离线直连服务") }
+            _uiState.update {
+                it.copy(
+                    offlineLanUrl = null,
+                    offlineSharedName = null,
+                    offlineSharedCount = 0,
+                    statusMessage = "已关闭纯内网双向直连服务"
+                )
+            }
         } else {
             val url = offlineServer.start(sampleFile)
             _uiState.update {
                 it.copy(
                     offlineLanUrl = url,
                     offlineSharedName = sampleFile?.name,
-                    statusMessage = "纯内网直连已开启，电脑浏览器访问该地址即可"
+                    offlineSharedCount = offlineServer.listSharedFiles().size,
+                    statusMessage = "纯内网双向直连已开启（0 服务器流量）：电脑浏览器打开地址即可双向传文件"
                 )
             }
         }
@@ -337,15 +417,23 @@ class TransferCoordinator(
                 return@launch
             }
             if (_uiState.value.offlineLanUrl != null) {
-                offlineServer.updateSharedFile(copied)
-                _uiState.update { it.copy(offlineSharedName = safeName, statusMessage = "离线直连已更新分享文件：$safeName") }
+                offlineServer.addSharedFile(copied)
+                val count = offlineServer.listSharedFiles().size
+                _uiState.update {
+                    it.copy(
+                        offlineSharedName = safeName,
+                        offlineSharedCount = count,
+                        statusMessage = "已加入纯内网下载列表（共 $count 个文件）：$safeName"
+                    )
+                }
             } else {
                 val url = offlineServer.start(copied)
                 _uiState.update {
                     it.copy(
                         offlineLanUrl = url,
                         offlineSharedName = safeName,
-                        statusMessage = "已开启离线直连并挂载文件：$safeName"
+                        offlineSharedCount = 1,
+                        statusMessage = "已开启纯内网双向直连并挂载：$safeName"
                     )
                 }
             }
@@ -379,6 +467,9 @@ class TransferCoordinator(
         relayCrypto = null
         relayWsOpen = false
         pendingRemoteJwk = null
+        pendingRemoteOffer = null
+        currentSessionId = ""
+        currentRelayToken = ""
         TransferForegroundService.stop(context)
         if (endpointStore.isAutoCleanTempEnabled()) {
             cacheGovernance.cleanTempCache()
@@ -389,8 +480,11 @@ class TransferCoordinator(
                 remotePeerName = "",
                 offlineLanUrl = null,
                 offlineSharedName = null,
+                offlineSharedCount = 0,
                 activeProgress = 0f,
-                activeLabel = ""
+                activeLabel = "",
+                activeSpeedBps = 0L,
+                serverRelayBytes = 0L
             )
         }
     }
@@ -402,6 +496,7 @@ class TransferCoordinator(
     }
 
     private fun handleSignalMessage(msg: JSONObject) {
+        val msgSid = msg.optString("sessionId", "")
         when (msg.optString("type")) {
             "WELCOME" -> {
                 _uiState.update { it.copy(myPairCode = msg.optString("pairCode", "")) }
@@ -433,26 +528,34 @@ class TransferCoordinator(
                 }
             }
             "PAIR_ESTABLISHED" -> {
-                currentSessionId = msg.getString("sessionId")
+                val sid = msg.getString("sessionId")
+                currentSessionId = sid
                 currentRelayToken = msg.getString("relayToken")
                 remotePeerId = msg.getString("targetPeer")
                 val remoteName = msg.optString("fromName", "电脑网页端")
                 val initiator = msg.optBoolean("initiator", false)
-                startSession(remoteName, initiator)
+                startSession(sid, remoteName, initiator)
             }
-            "SDP_OFFER" -> msg.optJSONObject("payload")?.let { webRtcEngine?.onRemoteOffer(it) }
+            "SDP_OFFER" -> msg.optJSONObject("payload")?.let { offer ->
+                val rtc = webRtcEngine
+                if (rtc != null && currentSessionId == msgSid) {
+                    rtc.onRemoteOffer(offer)
+                } else {
+                    pendingRemoteOffer = msgSid to offer
+                }
+            }
             "SDP_ANSWER" -> msg.optJSONObject("payload")?.let { webRtcEngine?.onRemoteAnswer(it) }
             "ICE_CANDIDATE" -> msg.optJSONObject("payload")?.let { webRtcEngine?.onRemoteIce(it) }
-            "ECDH_PUBKEY" -> msg.optJSONObject("payload")?.let { onRemoteEcdhKey(it) }
+            "ECDH_PUBKEY" -> msg.optJSONObject("payload")?.let { onRemoteEcdhKey(msgSid, it) }
             "RELAY_FALLBACK" -> activateRelayFallback(notifyPeer = false)
             "ERROR" -> _uiState.update { it.copy(statusMessage = msg.optString("message", "信令错误")) }
         }
     }
 
-    private fun onRemoteEcdhKey(remoteJwk: JSONObject) {
+    private fun onRemoteEcdhKey(sessionId: String, remoteJwk: JSONObject) {
         val crypto = relayCrypto
-        if (crypto == null) {
-            pendingRemoteJwk = remoteJwk
+        if (crypto == null || currentSessionId != sessionId) {
+            pendingRemoteJwk = sessionId to remoteJwk
             return
         }
         runCatching {
@@ -469,37 +572,48 @@ class TransferCoordinator(
         }
     }
 
-    private fun startSession(remoteName: String, initiator: Boolean) {
+    private fun startSession(sessionId: String, remoteName: String, initiator: Boolean) {
         channelState.onPairingStarted(System.currentTimeMillis())
         relayWsOpen = false
         val crypto = RelayE2eeCrypto()
         relayCrypto = crypto
         signalClient.send(JSONObject().apply {
             put("type", "ECDH_PUBKEY")
-            put("sessionId", currentSessionId)
+            put("sessionId", sessionId)
             put("targetPeer", remotePeerId)
             put("payload", crypto.exportPublicJwk())
         })
-        pendingRemoteJwk?.let { jwk ->
+        pendingRemoteJwk?.takeIf { it.first == sessionId }?.let { (_, jwk) ->
             pendingRemoteJwk = null
-            onRemoteEcdhKey(jwk)
+            onRemoteEcdhKey(sessionId, jwk)
         }
 
         _uiState.update {
-            it.copy(channelMode = AndroidChannelMode.CONNECTING, remotePeerName = remoteName, statusMessage = null)
+            it.copy(
+                channelMode = AndroidChannelMode.CONNECTING,
+                remotePeerName = remoteName,
+                serverRelayBytes = 0L,
+                statusMessage = null
+            )
         }
 
         val transportListener = object : DataTransportListener {
             override fun onChannelOpen() {
                 channelState.onP2pConnected()
                 iceTimeoutJob?.cancel()
-                _uiState.update { it.copy(channelMode = AndroidChannelMode.LAN_WEBRTC) }
+                _uiState.update {
+                    it.copy(
+                        channelMode = AndroidChannelMode.LAN_WEBRTC,
+                        serverRelayBytes = 0L,
+                        statusMessage = "已建立局域网端到端直连（0 字节服务器流量）"
+                    )
+                }
             }
             override fun onTextFrame(text: String) = handleAppControl(text)
             override fun onBinaryFrame(bytes: ByteArray) = handleBinaryFrame(bytes)
             override fun onDisconnected(reason: String) {
                 if (reason == "ICE_FAILED") {
-                    activateRelayFallback(notifyPeer = true)
+                    handleLanFailure()
                 }
             }
         }
@@ -509,7 +623,7 @@ class TransferCoordinator(
             onSendSignal = { type, payload ->
                 signalClient.send(JSONObject().apply {
                     put("type", type)
-                    put("sessionId", currentSessionId)
+                    put("sessionId", sessionId)
                     put("targetPeer", remotePeerId)
                     put("payload", payload)
                 })
@@ -517,18 +631,44 @@ class TransferCoordinator(
             listener = transportListener
         )
         webRtcEngine = rtc
-        runCatching { rtc.start(initiator) }.onFailure {
-            activateRelayFallback(notifyPeer = true)
+        runCatching {
+            rtc.start(initiator)
+            if (!initiator) {
+                pendingRemoteOffer?.takeIf { it.first == sessionId }?.let { (_, offer) ->
+                    pendingRemoteOffer = null
+                    rtc.onRemoteOffer(offer)
+                }
+            }
+        }.onFailure {
+            handleLanFailure()
             return
         }
 
         iceTimeoutJob?.cancel()
         iceTimeoutJob = scope.launch {
-            delay(5_000L)
-            if (channelState.shouldFallbackToRelay(System.currentTimeMillis())) {
-                activateRelayFallback(notifyPeer = true)
+            delay(10_000L)
+            if (_uiState.value.channelMode == AndroidChannelMode.CONNECTING) {
+                handleLanFailure()
             }
         }
+    }
+
+    private fun handleLanFailure() {
+        if (_uiState.value.channelMode == AndroidChannelMode.LAN_WEBRTC ||
+            _uiState.value.channelMode == AndroidChannelMode.RELAY_ZERO_DISK
+        ) return
+
+        iceTimeoutJob?.cancel()
+        if (_uiState.value.strictLanOnly) {
+            _uiState.update {
+                it.copy(
+                    channelMode = AndroidChannelMode.LAN_FAILED,
+                    statusMessage = "未能建立局域网直连（已严格阻止消耗服务器流量）。同 Wi-Fi 下推荐使用「纯内网双向直连」，跨网可手动点「临时跨网转发」。"
+                )
+            }
+            return
+        }
+        activateRelayFallback(notifyPeer = true)
     }
 
     private fun activateRelayFallback(notifyPeer: Boolean) {
@@ -554,7 +694,10 @@ class TransferCoordinator(
                     tryMarkRelayEncryptedReady()
                 }
                 override fun onTextFrame(text: String) = handleAppControl(text)
-                override fun onBinaryFrame(bytes: ByteArray) = handleBinaryFrame(bytes)
+                override fun onBinaryFrame(bytes: ByteArray) {
+                    _uiState.update { it.copy(serverRelayBytes = it.serverRelayBytes + bytes.size) }
+                    handleBinaryFrame(bytes)
+                }
                 override fun onDisconnected(reason: String) {
                     relayWsOpen = false
                     relayEngine = null
@@ -585,7 +728,7 @@ class TransferCoordinator(
                 pendingSendItems.remove(ctrl.transferId)
                 closeAllRxStreams()
                 TransferForegroundService.stop(context)
-                _uiState.update { it.copy(statusMessage = ctrl.reason, activeLabel = "", activeProgress = 0f) }
+                _uiState.update { it.copy(statusMessage = ctrl.reason, activeLabel = "", activeProgress = 0f, activeSpeedBps = 0L) }
             }
             is TransferProtocol.Control.FileDone -> finalizeReceivedFile(ctrl.fileId, ctrl.sha256)
             is TransferProtocol.Control.FileAck -> handleVerifiedFileAck(ctrl.transferId, ctrl.fileId, ctrl.verified)
@@ -632,6 +775,8 @@ class TransferCoordinator(
                 val buf = ByteArray(TransferFrameCodec.DEFAULT_CHUNK_SIZE)
                 var sent = 0L
                 var chunkIndex = 0
+                val startMs = System.currentTimeMillis()
+                var lastUiUpdateMs = 0L
 
                 sourceStream.use { input ->
                     while (true) {
@@ -642,13 +787,26 @@ class TransferCoordinator(
                         val frame = TransferFrameCodec.encode(tHash, fileId, chunkIndex++, slice)
                         sendBinaryBytes(frame)
                         sent += n
-                        val ratio = if (item.sizeBytes > 0) (sent.toFloat() / item.sizeBytes).coerceIn(0f, 1f) else 1f
-                        _uiState.update { it.copy(activeProgress = ratio, activeLabel = "正在发送 ${item.name}") }
-                        TransferForegroundService.update(context, "正在发送 ${item.name}", (ratio * 100).toInt())
+                        if (_uiState.value.channelMode == AndroidChannelMode.RELAY_ZERO_DISK) {
+                            _uiState.update { it.copy(serverRelayBytes = it.serverRelayBytes + frame.size) }
+                        }
+                        val now = System.currentTimeMillis()
+                        if (now - lastUiUpdateMs >= 120L || sent >= item.sizeBytes) {
+                            lastUiUpdateMs = now
+                            val ratio = if (item.sizeBytes > 0) (sent.toFloat() / item.sizeBytes).coerceIn(0f, 1f) else 1f
+                            val bps = (sent * 1000L) / maxOf(50L, now - startMs)
+                            _uiState.update {
+                                it.copy(
+                                    activeProgress = ratio,
+                                    activeLabel = "正在发送 ${item.name}",
+                                    activeSpeedBps = bps
+                                )
+                            }
+                            TransferForegroundService.update(context, "正在发送 ${item.name}", (ratio * 100).toInt())
+                        }
                     }
                 }
                 val shaHex = md.digest().joinToString("") { "%02x".format(it) }
-                // Defer local source deletion strictly until receiver returns FILE_ACK(verified=true)
                 if (endpointStore.isDeleteSourceAfterSendEnabled() && item.category != PickerCategory.APPS) {
                     item.uri?.let { pendingDeleteAfterAck["${transferId}_$fileId"] = it }
                 }
@@ -674,7 +832,14 @@ class TransferCoordinator(
                 cacheGovernance.cleanTempCache()
             }
             TransferForegroundService.stop(context)
-            _uiState.update { it.copy(activeProgress = 1f, activeLabel = "", statusMessage = "全部文件发送完成") }
+            _uiState.update {
+                it.copy(
+                    activeProgress = 1f,
+                    activeLabel = "",
+                    activeSpeedBps = 0L,
+                    statusMessage = "全部文件发送完成"
+                )
+            }
         }
     }
 
@@ -686,7 +851,14 @@ class TransferCoordinator(
         rxDigests[frame.fileId]?.update(frame.payload)
         val total = (rxBytes[frame.fileId] ?: 0L) + frame.payload.size
         rxBytes[frame.fileId] = total
-        _uiState.update { it.copy(activeLabel = "已接收 ${SafeFileNames.formatBytes(total)}") }
+        val start = rxStartMs[frame.fileId] ?: System.currentTimeMillis()
+        val bps = (total * 1000L) / maxOf(50L, System.currentTimeMillis() - start)
+        _uiState.update {
+            it.copy(
+                activeLabel = "已接收 ${SafeFileNames.formatBytes(total)}",
+                activeSpeedBps = bps
+            )
+        }
     }
 
     private fun finalizeReceivedFile(fileId: Int, expectedSha: String) {
@@ -696,6 +868,7 @@ class TransferCoordinator(
         val verified = expectedSha.isBlank() || expectedSha.equals(actualSha, ignoreCase = true)
         val (name, ref) = rxMeta.remove(fileId) ?: ("已接收文件" to "")
         val size = rxBytes.remove(fileId) ?: 0L
+        rxStartMs.remove(fileId)
 
         if (!verified) {
             if (ref.startsWith("/")) runCatching { File(ref).delete() }
@@ -707,6 +880,7 @@ class TransferCoordinator(
             it.copy(
                 activeLabel = "",
                 activeProgress = 1f,
+                activeSpeedBps = 0L,
                 statusMessage = if (verified) "已保存 $name（完整性校验通过）" else "$name 完整性校验失败，已自动清理损坏文件",
                 records = listOf(
                     TransferRecord(
@@ -732,6 +906,7 @@ class TransferCoordinator(
         rxStreams.values.forEach { runCatching { it.close() } }
         rxStreams.clear()
         rxDigests.clear()
+        rxStartMs.clear()
     }
 
     private fun sendControlText(text: String): Boolean {
@@ -802,7 +977,7 @@ class TransferCoordinator(
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
                 if (c.moveToFirst()) {
                     c.getString(0)?.let { name = it }
-                    size = c.getLong(1)
+                    if (!c.isNull(1)) size = c.getLong(1)
                 }
             }
         }

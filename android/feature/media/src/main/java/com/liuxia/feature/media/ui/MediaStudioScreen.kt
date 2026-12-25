@@ -27,9 +27,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VideoLibrary
@@ -56,6 +57,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import com.liuxia.core.common.LocalMediaSaver
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.network.CloudConfigDto
 import com.liuxia.core.network.LiuxiaApiClient
@@ -364,10 +366,27 @@ fun MediaStudioScreen(
                             valueColor = LiuxiaColors.Success
                         )
                     }
+                    LiuxiaPrimaryButton(
+                        text = "不传输，直接保存到本地相册/音乐",
+                        icon = Icons.Rounded.SaveAlt,
+                        onClick = {
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    LocalMediaSaver.saveToPublicStorage(context, file)
+                                }
+                                res.onSuccess { saved ->
+                                    statusText = "已永久保存到本地：${saved.displayPath}"
+                                }.onFailure { err ->
+                                    statusText = "保存本地失败：${err.message}"
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        LiuxiaPrimaryButton(
+                        LiuxiaOutlineButton(
                             text = "一键传电脑",
-                            icon = Icons.Rounded.Send,
+                            icon = Icons.AutoMirrored.Rounded.Send,
                             onClick = {
                                 val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
                                 onSendToComputer(listOf(uri))

@@ -13,7 +13,10 @@ func TestOpenInitializesWALAndMetadataTablesWithoutUserFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open() failed: %v", err)
 	}
-	defer db.Close()
+	defer func() {
+		_, _ = db.SQL().Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+		_ = db.Close()
+	}()
 
 	var journalMode string
 	if err := db.SQL().QueryRow("PRAGMA journal_mode;").Scan(&journalMode); err != nil {

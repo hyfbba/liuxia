@@ -13,6 +13,7 @@ import {
 import { formatBytes } from '../protocol/filename';
 import { ConfirmSaveModal } from '../components/ConfirmSaveModal';
 import { VaultDrawer } from '../components/VaultDrawer';
+import { WatermarkStudioModal } from '../components/WatermarkStudioModal';
 import {
   IconCopy,
   IconDesktop,
@@ -21,7 +22,8 @@ import {
   IconPhone,
   IconShield,
   IconTrash,
-  IconTransfer
+  IconTransfer,
+  IconWifi
 } from '../components/Icons';
 
 declare global {
@@ -41,6 +43,8 @@ export function TransferPage() {
   const [connected, setConnected] = useState(false);
   const [remoteName, setRemoteName] = useState('');
   const [channelMode, setChannelMode] = useState<ChannelMode>('idle');
+  const [serverRelayBytes, setServerRelayBytes] = useState(0);
+  const [strictLanOnly, setStrictLanOnly] = useState(true);
   const [pendingOffer, setPendingOffer] = useState<FileOffer | null>(null);
   const [progressMap, setProgressMap] = useState<Record<string, TransferProgress>>({});
   const [receivedList, setReceivedList] = useState<ReceivedFileRecord[]>([]);
@@ -49,6 +53,7 @@ export function TransferPage() {
   const [errorTip, setErrorTip] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
+  const [watermarkOpen, setWatermarkOpen] = useState(false);
 
   // Save directory & Delete switches
   const [targetDir, setTargetDir] = useState<FileSystemDirectoryHandle | null>(null);
@@ -69,11 +74,15 @@ export function TransferPage() {
       },
       onPeers: (list) => setPeers(list),
       onPairRequest: (req) => setIncomingPair(req),
-      onSessionState: ({ connected: ok, peerName, channelMode: mode }) => {
+      onSessionState: ({ connected: ok, peerName, channelMode: mode, serverRelayBytes: relayBytes }) => {
         setConnected(ok);
         setRemoteName(peerName);
         setChannelMode(mode);
-        if (ok) setIncomingPair(null);
+        setServerRelayBytes(relayBytes);
+        if (ok) {
+          setIncomingPair(null);
+          setErrorTip('');
+        }
       },
       onFileOffer: (offer) => setPendingOffer(offer),
       onProgress: (p) => {
@@ -82,7 +91,6 @@ export function TransferPage() {
       },
       onFileReceived: (rec) => {
         if (autoCleanTempRef.current && rec.blobUrl) {
-          // Release temporary Blob memory shortly after browser save trigger when auto-clean is on
           const urlToFree = rec.blobUrl;
           window.setTimeout(() => URL.revokeObjectURL(urlToFree), 4000);
           setReceivedList((prev) => [{ ...rec, blobUrl: undefined }, ...prev]);
@@ -95,6 +103,7 @@ export function TransferPage() {
       },
       onError: (msg) => setErrorTip(msg)
     });
+    client.setStrictLanOnly(true);
     clientRef.current = client;
     client.connect();
 
@@ -103,6 +112,10 @@ export function TransferPage() {
       clientRef.current = null;
     };
   }, [deviceName, isMobile]);
+
+  useEffect(() => {
+    clientRef.current?.setStrictLanOnly(strictLanOnly);
+  }, [strictLanOnly]);
 
   useEffect(() => {
     if (autoCleanTemp) {
@@ -185,15 +198,20 @@ export function TransferPage() {
   const channelLabel = useMemo(() => {
     switch (channelMode) {
       case 'lan_webrtc':
-        return { text: '局域网端到端加密直连（0 字节经过服务器）', tone: 'badge-success' };
+        return { text: '局域网直连（已耗服务器流量：0 B）', tone: 'badge-success' };
       case 'relay_encrypted':
-        return { text: '服务器纯内存加密流式转发（0 字节落盘）', tone: 'badge-accent' };
+        return {
+          text: `跨网纯内存加密转发（服务器流量：${formatBytes(serverRelayBytes)} · 0 落盘）`,
+          tone: 'badge-accent'
+        };
+      case 'lan_failed':
+        return { text: '未打通局域网直连 · 已拦截服务器流量', tone: 'badge-warning' };
       case 'connecting':
-        return { text: '正在协商局域网直连通道...', tone: 'badge-warning' };
+        return { text: '正在协商局域网点对点直连...', tone: 'badge-warning' };
       default:
-        return { text: '等待设备配对', tone: '' };
+        return { text: '等待设备配对（默认 0 服务器流量）', tone: '' };
     }
-  }, [channelMode]);
+  }, [channelMode, serverRelayBytes]);
 
   const progressItems = Object.values(progressMap);
   const saveLocationLabel = targetDir
@@ -221,14 +239,18 @@ export function TransferPage() {
               网页跨端互传工作台
             </h1>
             <p style={{ margin: '8px 0 0', color: 'var(--ink-secondary)', fontSize: 15 }}>
-              打开流匣安卓端扫码或点击同局域网设备，即可免安装双向互传文件、相册、应用安装包与文字。
+              支持电脑网页 ↔ 手机网页、电脑网页 ↔ 安卓流匣，同一 Wi-Fi 优先点对点直连不耗服务器流量。
             </p>
           </div>
 
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setWatermarkOpen(true)}>
+              <IconShield size={15} />
+              <span>证件加水印 / 存本地</span>
+            </button>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setVaultOpen(true)}>
               <IconLock size={15} />
-              <span>离线加解密（.lxvault）</span>
+              <span>离线加解密</span>
             </button>
             <span className={`badge ${channelLabel.tone}`} style={{ padding: '7px 14px' }}>
               <span className="status-dot status-dot-pulse" />
@@ -243,19 +265,36 @@ export function TransferPage() {
             className="panel"
             style={{
               marginBlockEnd: 18,
-              padding: '12px 16px',
-              background: 'var(--danger-tint)',
-              borderColor: 'rgba(201,42,42,0.22)',
-              color: 'var(--danger)',
+              padding: '14px 18px',
+              background: channelMode === 'lan_failed' ? 'var(--warning-tint)' : 'var(--danger-tint)',
+              borderColor: channelMode === 'lan_failed' ? 'rgba(163,98,16,0.24)' : 'rgba(201,42,42,0.22)',
+              color: channelMode === 'lan_failed' ? 'var(--warning)' : 'var(--danger)',
               display: 'flex',
               justifyContent: 'space-between',
-              alignItems: 'center'
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 12
             }}
           >
-            <span>{errorTip}</span>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setErrorTip('')}>
-              关闭
-            </button>
+            <span style={{ flex: 1, minInlineSize: 220 }}>{errorTip}</span>
+            <div style={{ display: 'flex', gap: 8 }}>
+              {channelMode === 'lan_failed' && (
+                <button
+                  type="button"
+                  className="btn btn-dark btn-sm"
+                  onClick={() => {
+                    setStrictLanOnly(false);
+                    setErrorTip('');
+                    void clientRef.current?.allowRelayForCurrentSession();
+                  }}
+                >
+                  临时开启跨网加密转发
+                </button>
+              )}
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setErrorTip('')}>
+                关闭
+              </button>
+            </div>
           </div>
         )}
 
@@ -299,7 +338,7 @@ export function TransferPage() {
         )}
 
         <div className="workbench-layout hero-enter hero-enter-delay-1">
-          {/* Left Panel: LAN Discovery + Pairing Code + QR */}
+          {/* Left Panel: LAN Discovery + Pairing Code + QR + Zero-Traffic Controls */}
           <aside style={{ display: 'grid', gap: 18 }}>
             <section className="panel" aria-labelledby="pair-code-heading">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBlockEnd: 12 }}>
@@ -350,7 +389,7 @@ export function TransferPage() {
                 )}
 
                 <p style={{ margin: 0, fontSize: 12, color: 'var(--ink-tertiary)', textAlign: 'center' }}>
-                  在流匣安卓端点击「扫码连电脑」或输入上方 6 位码，5 分钟内一次性有效
+                  手机端扫码或另一台设备网页输入上方 6 位码即可直连，5 分钟一次性有效
                 </p>
               </div>
 
@@ -385,7 +424,7 @@ export function TransferPage() {
 
               {peers.length === 0 ? (
                 <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-tertiary)' }}>
-                  暂无其他同网设备。请确保手机与电脑连接同一 Wi-Fi，或直接使用上方 6 位配对码。
+                  暂无其他同网设备。请连接同一 Wi-Fi，或直接使用上方 6 位配对码（IPv4/IPv6 混合网络直接输配对码同样走局域网直连）。
                 </p>
               ) : (
                 <div style={{ display: 'grid', gap: 8 }}>
@@ -419,9 +458,27 @@ export function TransferPage() {
 
             <section className="panel" aria-labelledby="storage-controls-heading">
               <h2 id="storage-controls-heading" style={{ fontSize: 17, marginBlockEnd: 12 }}>
-                保存位置与清理开关
+                直连策略、保存位置与清理开关
               </h2>
               <div style={{ display: 'grid', gap: 10 }}>
+                <label className="switch-row" style={{ cursor: 'pointer' }}>
+                  <div>
+                    <div style={{ fontWeight: 500, display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <IconWifi size={14} />
+                      <span>严格仅局域网直连</span>
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+                      默认开启，严禁偷偷消耗服务器流量；跨网时可随时手动切换
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    {...({ switch: '' } as Record<string, string>)}
+                    checked={strictLanOnly}
+                    onChange={(e) => setStrictLanOnly(e.target.checked)}
+                  />
+                </label>
+
                 <div className="switch-row">
                   <div style={{ minInlineSize: 0 }}>
                     <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>接收保存目录</div>
@@ -485,8 +542,10 @@ export function TransferPage() {
                   </h2>
                   <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
                     {connected
-                      ? '可直接拖拽任意文件发往手机，接收手机文件前将弹窗向你确认保存。'
-                      : '请在左侧点击同局域网设备，或用流匣安卓端扫描配对二维码建立加密通道。'}
+                      ? channelMode === 'lan_webrtc'
+                        ? '局域网端到端直连已就绪，文件不经云服务器满速传输；接收前必弹窗确认保存。'
+                        : '已按你的选择开启跨网纯内存加密转发（0 落盘）；接收前必弹窗确认保存。'
+                      : '请在左侧点击同局域网设备，或用手机扫码 / 输入对方 6 位配对码建立直连。'}
                   </p>
                 </div>
 
@@ -519,7 +578,7 @@ export function TransferPage() {
                   ref={fileInputRef}
                   type="file"
                   multiple
-                  hidden
+                  className="visually-hidden"
                   onChange={(e) => void handleFilesSelected(e.target.files)}
                 />
                 <div style={{ display: 'grid', justifyItems: 'center', gap: 10 }}>
@@ -530,12 +589,12 @@ export function TransferPage() {
                     拖拽文件到此处，或点击选择多个文件发送
                   </div>
                   <div style={{ fontSize: 13, color: 'var(--ink-tertiary)' }}>
-                    支持照片、视频、文档、压缩包与 APK 安装包，全程零落盘传输并自动校验 SHA-256
+                    支持照片、视频、文档、压缩包与安装包，同网零服务器流量并自动完整性校验
                   </div>
                 </div>
               </div>
 
-              {/* Clipboard / Quick Text */}
+              {/* Clipboard / Quick Text (IME-safe Enter per Modern Web Guidance) */}
               <div style={{ display: 'flex', gap: 10, marginBlockStart: 16 }}>
                 <input
                   type="text"
@@ -544,7 +603,9 @@ export function TransferPage() {
                   value={draftText}
                   onChange={(e) => setDraftText(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') void handleSendText();
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      void handleSendText();
+                    }
                   }}
                 />
                 <button
@@ -626,7 +687,7 @@ export function TransferPage() {
                       <div style={{ minInlineSize: 0 }}>
                         <div style={{ fontWeight: 500, wordBreak: 'break-all' }}>{rec.name}</div>
                         <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                          {formatBytes(rec.size)} · {rec.verified ? 'SHA-256 校验通过' : '校验异常'} ·{' '}
+                          {formatBytes(rec.size)} · {rec.verified ? '完整性校验通过' : '校验异常'} ·{' '}
                           {rec.savedToDirectory ? '已直写指定目录' : '已触发浏览器保存'}
                         </div>
                       </div>
@@ -680,25 +741,26 @@ export function TransferPage() {
                 </div>
               </section>
             )}
-            {/* Security & Usage Safeguards Card (Balances Desktop Layout Cleanly) */}
+
+            {/* Security & Usage Safeguards Card */}
             <section className="panel" aria-labelledby="safeguards-heading" style={{ background: 'var(--surface-page)' }}>
               <h2 id="safeguards-heading" style={{ fontSize: 16, marginBlockEnd: 12 }}>
-                跨端传输隐私与安全保障
+                零流量直连与隐私保护说明
               </h2>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}>
                 <div className="switch-row" style={{ background: '#ffffff', alignItems: 'flex-start' }}>
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: 13.5 }}>同网直连 · 跨网零落盘</div>
+                    <div style={{ fontWeight: 600, fontSize: 13.5 }}>默认严格仅走局域网</div>
                     <div style={{ fontSize: 12, color: 'var(--ink-tertiary)', marginBlockStart: 3 }}>
-                      同一 Wi-Fi 下走 WebRTC 端到端直连；跨网中继仅用有界内存流式加密转发。
+                      同一 Wi-Fi 下点对点满速直传，服务器不消耗任何流量；未获允许绝不自动切换中继。
                     </div>
                   </div>
                 </div>
                 <div className="switch-row" style={{ background: '#ffffff', alignItems: 'flex-start' }}>
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: 13.5 }}>先确认后保存 · 逐块校验</div>
+                    <div style={{ fontWeight: 600, fontSize: 13.5 }}>本地水印与离线加密</div>
                     <div style={{ fontSize: 12, color: 'var(--ink-tertiary)', marginBlockStart: 3 }}>
-                      接收前必弹原生确认窗并支持自选目录，写盘后自动比对完整 SHA-256 摘要。
+                      点右上角即可直接给证件照加模板水印或离线加密文件并保存到本机，无需传给别人也能单独使用。
                     </div>
                   </div>
                 </div>
@@ -718,6 +780,13 @@ export function TransferPage() {
       />
 
       <VaultDrawer open={vaultOpen} onClose={() => setVaultOpen(false)} />
+
+      <WatermarkStudioModal
+        open={watermarkOpen}
+        connected={connected}
+        onClose={() => setWatermarkOpen(false)}
+        onSendFile={(f) => void handleFilesSelected([f])}
+      />
     </main>
   );
 }

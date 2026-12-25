@@ -16,7 +16,7 @@ import {
 } from './relayCrypto';
 import { StreamingSha256 } from './sha256';
 
-export type ChannelMode = 'idle' | 'connecting' | 'lan_webrtc' | 'relay_encrypted';
+export type ChannelMode = 'idle' | 'connecting' | 'lan_webrtc' | 'lan_failed' | 'relay_encrypted';
 
 export interface DiscoveredPeer {
   peerId: string;
@@ -89,6 +89,7 @@ export interface TransferClientCallbacks {
     peerName: string;
     channelMode: ChannelMode;
     sessionId: string;
+    serverRelayBytes: number;
   }) => void;
   onFileOffer?: (offer: FileOffer) => void;
   onProgress?: (progress: TransferProgress) => void;
@@ -111,9 +112,15 @@ interface PendingReceiveState {
   usedNames: Set<string>;
 }
 
-const ICE_TIMEOUT_MS = 5000;
-const HIGH_WATER_BYTES = 1024 * 1024;
-const LOW_WATER_BYTES = 256 * 1024;
+const ICE_TIMEOUT_MS = 10_000;
+const HIGH_WATER_BYTES = 2 * 1024 * 1024;
+const LOW_WATER_BYTES = 512 * 1024;
+const SIGNAL_HEARTBEAT_MS = 25_000;
+
+// Domestic-reachable STUN endpoints alongside pure LAN host candidates (never rely on blocked Google STUN)
+const DOMESTIC_ICE_SERVERS: RTCIceServer[] = [
+  { urls: ['stun:stun.miwifi.com:3478', 'stun:stun.qq.com:3478', 'stun:stun.chat.bilibili.com:3478'] }
+];
 
 export class TransferClient {
   private ws: WebSocket | null = null;
@@ -121,6 +128,10 @@ export class TransferClient {
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
   private iceTimer: number | null = null;
+  private heartbeatTimer: number | null = null;
+  private reconnectTimer: number | null = null;
+  private manualDisconnect = false;
+  private lastBaseOrigin = '';
 
   private peerId = '';
   private deviceName: string;
@@ -130,10 +141,17 @@ export class TransferClient {
   private remotePeerId = '';
   private remotePeerName = '';
   private channelMode: ChannelMode = 'idle';
+  private strictLanOnly = true;
+  private serverRelayBytes = 0;
 
-  // End-to-end encryption for zero-disk server relay fallback (ECDH P-256 + AES-256-GCM)
+  // Handshake queues preventing early SDP/ICE/ECDH race drops between PC Web & Mobile Web
+  private pendingRemoteOffer: { sessionId: string; offer: RTCSessionDescriptionInit } | null = null;
+  private pendingRemoteIce: Array<{ sessionId: string; candidate: RTCIceCandidateInit }> = [];
+  private remoteDescReady = false;
+
+  // End-to-end encryption for opt-in zero-disk server relay fallback (ECDH P-256 + AES-256-GCM)
   private ecdhKeyPair: CryptoKeyPair | null = null;
-  private pendingRemoteJwk: JsonWebKey | null = null;
+  private pendingRemoteJwk: { sessionId: string; jwk: JsonWebKey } | null = null;
   private relayAesKey: CryptoKey | null = null;
   private relayOpen = false;
   private relayEncCounter = 1;
@@ -154,8 +172,35 @@ export class TransferClient {
     this.deviceType = deviceType;
   }
 
+  setStrictLanOnly(enabled: boolean): void {
+    this.strictLanOnly = enabled;
+  }
+
+  isStrictLanOnly(): boolean {
+    return this.strictLanOnly;
+  }
+
+  /**
+   * Explicitly opted-in by the user when two devices are truly on different networks
+   * and LAN P2P direct connection is blocked by NAT/AP isolation.
+   */
+  async allowRelayForCurrentSession(): Promise<void> {
+    if (!this.sessionId || !this.relayToken) {
+      this.callbacks.onError?.('当前没有可切换的配对会话，请先重新配对');
+      return;
+    }
+    this.strictLanOnly = false;
+    await this.activateRelayFallback(true);
+  }
+
   connect(baseOrigin = window.location.origin): void {
-    this.disconnect();
+    this.manualDisconnect = false;
+    this.lastBaseOrigin = baseOrigin;
+    this.clearTimers();
+    this.teardownSessionTransport(true);
+    this.ws?.close();
+    this.ws = null;
+
     const wsOrigin = baseOrigin.replace(/^http/i, 'ws');
     const url = `${wsOrigin}/api/v1/ws/signal?name=${encodeURIComponent(
       this.deviceName
@@ -163,6 +208,13 @@ export class TransferClient {
 
     const ws = new WebSocket(url);
     this.ws = ws;
+
+    ws.onopen = () => {
+      if (this.heartbeatTimer !== null) window.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = window.setInterval(() => {
+        this.sendSignal({ type: 'PING' });
+      }, SIGNAL_HEARTBEAT_MS);
+    };
 
     ws.onmessage = (ev) => {
       if (typeof ev.data !== 'string') return;
@@ -174,11 +226,22 @@ export class TransferClient {
       }
     };
     ws.onerror = () => {
-      this.callbacks.onError?.('信令连接中断，正在等待重新连接');
+      this.callbacks.onError?.('信令连接短暂波动，正在自动重连...');
     };
     ws.onclose = () => {
       if (this.ws === ws) {
         this.ws = null;
+      }
+      if (this.heartbeatTimer !== null) {
+        window.clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = null;
+      }
+      if (!this.manualDisconnect && this.lastBaseOrigin) {
+        this.reconnectTimer = window.setTimeout(() => {
+          if (!this.manualDisconnect && !this.ws) {
+            this.connect(this.lastBaseOrigin);
+          }
+        }, 2500);
       }
     };
   }
@@ -209,8 +272,8 @@ export class TransferClient {
   }
 
   async sendFiles(files: File[]): Promise<string | null> {
-    if (!files.length || this.channelMode === 'idle' || this.channelMode === 'connecting') {
-      this.callbacks.onError?.('请先与对方设备完成配对后再发送文件');
+    if (!files.length || (this.channelMode !== 'lan_webrtc' && this.channelMode !== 'relay_encrypted')) {
+      this.callbacks.onError?.('请先与对方设备完成局域网直连配对后再发送文件');
       return null;
     }
     const transferId = `tx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
@@ -342,6 +405,44 @@ export class TransferClient {
   }
 
   disconnectSession(): void {
+    this.teardownSessionTransport(true);
+    this.sessionId = '';
+    this.relayToken = '';
+    this.remotePeerId = '';
+    this.remotePeerName = '';
+    this.serverRelayBytes = 0;
+    this.channelMode = 'idle';
+    this.emitSessionState(false);
+  }
+
+  disconnect(): void {
+    this.manualDisconnect = true;
+    this.clearTimers();
+    this.disconnectSession();
+    this.ws?.close();
+    this.ws = null;
+  }
+
+  getPeerId(): string {
+    return this.peerId;
+  }
+
+  private clearTimers(): void {
+    if (this.iceTimer !== null) {
+      window.clearTimeout(this.iceTimer);
+      this.iceTimer = null;
+    }
+    if (this.heartbeatTimer !== null) {
+      window.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private teardownSessionTransport(clearPendingQueues: boolean): void {
     if (this.iceTimer !== null) {
       window.clearTimeout(this.iceTimer);
       this.iceTimer = null;
@@ -354,9 +455,14 @@ export class TransferClient {
     this.relayWs = null;
     this.relayAesKey = null;
     this.ecdhKeyPair = null;
-    this.pendingRemoteJwk = null;
     this.relayOpen = false;
+    this.remoteDescReady = false;
     this.rxQueue = Promise.resolve();
+    if (clearPendingQueues) {
+      this.pendingRemoteOffer = null;
+      this.pendingRemoteIce = [];
+      this.pendingRemoteJwk = null;
+    }
     if (this.activeReceive) {
       for (const writer of this.activeReceive.writers.values()) {
         if (writer) {
@@ -365,25 +471,16 @@ export class TransferClient {
       }
       this.activeReceive = null;
     }
-    this.sessionId = '';
-    this.relayToken = '';
-    this.channelMode = 'idle';
+  }
+
+  private emitSessionState(connected: boolean): void {
     this.callbacks.onSessionState?.({
-      connected: false,
-      peerName: '',
-      channelMode: 'idle',
-      sessionId: ''
+      connected,
+      peerName: this.remotePeerName,
+      channelMode: this.channelMode,
+      sessionId: this.sessionId,
+      serverRelayBytes: this.serverRelayBytes
     });
-  }
-
-  disconnect(): void {
-    this.disconnectSession();
-    this.ws?.close();
-    this.ws = null;
-  }
-
-  getPeerId(): string {
-    return this.peerId;
   }
 
   private sendSignal(payload: Record<string, unknown>): void {
@@ -393,6 +490,7 @@ export class TransferClient {
   }
 
   private async handleSignalMessage(msg: Record<string, unknown>): Promise<void> {
+    const msgSessionId = String(msg.sessionId || '');
     switch (msg.type) {
       case 'WELCOME':
         this.peerId = String(msg.peerId || '');
@@ -432,30 +530,26 @@ export class TransferClient {
         );
         break;
       case 'SDP_OFFER':
-        await this.onRemoteSdpOffer(msg.payload as RTCSessionDescriptionInit);
+        await this.onRemoteSdpOffer(msgSessionId, msg.payload as RTCSessionDescriptionInit);
         break;
       case 'SDP_ANSWER':
-        if (this.pc && msg.payload) {
-          await this.pc.setRemoteDescription(new RTCSessionDescription(msg.payload as RTCSessionDescriptionInit));
-        }
+        await this.onRemoteSdpAnswer(msgSessionId, msg.payload as RTCSessionDescriptionInit);
         break;
       case 'ICE_CANDIDATE':
-        if (this.pc && msg.payload) {
-          try {
-            await this.pc.addIceCandidate(new RTCIceCandidate(msg.payload as RTCIceCandidateInit));
-          } catch {
-            // ignore late ICE candidates after fallback
-          }
-        }
+        await this.onRemoteIceCandidate(msgSessionId, msg.payload as RTCIceCandidateInit);
         break;
       case 'ECDH_PUBKEY':
-        await this.onRemoteEcdhKey(msg.payload as JsonWebKey);
+        await this.onRemoteEcdhKey(msgSessionId, msg.payload as JsonWebKey);
         break;
       case 'RELAY_FALLBACK':
+        // Peer explicitly opted into cross-network encrypted relay
+        this.strictLanOnly = false;
         await this.activateRelayFallback(false);
         break;
       case 'ERROR':
         this.callbacks.onError?.(String(msg.message || '信令服务返回错误'));
+        break;
+      case 'PONG':
         break;
     }
   }
@@ -467,23 +561,85 @@ export class TransferClient {
     remotePeerName: string,
     initiator: boolean
   ): Promise<void> {
-    this.disconnectSession();
+    // Preserve any messages that raced slightly ahead for THIS exact sessionId!
+    const preservedOffer =
+      this.pendingRemoteOffer?.sessionId === sessionId ? this.pendingRemoteOffer.offer : null;
+    const preservedIce = this.pendingRemoteIce.filter((c) => c.sessionId === sessionId);
+    const preservedJwk =
+      this.pendingRemoteJwk?.sessionId === sessionId ? this.pendingRemoteJwk.jwk : null;
+
+    this.teardownSessionTransport(true);
     this.sessionId = sessionId;
     this.relayToken = relayToken;
     this.remotePeerId = remotePeerId;
     this.remotePeerName = remotePeerName;
+    this.serverRelayBytes = 0;
     this.channelMode = 'connecting';
-    this.callbacks.onSessionState?.({
-      connected: false,
-      peerName: remotePeerName,
-      channelMode: 'connecting',
-      sessionId
-    });
+    this.emitSessionState(false);
 
-    // Generate ECDH keypair upfront so relay fallback is end-to-end encrypted immediately
+    // 1. Create RTCPeerConnection SYNCHRONOUSLY before any awaits so early offers/ICE are never dropped!
+    if (typeof RTCPeerConnection !== 'undefined') {
+      const pc = new RTCPeerConnection({
+        iceServers: DOMESTIC_ICE_SERVERS
+      });
+      this.pc = pc;
+
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate) {
+          this.sendSignal({
+            type: 'ICE_CANDIDATE',
+            sessionId,
+            targetPeer: remotePeerId,
+            payload: ev.candidate.toJSON()
+          });
+        }
+      };
+
+      pc.ondatachannel = (ev) => {
+        this.bindDataChannel(ev.channel);
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        if (pc.iceConnectionState === 'failed') {
+          void this.handleLanConnectionFailure();
+        }
+      };
+
+      this.iceTimer = window.setTimeout(() => {
+        if (this.channelMode === 'connecting') {
+          void this.handleLanConnectionFailure();
+        }
+      }, ICE_TIMEOUT_MS);
+
+      if (initiator) {
+        const dc = pc.createDataChannel('liuxia-transfer', { ordered: true });
+        this.bindDataChannel(dc);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        this.sendSignal({
+          type: 'SDP_OFFER',
+          sessionId,
+          targetPeer: remotePeerId,
+          payload: offer
+        });
+      } else if (preservedOffer) {
+        await this.onRemoteSdpOffer(sessionId, preservedOffer);
+      }
+
+      if (preservedIce.length > 0) {
+        for (const item of preservedIce) {
+          await this.onRemoteIceCandidate(sessionId, item.candidate);
+        }
+      }
+    } else {
+      await this.handleLanConnectionFailure();
+    }
+
+    // 2. Prepare ECDH keypair in parallel for opt-in E2EE cross-network relay (never blocks WebRTC setup)
     if (typeof crypto !== 'undefined' && crypto.subtle) {
       try {
         const { keyPair, publicJwk } = await generateRelayKeyPair();
+        if (this.sessionId !== sessionId) return;
         this.ecdhKeyPair = keyPair;
         this.sendSignal({
           type: 'ECDH_PUBKEY',
@@ -491,84 +647,101 @@ export class TransferClient {
           targetPeer: remotePeerId,
           payload: publicJwk
         });
-        if (this.pendingRemoteJwk) {
-          const jwk = this.pendingRemoteJwk;
+        if (preservedJwk) {
+          await this.onRemoteEcdhKey(sessionId, preservedJwk);
+        } else if (this.pendingRemoteJwk?.sessionId === sessionId) {
+          const jwk = this.pendingRemoteJwk.jwk;
           this.pendingRemoteJwk = null;
-          await this.onRemoteEcdhKey(jwk);
+          await this.onRemoteEcdhKey(sessionId, jwk);
         }
       } catch {
         this.ecdhKeyPair = null;
       }
     }
+  }
 
-    if (typeof RTCPeerConnection === 'undefined') {
-      await this.activateRelayFallback(true);
+  private async handleLanConnectionFailure(): Promise<void> {
+    if (this.channelMode === 'lan_webrtc' || this.channelMode === 'relay_encrypted') return;
+    if (this.iceTimer !== null) {
+      window.clearTimeout(this.iceTimer);
+      this.iceTimer = null;
+    }
+
+    if (this.strictLanOnly) {
+      this.channelMode = 'lan_failed';
+      this.emitSessionState(false);
+      this.callbacks.onError?.(
+        '未能建立局域网点对点直连（请检查是否连接同一 Wi-Fi 或路由器是否开启了 AP 隔离）。已按你的设置严格阻止消耗服务器流量；若确实跨网，可点击开启「临时跨网加密转发」。'
+      );
       return;
     }
+    await this.activateRelayFallback(true);
+  }
 
-    const pc = new RTCPeerConnection({
-      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-    });
-    this.pc = pc;
-
-    pc.onicecandidate = (ev) => {
-      if (ev.candidate) {
-        this.sendSignal({
-          type: 'ICE_CANDIDATE',
-          sessionId,
-          targetPeer: remotePeerId,
-          payload: ev.candidate.toJSON()
-        });
-      }
-    };
-
-    pc.ondatachannel = (ev) => {
-      this.bindDataChannel(ev.channel);
-    };
-
-    pc.oniceconnectionstatechange = () => {
-      if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
-        void this.activateRelayFallback(true);
-      }
-    };
-
-    this.iceTimer = window.setTimeout(() => {
-      if (this.channelMode === 'connecting') {
-        void this.activateRelayFallback(true);
-      }
-    }, ICE_TIMEOUT_MS);
-
-    if (initiator) {
-      const dc = pc.createDataChannel('liuxia-transfer', { ordered: true });
-      this.bindDataChannel(dc);
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
+  private async onRemoteSdpOffer(sessionId: string, offer: RTCSessionDescriptionInit): Promise<void> {
+    if (!offer) return;
+    if (!this.pc || this.sessionId !== sessionId) {
+      this.pendingRemoteOffer = { sessionId, offer };
+      return;
+    }
+    try {
+      await this.pc.setRemoteDescription(new RTCSessionDescription(offer));
+      this.remoteDescReady = true;
+      await this.flushPendingIce(sessionId);
+      const answer = await this.pc.createAnswer();
+      await this.pc.setLocalDescription(answer);
       this.sendSignal({
-        type: 'SDP_OFFER',
-        sessionId,
-        targetPeer: remotePeerId,
-        payload: offer
+        type: 'SDP_ANSWER',
+        sessionId: this.sessionId,
+        targetPeer: this.remotePeerId,
+        payload: answer
       });
+    } catch {
+      await this.handleLanConnectionFailure();
     }
   }
 
-  private async onRemoteSdpOffer(offer: RTCSessionDescriptionInit): Promise<void> {
-    if (!this.pc || !offer) return;
-    await this.pc.setRemoteDescription(new RTCSessionDescription(offer));
-    const answer = await this.pc.createAnswer();
-    await this.pc.setLocalDescription(answer);
-    this.sendSignal({
-      type: 'SDP_ANSWER',
-      sessionId: this.sessionId,
-      targetPeer: this.remotePeerId,
-      payload: answer
-    });
+  private async onRemoteSdpAnswer(sessionId: string, answer: RTCSessionDescriptionInit): Promise<void> {
+    if (!this.pc || !answer || this.sessionId !== sessionId) return;
+    try {
+      await this.pc.setRemoteDescription(new RTCSessionDescription(answer));
+      this.remoteDescReady = true;
+      await this.flushPendingIce(sessionId);
+    } catch {
+      await this.handleLanConnectionFailure();
+    }
   }
 
-  private async onRemoteEcdhKey(remoteJwk: JsonWebKey): Promise<void> {
+  private async onRemoteIceCandidate(sessionId: string, candidate: RTCIceCandidateInit): Promise<void> {
+    if (!candidate) return;
+    if (!this.pc || this.sessionId !== sessionId || !this.remoteDescReady) {
+      this.pendingRemoteIce.push({ sessionId, candidate });
+      return;
+    }
+    try {
+      await this.pc.addIceCandidate(new RTCIceCandidate(candidate));
+    } catch {
+      // ignore late/duplicate ICE candidate
+    }
+  }
+
+  private async flushPendingIce(sessionId: string): Promise<void> {
+    if (!this.pc || !this.remoteDescReady) return;
+    const queued = this.pendingRemoteIce.filter((c) => c.sessionId === sessionId);
+    this.pendingRemoteIce = this.pendingRemoteIce.filter((c) => c.sessionId !== sessionId);
+    for (const item of queued) {
+      try {
+        await this.pc.addIceCandidate(new RTCIceCandidate(item.candidate));
+      } catch {
+        // ignore invalid candidate
+      }
+    }
+  }
+
+  private async onRemoteEcdhKey(sessionId: string, remoteJwk: JsonWebKey): Promise<void> {
     if (!remoteJwk) return;
-    if (!this.ecdhKeyPair) {
-      this.pendingRemoteJwk = remoteJwk;
+    if (!this.ecdhKeyPair || this.sessionId !== sessionId) {
+      this.pendingRemoteJwk = { sessionId, jwk: remoteJwk };
       return;
     }
     try {
@@ -583,12 +756,7 @@ export class TransferClient {
   private tryMarkRelayEncryptedReady(): void {
     if (this.relayOpen && this.relayAesKey && this.channelMode !== 'relay_encrypted') {
       this.channelMode = 'relay_encrypted';
-      this.callbacks.onSessionState?.({
-        connected: true,
-        peerName: this.remotePeerName,
-        channelMode: 'relay_encrypted',
-        sessionId: this.sessionId
-      });
+      this.emitSessionState(true);
     }
   }
 
@@ -621,12 +789,15 @@ export class TransferClient {
         this.iceTimer = null;
       }
       this.channelMode = 'lan_webrtc';
-      this.callbacks.onSessionState?.({
-        connected: true,
-        peerName: this.remotePeerName,
-        channelMode: 'lan_webrtc',
-        sessionId: this.sessionId
-      });
+      this.serverRelayBytes = 0;
+      this.emitSessionState(true);
+    };
+
+    dc.onclose = () => {
+      if (this.dc === dc && this.channelMode === 'lan_webrtc') {
+        this.channelMode = 'idle';
+        this.emitSessionState(false);
+      }
     };
 
     dc.onmessage = (ev) => {
@@ -691,6 +862,7 @@ export class TransferClient {
           });
       } else if (ev.data instanceof ArrayBuffer) {
         const rawBuf = new Uint8Array(ev.data);
+        this.serverRelayBytes += rawBuf.byteLength;
         this.rxQueue = this.rxQueue
           .then(async () => {
             if (!this.relayAesKey) throw new Error('加密密钥尚未就绪，拒绝明文分片');
@@ -708,12 +880,7 @@ export class TransferClient {
         this.relayWs = null;
         this.relayOpen = false;
         this.channelMode = 'idle';
-        this.callbacks.onSessionState?.({
-          connected: false,
-          peerName: '',
-          channelMode: 'idle',
-          sessionId: ''
-        });
+        this.emitSessionState(false);
       }
     };
   }
@@ -737,14 +904,12 @@ export class TransferClient {
       if (this.dc.bufferedAmount > HIGH_WATER_BYTES) {
         await new Promise<void>((resolve) => {
           const dc = this.dc!;
-          let timerId = 0;
           const finish = () => {
             dc.removeEventListener('bufferedamountlow', finish);
-            window.clearTimeout(timerId);
             resolve();
           };
-          dc.addEventListener('bufferedamountlow', finish);
-          timerId = window.setTimeout(finish, 50);
+          dc.addEventListener('bufferedamountlow', finish, { once: true });
+          window.setTimeout(finish, 40);
         });
       }
       this.dc.send(toArrayBuffer(frame));
@@ -755,9 +920,10 @@ export class TransferClient {
         throw new Error('端到端加密尚未完成握手，拒绝明文转发');
       }
       while (this.relayWs.bufferedAmount > HIGH_WATER_BYTES) {
-        await new Promise((r) => window.setTimeout(r, 15));
+        await new Promise((r) => window.setTimeout(r, 12));
       }
       const enc = await encryptRelayBinary(this.relayAesKey, frame, this.relayEncCounter++);
+      this.serverRelayBytes += enc.byteLength;
       this.relayWs.send(toArrayBuffer(enc));
     }
   }
@@ -885,6 +1051,7 @@ export class TransferClient {
         sha256: sha,
         verified: true
       });
+      this.emitSessionState(true);
     }
 
     this.pendingSendOffers.delete(transferId);
@@ -1018,7 +1185,6 @@ export class TransferClient {
       );
       if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof document !== 'undefined') {
         blobUrl = URL.createObjectURL(blob);
-        // Trigger native browser download after user explicitly confirmed saving and SHA-256 passed
         const a = document.createElement('a');
         a.href = blobUrl;
         a.download = finalName;
@@ -1033,7 +1199,6 @@ export class TransferClient {
     rx.writers.delete(fileId);
     rx.hashers.delete(fileId);
 
-    // Notify sender of verified/failed receipt so Android sender can safely handle post-send cleanup
     await this.sendAppControl({
       type: 'FILE_ACK',
       transferId,
@@ -1052,7 +1217,7 @@ export class TransferClient {
       status: verified ? 'done' : 'error',
       sha256: actualSha,
       verified,
-      error: verified ? undefined : 'SHA-256 完整性校验未通过，已自动丢弃损坏文件'
+      error: verified ? undefined : '文件完整性校验未通过，已自动丢弃损坏文件'
     });
 
     this.callbacks.onFileReceived?.({
@@ -1068,5 +1233,6 @@ export class TransferClient {
       blobUrl,
       receivedAt: Date.now()
     });
+    this.emitSessionState(true);
   }
 }

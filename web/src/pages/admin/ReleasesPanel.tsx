@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, type ReleaseInfo } from '../../api/client';
 import { formatBytes } from '../../protocol/filename';
+import { FileDropInput } from '../../components/FileDropInput';
 
 export function ReleasesPanel() {
   const [list, setList] = useState<ReleaseInfo[]>([]);
@@ -115,10 +116,14 @@ export function ReleasesPanel() {
               <label htmlFor="rel-models">白名单机型（逗号分隔，可留空）</label>
               <input id="rel-models" className="input" placeholder="例如：Xiaomi 15, Pixel 9 Pro" value={targetModels} onChange={(e) => setTargetModels(e.target.value)} />
             </div>
-            <div className="field">
-              <label htmlFor="rel-file">APK 文件</label>
-              <input id="rel-file" type="file" accept=".apk,application/vnd.android.package-archive" className="input" onChange={(e) => setFile(e.target.files?.[0] || null)} />
-            </div>
+            <FileDropInput
+              id="rel-file"
+              label="正式安装包（APK）"
+              hint="支持点击或拖拽已签名的正式版 .apk 文件"
+              accept=".apk,application/vnd.android.package-archive"
+              file={file}
+              onChange={setFile}
+            />
           </div>
 
           <div className="field">
