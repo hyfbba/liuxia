@@ -38,19 +38,16 @@ export function CrashesPanel() {
   });
   const [logs, setLogs] = useState<AuditLogInfo[]>([]);
 
-  // Filters
   const [severityFilter, setSeverityFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [fpFilter, setFpFilter] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Selected crash detail inspector
   const [selectedCrash, setSelectedCrash] = useState<CrashReportInfo | null>(null);
   const [editStatus, setEditStatus] = useState('open');
   const [editNote, setEditNote] = useState('');
   const [actionTip, setActionTip] = useState('');
 
-  // Live instant raw log analyzer tab
   const [rawLogFile, setRawLogFile] = useState<File | null>(null);
   const [rawLogInput, setRawLogInput] = useState('');
   const [rawNoteInput, setRawNoteInput] = useState('');
@@ -166,11 +163,11 @@ export function CrashesPanel() {
 
   return (
     <div style={{ display: 'grid', gap: 20 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: 12 }}>
         <div>
-          <h1 style={{ fontSize: 24 }}>智能日志解析中心与审计</h1>
+          <h1 style={{ fontSize: 22 }}>智能日志解析与审计</h1>
           <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-            自动识别崩溃根因、高亮定位业务代码行、按指纹聚类相同问题，并支持在线粘贴原始日志即时解析
+            自动识别崩溃根因、高亮定位业务代码行、按指纹聚类相同问题，支持粘贴原始日志即时解析
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -178,7 +175,7 @@ export function CrashesPanel() {
             导出 JSON
           </button>
           <button type="button" className="btn btn-outline btn-sm" onClick={() => void handlePruneResolved()}>
-            清理已解决记录
+            清理已解决
           </button>
           <button type="button" className="btn btn-primary btn-sm" onClick={loadData}>
             刷新日志
@@ -187,60 +184,60 @@ export function CrashesPanel() {
       </div>
 
       {actionTip && (
-        <div className="badge badge-success" style={{ padding: '8px 14px', justifySelf: 'start' }}>
+        <div className="badge badge-success" style={{ padding: '7px 12px', justifySelf: 'start' }}>
           {actionTip}
         </div>
       )}
 
-      {/* Diagnostic KPI Strip */}
-      <div className="metric-grid">
-        <div className="metric-card">
-          <div className="metric-label">累计诊断上报</div>
-          <div className="metric-value">{summary.totalCount}</div>
+      {/* Balanced 4-Column Architectural Hairline Strip */}
+      <div className="metric-strip" role="region" aria-label="诊断指标摘要">
+        <div className="metric-cell">
+          <div className="metric-cell-head"><span>累计诊断上报</span></div>
+          <div className="metric-cell-value">{summary.totalCount}</div>
+          <div className="metric-cell-sub">已修复关闭 {summary.resolvedCount}</div>
         </div>
-        <div className="metric-card">
-          <div className="metric-label">待处理问题</div>
-          <div className="metric-value" style={{ color: summary.openCount > 0 ? 'var(--danger)' : 'var(--success)' }}>
+        <div className="metric-cell">
+          <div className="metric-cell-head">
+            <span>待处理问题</span>
+            {summary.openCount > 0 && <span className="status-dot" style={{ color: 'var(--danger)' }} />}
+          </div>
+          <div className="metric-cell-value" style={{ color: summary.openCount > 0 ? 'var(--danger)' : undefined }}>
             {summary.openCount}
           </div>
+          <div className="metric-cell-sub">包含排查中工单</div>
         </div>
-        <div className="metric-card">
-          <div className="metric-label">致命闪退记录</div>
-          <div className="metric-value" style={{ color: 'var(--danger)' }}>
+        <div className="metric-cell">
+          <div className="metric-cell-head"><span>致命闪退记录</span></div>
+          <div className="metric-cell-value" style={{ color: summary.fatalCount > 0 ? 'var(--danger)' : undefined }}>
             {summary.fatalCount}
           </div>
+          <div className="metric-cell-sub">自动抓取崩溃现场</div>
         </div>
-        <div className="metric-card">
-          <div className="metric-label">聚类独立问题数</div>
-          <div className="metric-value" style={{ color: 'var(--accent)' }}>
-            {summary.uniqueGroups}
-          </div>
-        </div>
-        <div className="metric-card">
-          <div className="metric-label">已修复关闭</div>
-          <div className="metric-value" style={{ color: 'var(--success)' }}>
-            {summary.resolvedCount}
-          </div>
+        <div className="metric-cell">
+          <div className="metric-cell-head"><span>聚合独立问题</span></div>
+          <div className="metric-cell-value">{summary.uniqueGroups}</div>
+          <div className="metric-cell-sub">按异常指纹自动归并</div>
         </div>
       </div>
 
-      {/* Accessible Tab Bar */}
-      <div role="tablist" aria-label="诊断中心视图切换" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+      {/* Architectural Underline Tabs */}
+      <div role="tablist" aria-label="诊断中心视图切换" className="underline-tabs">
         {[
-          { id: 'groups' as DiagTab, label: `问题指纹聚合（${groups.length}）` },
-          { id: 'list' as DiagTab, label: `全部日志与解析详情（${crashes.length}）` },
-          { id: 'analyzer' as DiagTab, label: '在线粘贴日志即时解析器' },
-          { id: 'audit' as DiagTab, label: `后台操作审计（${logs.length}）` }
+          { id: 'groups' as DiagTab, label: '问题指纹聚合', count: groups.length },
+          { id: 'list' as DiagTab, label: '全部日志明细', count: crashes.length },
+          { id: 'analyzer' as DiagTab, label: '在线粘贴日志解析', count: null },
+          { id: 'audit' as DiagTab, label: '后台操作审计', count: logs.length }
         ].map((item) => (
           <button
             key={item.id}
             type="button"
             role="tab"
             aria-selected={tab === item.id}
-            className={`btn btn-sm ${tab === item.id ? 'btn-primary' : 'btn-secondary'}`}
+            className="underline-tab"
             onClick={() => setTab(item.id)}
           >
-            {item.label}
+            <span>{item.label}</span>
+            {item.count !== null && <span className="tab-count">{item.count}</span>}
           </button>
         ))}
       </div>
@@ -252,26 +249,26 @@ export function CrashesPanel() {
             const sev = SEVERITY_BADGE[g.severity] || SEVERITY_BADGE.error;
             return (
               <div key={g.fingerprint} className="panel" style={{ display: 'grid', gap: 10 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
-                  <div style={{ display: 'grid', gap: 5, flex: 1, minInlineSize: 240 }}>
-                    <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 14, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'grid', gap: 6, flex: 1, minInlineSize: 240 }}>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                       <span className={`badge ${sev.cls}`}>{sev.label}</span>
-                      <span className="badge badge-accent">{g.category}</span>
+                      <span className="badge">{g.category}</span>
                       <span className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                        指纹 #{g.fingerprint}
+                        #{g.fingerprint}
                       </span>
                     </div>
-                    <div style={{ fontSize: 16, fontWeight: 600 }}>{g.diagnosisSummary}</div>
-                    <div className="mono" style={{ fontSize: 12.5, color: 'var(--accent)' }}>
-                      定位代码：{g.rootCauseFrame}
+                    <div style={{ fontSize: 15.5, fontWeight: 600 }}>{g.diagnosisSummary}</div>
+                    <div className="mono" style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                      定位：{g.rootCauseFrame}
                     </div>
-                    <div style={{ fontSize: 13, color: 'var(--ink-secondary)' }}>建议修复：{g.suggestedFix}</div>
+                    <div style={{ fontSize: 13, color: 'var(--ink-secondary)' }}>建议：{g.suggestedFix}</div>
                   </div>
 
                   <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 8 }}>
-                    <div style={{ fontSize: 13, color: 'var(--ink-secondary)' }}>
-                      累计 <strong style={{ color: 'var(--danger)' }}>{g.count}</strong> 次（待处理 {g.openCount}）· 影响{' '}
-                      <strong>{g.affectedModels}</strong> 款机型 · v{g.latestVersion}
+                    <div className="tabular" style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+                      累计 <strong style={{ color: 'var(--ink-primary)' }}>{g.count}</strong> 次（待处理 {g.openCount}）·{' '}
+                      {g.affectedModels} 款机型 · v{g.latestVersion}
                     </div>
                     <div style={{ display: 'flex', gap: 8 }}>
                       <button
@@ -282,7 +279,7 @@ export function CrashesPanel() {
                           setTab('list');
                         }}
                       >
-                        查看日志明细
+                        查看明细
                       </button>
                       {g.openCount > 0 && (
                         <button
@@ -300,20 +297,20 @@ export function CrashesPanel() {
             );
           })}
           {groups.length === 0 && (
-            <div className="panel" style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 36 }}>
-              当前暂无客户端异常上报。手机端在「我的 → 上传诊断日志」提交后，这里会自动聚类并给出中文根因分析。
+            <div className="panel" style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 36, fontSize: 13.5 }}>
+              当前暂无客户端异常上报。手机端在「我的 → 上传诊断日志」提交后，将自动聚类并生成中文根因定位。
             </div>
           )}
         </section>
       )}
 
-      {/* TAB 2: All Logs + Rich Root-Cause Inspector */}
+      {/* TAB 2: All Logs + Root-Cause Inspector */}
       {tab === 'list' && (
         <div style={{ display: 'grid', gap: 16 }}>
-          <div className="panel" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+          <div className="panel" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', padding: '14px 16px' }}>
             <select
-              className="input"
-              style={{ maxInlineSize: 150 }}
+              className="select"
+              style={{ maxInlineSize: 148 }}
               value={severityFilter}
               onChange={(e) => setSeverityFilter(e.target.value)}
               aria-label="按级别筛选"
@@ -325,8 +322,8 @@ export function CrashesPanel() {
               <option value="info">用户反馈</option>
             </select>
             <select
-              className="input"
-              style={{ maxInlineSize: 150 }}
+              className="select"
+              style={{ maxInlineSize: 148 }}
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
               aria-label="按状态筛选"
@@ -350,7 +347,7 @@ export function CrashesPanel() {
             />
             {fpFilter && (
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => setFpFilter('')}>
-                清除指纹 #{fpFilter}
+                清除 #{fpFilter}
               </button>
             )}
             <button type="button" className="btn btn-primary btn-sm" onClick={loadData}>
@@ -378,7 +375,7 @@ export function CrashesPanel() {
                     <tr
                       key={c.id}
                       style={{
-                        background: selectedCrash?.id === c.id ? 'var(--accent-tint)' : undefined,
+                        background: selectedCrash?.id === c.id ? 'var(--surface-console)' : undefined,
                         cursor: 'pointer'
                       }}
                       onClick={() => openCrashDetail(c)}
@@ -416,7 +413,7 @@ export function CrashesPanel() {
                             openCrashDetail(c);
                           }}
                         >
-                          解析详情
+                          查看解析
                         </button>
                       </td>
                     </tr>
@@ -433,16 +430,15 @@ export function CrashesPanel() {
             </table>
           </div>
 
-          {/* Rich Selected Log Diagnostic Inspector */}
           {selectedCrash && (
-            <section className="panel" style={{ display: 'grid', gap: 16, borderColor: 'var(--accent)' }}>
+            <section className="panel" style={{ display: 'grid', gap: 16, borderColor: 'var(--ink-primary)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
                 <div>
-                  <h2 style={{ fontSize: 18 }}>
-                    诊断工单 #{selectedCrash.id} · {selectedCrash.category}
+                  <h2 style={{ fontSize: 17 }}>
+                    工单 #{selectedCrash.id} · {selectedCrash.category}
                   </h2>
                   <div className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)', marginBlockStart: 3 }}>
-                    指纹 #{selectedCrash.fingerprint} · {selectedCrash.deviceBrand} {selectedCrash.deviceModel} · Android API{' '}
+                    指纹 #{selectedCrash.fingerprint} · {selectedCrash.deviceBrand} {selectedCrash.deviceModel} · API{' '}
                     {selectedCrash.androidSdk} · v{selectedCrash.appVersion}
                   </div>
                 </div>
@@ -470,26 +466,16 @@ export function CrashesPanel() {
                 </div>
               </div>
 
-              {/* Parsed Diagnosis Card */}
-              <div
-                style={{
-                  padding: 16,
-                  borderRadius: 16,
-                  background: 'var(--accent-tint)',
-                  border: '1px solid rgba(0, 122, 255, 0.2)',
-                  display: 'grid',
-                  gap: 8
-                }}
-              >
-                <div style={{ fontWeight: 700, color: 'var(--accent)', fontSize: 14.5 }}>
-                  智能根因结论：{selectedCrash.diagnosisSummary}
+              <div className="diagnosis-callout">
+                <div style={{ fontWeight: 600, color: 'var(--ink-primary)', fontSize: 14.5 }}>
+                  根因结论：{selectedCrash.diagnosisSummary}
                 </div>
-                <div style={{ fontSize: 13.5, color: 'var(--ink-primary)' }}>
-                  <strong>修复建议：</strong>
+                <div style={{ fontSize: 13.5, color: 'var(--ink-secondary)' }}>
+                  <strong style={{ color: 'var(--ink-primary)' }}>修复建议：</strong>
                   {selectedCrash.suggestedFix}
                 </div>
                 <div className="mono" style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-                  <strong>关键代码帧：</strong>
+                  <strong style={{ color: 'var(--ink-primary)' }}>定位代码：</strong>
                   {selectedCrash.rootCauseFrame}
                 </div>
                 {selectedCrash.userNote && (
@@ -500,34 +486,12 @@ export function CrashesPanel() {
                 )}
               </div>
 
-              {/* Highlighted Stack Frames */}
               {selectedCrash.highlightedFrames && selectedCrash.highlightedFrames.length > 0 && (
                 <div style={{ display: 'grid', gap: 6 }}>
-                  <div style={{ fontSize: 13.5, fontWeight: 600 }}>关键调用栈（已高亮 com.liuxia.* 业务代码行）</div>
-                  <div
-                    className="mono"
-                    style={{
-                      padding: 12,
-                      borderRadius: 14,
-                      background: '#0f172a',
-                      color: '#cbd5e1',
-                      fontSize: 12,
-                      display: 'grid',
-                      gap: 4,
-                      overflowX: 'auto'
-                    }}
-                  >
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>关键调用栈（已高亮 com.liuxia.* 业务代码行）</div>
+                  <div className="stack-terminal mono">
                     {selectedCrash.highlightedFrames.map((f, i) => (
-                      <div
-                        key={i}
-                        style={{
-                          color: f.isAppFrame ? '#60a5fa' : '#94a3b8',
-                          fontWeight: f.isAppFrame ? 600 : 400,
-                          background: f.isAppFrame ? 'rgba(59, 130, 246, 0.14)' : 'transparent',
-                          padding: f.isAppFrame ? '2px 6px' : '1px 6px',
-                          borderRadius: 6
-                        }}
-                      >
+                      <div key={i} className={f.isAppFrame ? 'stack-frame-app' : undefined}>
                         {f.raw}
                       </div>
                     ))}
@@ -535,9 +499,8 @@ export function CrashesPanel() {
                 </div>
               )}
 
-              {/* Full Raw Scrubbed Stack/Breadcrumbs */}
               <details>
-                <summary style={{ cursor: 'pointer', fontSize: 13.5, fontWeight: 600 }}>
+                <summary style={{ cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>
                   展开完整脱敏日志与运行轨迹（{selectedCrash.stackTrace.length} 字符）
                 </summary>
                 <pre
@@ -545,24 +508,23 @@ export function CrashesPanel() {
                   style={{
                     marginBlockStart: 10,
                     padding: 14,
-                    borderRadius: 14,
-                    background: 'var(--surface-tile)',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'var(--surface-console)',
                     border: '1px solid var(--border-hairline)',
                     fontSize: 12,
                     overflowX: 'auto',
                     whiteSpace: 'pre-wrap',
-                    maxBlockSize: 320
+                    maxBlockSize: 300
                   }}
                 >
                   {selectedCrash.stackTrace || '（无堆栈内容）'}
                 </pre>
               </details>
 
-              {/* Status Workflow & Admin Note */}
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
                 <select
-                  className="input"
-                  style={{ maxInlineSize: 160 }}
+                  className="select"
+                  style={{ maxInlineSize: 150 }}
                   value={editStatus}
                   onChange={(e) => setEditStatus(e.target.value)}
                 >
@@ -591,9 +553,9 @@ export function CrashesPanel() {
       {tab === 'analyzer' && (
         <section className="panel" style={{ display: 'grid', gap: 16 }}>
           <div>
-            <h2 style={{ fontSize: 18 }}>在线原始日志智能解析器</h2>
+            <h2 style={{ fontSize: 16 }}>在线原始日志智能解析器</h2>
             <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-              直接拖入手机导出的 .txt/.log 日志文件或粘贴任意 Android / WebRTC / Media3 异常堆栈，秒出中文根因定位与修复建议
+              拖入 .txt/.log 日志文件或粘贴 Android / WebRTC / Media3 堆栈，实时返回中文根因定位与修复建议
             </p>
           </div>
 
@@ -638,48 +600,28 @@ export function CrashesPanel() {
           </div>
 
           {liveAnalysis && (
-            <div
-              style={{
-                padding: 18,
-                borderRadius: 16,
-                background: 'var(--accent-tint)',
-                border: '1px solid rgba(0, 122, 255, 0.22)',
-                display: 'grid',
-                gap: 10
-              }}
-            >
+            <div className="diagnosis-callout" style={{ gap: 10 }}>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                 <span className={`badge ${(SEVERITY_BADGE[liveAnalysis.severity] || SEVERITY_BADGE.error).cls}`}>
                   {(SEVERITY_BADGE[liveAnalysis.severity] || SEVERITY_BADGE.error).label}
                 </span>
-                <span className="badge badge-accent">{liveAnalysis.category}</span>
-                <span className="mono" style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-                  异常类：{liveAnalysis.exceptionClass} · 指纹 #{liveAnalysis.fingerprint}
+                <span className="badge">{liveAnalysis.category}</span>
+                <span className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+                  {liveAnalysis.exceptionClass} · #{liveAnalysis.fingerprint}
                 </span>
               </div>
-              <div style={{ fontSize: 15, fontWeight: 700 }}>{liveAnalysis.diagnosisSummary}</div>
-              <div className="mono" style={{ fontSize: 12.5, color: 'var(--accent)' }}>
-                精准定位：{liveAnalysis.rootCauseFrame}
+              <div style={{ fontSize: 15, fontWeight: 600 }}>{liveAnalysis.diagnosisSummary}</div>
+              <div className="mono" style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+                定位代码：{liveAnalysis.rootCauseFrame}
               </div>
-              <div style={{ fontSize: 13.5 }}>
-                <strong>修复建议：</strong>
+              <div style={{ fontSize: 13.5, color: 'var(--ink-secondary)' }}>
+                <strong style={{ color: 'var(--ink-primary)' }}>修复建议：</strong>
                 {liveAnalysis.suggestedFix}
               </div>
               {liveAnalysis.highlightedFrames.length > 0 && (
-                <div
-                  className="mono"
-                  style={{
-                    padding: 12,
-                    borderRadius: 12,
-                    background: '#0f172a',
-                    color: '#cbd5e1',
-                    fontSize: 12,
-                    display: 'grid',
-                    gap: 4
-                  }}
-                >
+                <div className="stack-terminal mono">
                   {liveAnalysis.highlightedFrames.map((f, i) => (
-                    <div key={i} style={{ color: f.isAppFrame ? '#60a5fa' : '#94a3b8', fontWeight: f.isAppFrame ? 600 : 400 }}>
+                    <div key={i} className={f.isAppFrame ? 'stack-frame-app' : undefined}>
                       {f.raw}
                     </div>
                   ))}
@@ -692,45 +634,43 @@ export function CrashesPanel() {
 
       {/* TAB 4: Admin Audit Logs */}
       {tab === 'audit' && (
-        <section style={{ display: 'grid', gap: 12 }}>
-          <div tabIndex={0} role="region" aria-label="后台审计日志表" className="table-wrapper">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>时间</th>
-                  <th>管理员</th>
-                  <th>操作项</th>
-                  <th>目标</th>
-                  <th>来源地址</th>
+        <div tabIndex={0} role="region" aria-label="后台审计日志表" className="table-wrapper">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>管理员</th>
+                <th>操作项</th>
+                <th>目标</th>
+                <th>来源地址</th>
+              </tr>
+            </thead>
+            <tbody>
+              {logs.map((l) => (
+                <tr key={l.id}>
+                  <th className="mono" style={{ fontSize: 12 }}>
+                    {l.createdAt.replace('T', ' ').slice(0, 19)}
+                  </th>
+                  <td data-label="管理员">{l.adminUser}</td>
+                  <td data-label="操作项" className="mono">
+                    {l.action}
+                  </td>
+                  <td data-label="目标">{l.target}</td>
+                  <td data-label="来源地址" className="mono">
+                    {l.ip}
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
-                {logs.map((l) => (
-                  <tr key={l.id}>
-                    <th className="mono" style={{ fontSize: 12 }}>
-                      {l.createdAt.replace('T', ' ').slice(0, 19)}
-                    </th>
-                    <td data-label="管理员">{l.adminUser}</td>
-                    <td data-label="操作项" className="mono">
-                      {l.action}
-                    </td>
-                    <td data-label="目标">{l.target}</td>
-                    <td data-label="来源地址" className="mono">
-                      {l.ip}
-                    </td>
-                  </tr>
-                ))}
-                {logs.length === 0 && (
-                  <tr>
-                    <td colSpan={5} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 24 }}>
-                      暂无审计日志
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </section>
+              ))}
+              {logs.length === 0 && (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 24 }}>
+                    暂无审计日志
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       )}
     </div>
   );

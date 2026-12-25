@@ -1,64 +1,79 @@
 :root {
-  /* Crisp Porcelain + Sapphire-Azure + Emerald Flagship Palette (Unified with TG × iOS 26 App) */
-  --surface-page: #f4f7fb;
+  color-scheme: light;
+
+  /* Architectural Monochrome & Precision Graphite Palette
+     Inspired by Vercel Geist, Linear, Braun & Anthropic frontend-design anti-slop craft */
+  --surface-page: #ffffff;
+  --surface-console: #fafafa;
   --surface-primary: #ffffff;
-  --surface-secondary: #eaf0f7;
+  --surface-secondary: #fafafa;
   --surface-elevated: #ffffff;
-  --surface-subtle: #dfe8f3;
-  --surface-tile: #f6f9fd;
-  --surface-tile-hover: #ebf2fa;
-  --surface-obsidian: #0f172a;
-  --surface-obsidian-soft: #172133;
+  --surface-subtle: #f4f4f5;
+  --surface-tile: #fafafa;
+  --surface-tile-hover: #f4f4f5;
+  --surface-obsidian: #0a0a0b;
+  --surface-obsidian-soft: #141417;
+  --surface-obsidian-elevated: #18181b;
 
-  /* Ink Hierarchy */
-  --ink-primary: #0f172a;
-  --ink-secondary: #4e5f78;
-  --ink-tertiary: #7f90a8;
-  --ink-inverse: #f8fafc;
-  --ink-inverse-muted: rgba(248, 250, 252, 0.68);
+  /* Ink Hierarchy (WCAG AA >= 4.6:1 verified) */
+  --ink-primary: #0a0a0a;
+  --ink-secondary: #52525b;
+  --ink-tertiary: #71717a;
+  --ink-inverse: #fafafa;
+  --ink-inverse-muted: rgba(250, 250, 250, 0.64);
 
-  /* Signature Sapphire-Azure & Mint-Emerald Accents */
-  --accent: #007aff;
-  --accent-hover: #0062d1;
-  --accent-tint: rgba(0, 122, 255, 0.1);
-  --sage-glass: rgba(0, 122, 255, 0.1);
-  --sage-border: rgba(0, 122, 255, 0.22);
-  --ember: #6366f1;
-  --ember-tint: rgba(99, 102, 241, 0.11);
+  /* Architectural Primary Accent = Crisp Obsidian Ink (zero AI-SaaS blue) */
+  --accent: #111111;
+  --accent-hover: #27272a;
+  --accent-tint: #f4f4f5;
+  --sage-glass: rgba(17, 17, 17, 0.05);
+  --sage-border: rgba(17, 17, 17, 0.14);
+  --ember: #3f3f46;
+  --ember-tint: #f4f4f5;
 
-  /* Semantic Status Colors */
-  --success: #0d9668;
-  --success-tint: rgba(16, 185, 129, 0.12);
-  --warning: #c27803;
-  --warning-tint: rgba(245, 158, 11, 0.12);
-  --danger: #dc2626;
-  --danger-tint: rgba(239, 68, 68, 0.1);
+  /* Restrained Semantic Signals (used for small indicators & status text, never loud blobs) */
+  --success: #15803d;
+  --success-tint: #f0fdf4;
+  --success-border: #bbf7d0;
+  --warning: #b45309;
+  --warning-tint: #fffbeb;
+  --warning-border: #fde68a;
+  --danger: #b91c1c;
+  --danger-tint: #fef2f2;
+  --danger-border: #fecaca;
 
-  /* Crisp Cool Hairline Borders & Layered Shadows */
-  --border-hairline: #e2eaf3;
-  --border-strong: rgba(15, 23, 42, 0.18);
-  --border-ink: #0f172a;
-  --shadow-soft: 0 2px 12px rgba(15, 23, 42, 0.04);
-  --shadow-card: 0 12px 36px rgba(15, 23, 42, 0.065);
-  --shadow-hover: 0 18px 48px rgba(0, 122, 255, 0.1);
-  --shadow-modal: 0 28px 72px rgba(15, 23, 42, 0.24);
+  /* 1px Structural Hairlines & Subtle Physical Elevation */
+  --border-hairline: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --border-ink: #18181b;
+  --shadow-hairline: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 12px rgba(0, 0, 0, 0.025);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.05), 0 12px 32px rgba(0, 0, 0, 0.045);
+  --shadow-hover: 0 2px 6px rgba(0, 0, 0, 0.06), 0 16px 36px rgba(0, 0, 0, 0.06);
+  --shadow-modal: 0 0 0 1px rgba(0, 0, 0, 0.06), 0 24px 64px rgba(0, 0, 0, 0.2);
 
-  /* Geometry & TG-Grade Fluid Spring Motion Curves */
-  --radius-sm: 10px;
-  --radius-md: 16px;
-  --radius-lg: 22px;
-  --radius-xl: 28px;
+  /* Crisp Engineered Radii Hierarchy */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
   --radius-pill: 999px;
-  --nav-height: 64px;
-  --target-size: 36px;
-  --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
-  --ease-spring: cubic-bezier(0.22, 1.18, 0.36, 1);
 
-  /* Humanist Editorial Chinese Font Stack (zero external CDN dependency) */
-  --font-display: "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Hiragino Sans GB", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-sans: "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --nav-height: 60px;
+  --target-size: 36px;
+
+  /* Emil Kowalski Precision Easing Curves */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-expo: var(--ease-out);
+  --ease-fluid: var(--ease-out);
+
+  /* Crisp Humanist Chinese Sans + Precision Tabular Mono */
+  --font-display: "PingFang SC", "MiSans", "HarmonyOS Sans SC", "Hiragino Sans GB", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: "PingFang SC", "MiSans", "HarmonyOS Sans SC", "Microsoft YaHei UI", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
 }
 
 @media (pointer: coarse) {
@@ -94,7 +109,7 @@ body {
   margin: 0;
   background: var(--surface-page);
   color: var(--ink-primary);
-  line-height: 1.65;
+  line-height: 1.62;
   overflow-wrap: break-word;
   overflow-x: clip;
 }
@@ -105,8 +120,8 @@ h3,
 h4 {
   margin: 0;
   font-family: var(--font-display);
-  font-weight: 500;
-  letter-spacing: -0.025em;
+  font-weight: 600;
+  letter-spacing: -0.028em;
   text-wrap: balance;
 }
 
@@ -119,6 +134,12 @@ a {
   color: inherit;
   text-decoration: none;
   overflow-wrap: anywhere;
+}
+
+code,
+.mono,
+.tabular {
+  font-variant-numeric: tabular-nums;
 }
 
 code,
@@ -145,7 +166,6 @@ textarea {
   min-block-size: var(--target-size);
 }
 
-/* Remove abrupt tap highlight / mouse-click boxes; keep refined keyboard-only focus ring */
 button,
 a,
 [role="button"],
@@ -158,7 +178,7 @@ a,
 }
 
 :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
-  outline: 2px solid rgba(17, 17, 17, 0.45);
+  outline: 2px solid var(--ink-primary);
   outline-offset: 2px;
 }
 
@@ -168,7 +188,6 @@ input[type="range"] {
   cursor: pointer;
 }
 
-/* Canonical accessible visually-hidden utility (keeps native file inputs in a11y tree) */
 .visually-hidden {
   position: absolute;
   clip-path: inset(50%);
@@ -181,46 +200,47 @@ input[type="range"] {
   white-space: nowrap;
 }
 
-/* Native accessible switch (with styled fallback for browsers without native switch) */
+/* Native accessible switch with crisp engineered monochrome states */
 input[type="checkbox"][switch] {
   appearance: none;
   -webkit-appearance: none;
   position: relative;
-  inline-size: 44px;
-  block-size: 26px;
-  min-inline-size: 44px;
-  min-block-size: 26px;
+  inline-size: 42px;
+  block-size: 24px;
+  min-inline-size: 42px;
+  min-block-size: 24px;
   border-radius: var(--radius-pill);
-  background: #d7d1c9;
-  border: none;
+  background: #d4d4d8;
+  border: 1px solid rgba(0, 0, 0, 0.08);
   margin: 0;
   cursor: pointer;
-  transition: background-color 200ms ease;
+  transition: background-color 180ms ease, border-color 180ms ease;
   flex-shrink: 0;
 }
 
 input[type="checkbox"][switch]::before {
   content: "";
   position: absolute;
-  inset-block-start: 3px;
-  inset-inline-start: 3px;
-  inline-size: 20px;
-  block-size: 20px;
+  inset-block-start: 2px;
+  inset-inline-start: 2px;
+  inline-size: 18px;
+  block-size: 18px;
   border-radius: 50%;
   background: #ffffff;
-  box-shadow: 0 1px 4px rgba(17, 17, 17, 0.22);
-  transition: transform 220ms var(--ease-fluid);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+  transition: transform 200ms var(--ease-out);
 }
 
 input[type="checkbox"][switch]:checked {
   background: var(--ink-primary);
+  border-color: var(--ink-primary);
 }
 
 input[type="checkbox"][switch]:checked::before {
   transform: translateX(18px);
 }
 
-/* Native top-layer modal dialog with @starting-style entry/exit per Modern Web Guidance */
+/* Native top-layer modal dialog: starts from scale(0.96), never scale(0) */
 dialog {
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-lg);
@@ -228,25 +248,25 @@ dialog {
   background: var(--surface-elevated);
   color: var(--ink-primary);
   box-shadow: var(--shadow-modal);
-  max-inline-size: min(540px, calc(100dvw - 32px));
+  max-inline-size: min(560px, calc(100dvw - 32px));
   inline-size: 100%;
   max-block-size: calc(100dvh - 48px);
   opacity: 0;
   transition-property: opacity, transform, display, overlay;
-  transition-duration: 0.26s;
-  transition-timing-function: var(--ease-expo);
+  transition-duration: 0.24s;
+  transition-timing-function: var(--ease-drawer);
   transition-behavior: allow-discrete;
 }
 
 @media (prefers-reduced-motion: no-preference) {
   dialog {
-    transform: translateY(10px) scale(0.97);
+    transform: translateY(8px) scale(0.96);
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   dialog {
-    transition-duration: 0.1s;
+    transition-duration: 0.12s;
   }
 }
 
@@ -267,7 +287,7 @@ dialog[open] {
 
   @starting-style {
     dialog[open] {
-      transform: translateY(10px) scale(0.97);
+      transform: translateY(8px) scale(0.96);
     }
   }
 }
@@ -277,24 +297,47 @@ dialog:modal {
 }
 
 dialog::backdrop {
-  background-color: rgba(17, 17, 17, 0);
+  background-color: rgba(9, 9, 11, 0);
   backdrop-filter: blur(0px);
   overflow: hidden;
   overscroll-behavior: contain;
   transition-property: background-color, backdrop-filter, display, overlay;
-  transition-duration: 0.26s;
+  transition-duration: 0.24s;
   transition-timing-function: ease-out;
   transition-behavior: allow-discrete;
 }
 
 dialog[open]::backdrop {
-  background-color: rgba(17, 17, 17, 0.42);
-  backdrop-filter: blur(8px);
+  background-color: rgba(9, 9, 11, 0.44);
+  backdrop-filter: blur(6px);
 }
 
 @starting-style {
   dialog[open]::backdrop {
-    background-color: rgba(17, 17, 17, 0);
+    background-color: rgba(9, 9, 11, 0);
     backdrop-filter: blur(0px);
+  }
+}
+
+@media (forced-colors: active) {
+  :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid Highlight;
+  }
+
+  input[type="checkbox"][switch] {
+    border: 1px solid ButtonText;
+    background: Canvas;
+  }
+
+  input[type="checkbox"][switch]::before {
+    background: ButtonText;
+  }
+
+  input[type="checkbox"][switch]:checked {
+    background: Highlight;
+  }
+
+  dialog {
+    border: 2px solid CanvasText;
   }
 }

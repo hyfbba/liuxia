@@ -93,11 +93,11 @@ export function AnnouncementsPanel() {
               <label htmlFor="ann-level">紧急等级</label>
               <select
                 id="ann-level"
-                className="input"
+                className="select"
                 value={level}
                 onChange={(e) => setLevel(e.target.value as 'info' | 'warning' | 'urgent')}
               >
-                <option value="info">常规通知（蓝）</option>
+                <option value="info">常规通知（中性）</option>
                 <option value="warning">重要提醒（琥珀）</option>
                 <option value="urgent">紧急维护（红）</option>
               </select>

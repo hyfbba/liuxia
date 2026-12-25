@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useScrolledHeader } from '../hooks/useScrollReveal';
-import { IconArrowRight, IconClose, IconDownload, IconMenu, IconTransfer } from './Icons';
+import { IconClose, IconDownload, IconMenu, IconTransfer } from './Icons';
 
 export type RoutePath = '/' | '/transfer' | '/admin';
 
@@ -20,13 +20,14 @@ interface NavEntry {
 const PUBLIC_NAV_ITEMS: NavEntry[] = [
   { key: 'home', label: '产品概览', path: '/' },
   { key: 'capabilities', label: '核心能力', path: '/', hash: 'capabilities' },
+  { key: 'playground', label: '在线工具', path: '/', hash: 'playground' },
   { key: 'workflow', label: '使用流程', path: '/', hash: 'workflow' },
   { key: 'transfer', label: '网页互传', path: '/transfer' }
 ];
 
 export function Navbar({ currentPath, onNavigate, onDownload }: NavbarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
-  const scrolled = useScrolledHeader(14);
+  const scrolled = useScrolledHeader(10);
 
   const go = (path: RoutePath, hash?: string) => {
     setMobileOpen(false);
@@ -35,17 +36,28 @@ export function Navbar({ currentPath, onNavigate, onDownload }: NavbarProps) {
 
   if (currentPath === '/admin') {
     return (
-      <header className="site-header" data-scrolled="true">
-        <div className="container header-inner">
+      <header className="admin-header">
+        <div className="admin-header-brand">
           <div className="brand-mark">
             <span className="brand-emblem">
-              <IconTransfer size={15} />
+              <IconTransfer size={14} />
             </span>
             <span>流匣控制台</span>
           </div>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={() => go('/')}>
-            返回官网首页
-          </button>
+        </div>
+        <div className="admin-header-bar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+            <span className="status-dot status-dot-live" />
+            <span>运行正常 · 服务端用户文件零落盘</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => go('/transfer')}>
+              网页互传
+            </button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => go('/')}>
+              返回官网
+            </button>
+          </div>
         </div>
       </header>
     );
@@ -63,7 +75,7 @@ export function Navbar({ currentPath, onNavigate, onDownload }: NavbarProps) {
           }}
         >
           <span className="brand-emblem">
-            <IconTransfer size={15} />
+            <IconTransfer size={14} />
           </span>
           <span>流匣</span>
         </a>
@@ -110,8 +122,8 @@ export function Navbar({ currentPath, onNavigate, onDownload }: NavbarProps) {
             className="btn btn-primary btn-sm header-desktop-cta"
             onClick={onDownload}
           >
+            <IconDownload size={14} />
             <span>下载安卓版</span>
-            <IconArrowRight size={14} className="btn-arrow" />
           </button>
 
           <button

@@ -52,7 +52,7 @@ export function DashboardPanel() {
         maxBytesPerSec: maxRateMB * 1024 * 1024,
         idleTimeoutSec: idleSec
       });
-      setSavedTip('流控配置已实时热更新，无需重启服务器');
+      setSavedTip('流控配置已热更新并立即生效');
       load(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败');
@@ -60,125 +60,160 @@ export function DashboardPanel() {
   };
 
   const sys = data?.system;
-  const totalDisk = Math.max(
-    1,
-    (sys?.diskReleasesBytes ?? 0) + (sys?.diskResourcesBytes ?? 0) + (sys?.diskDbBytes ?? 0)
-  );
+  const relBytes = sys?.diskReleasesBytes ?? 0;
+  const resBytes = sys?.diskResourcesBytes ?? 0;
+  const dbBytes = sys?.diskDbBytes ?? 0;
+  const totalDisk = Math.max(1, relBytes + resBytes + dbBytes);
+  const openDiag = data?.diagnostics?.openCount ?? data?.crashCount ?? 0;
 
   return (
     <div style={{ display: 'grid', gap: 22 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: 12 }}>
         <div>
-          <h1 style={{ fontSize: 24 }}>运行概览、在线设备与系统监控</h1>
+          <h1 style={{ fontSize: 22 }}>运行概览与实时监控</h1>
           <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-            每 5 秒自动刷新信令在线状态、用户规模、内存与存储占用、以及纯内存零落盘转发速率
+            每 5 秒自动同步信令在线设备、用户规模、内存与存储构成及零落盘转发速率
           </p>
         </div>
-        <span className="badge badge-success" style={{ padding: '7px 14px', fontSize: 13 }}>
-          服务器用户文件落盘量：{data?.relay.storedUserBytes ?? 0} 字节
-        </span>
-      </div>
-
-      {/* Primary KPI Grid */}
-      <div className="metric-grid">
-        <div className="metric-card">
-          <div className="metric-label">累计使用用户（UV）</div>
-          <div className="metric-value" style={{ color: 'var(--accent)' }}>
-            {data?.analytics?.totalUniqueUsers ?? 0}
-          </div>
-        </div>
-        <div className="metric-card">
-          <div className="metric-label">今日活跃用户（DAU）</div>
-          <div className="metric-value" style={{ color: 'var(--success)' }}>
-            {data?.analytics?.todayUniqueUsers ?? 0}
-          </div>
-        </div>
-        <div className="metric-card">
-          <div className="metric-label">当前在线信令设备</div>
-          <div className="metric-value">{data?.signaling.onlinePeers ?? 0}</div>
-        </div>
-        <div className="metric-card">
-          <div className="metric-label">活跃流式转发会话</div>
-          <div className="metric-value">{data?.relay.activeSessions ?? 0}</div>
-        </div>
-        <div className="metric-card">
-          <div className="metric-label">实时流式转发速率</div>
-          <div className="metric-value">{formatBytes(data?.relay.currentBytesPerSec ?? 0)}/秒</div>
-        </div>
-        <div className="metric-card">
-          <div className="metric-label">安装包累计下载</div>
-          <div className="metric-value">{data?.totalDownloads ?? 0}</div>
-        </div>
-        <div className="metric-card">
-          <div className="metric-label">待处理诊断问题</div>
-          <div
-            className="metric-value"
-            style={{ color: (data?.diagnostics?.openCount ?? 0) > 0 ? 'var(--danger)' : 'var(--success)' }}
-          >
-            {data?.diagnostics?.openCount ?? data?.crashCount ?? 0}
-          </div>
-        </div>
-        <div className="metric-card">
-          <div className="metric-label">生效中全局公告</div>
-          <div className="metric-value">{data?.activeAnnouncements ?? 0}</div>
+        <div className="badge" style={{ padding: '5px 11px', background: '#ffffff' }}>
+          <span className="status-dot status-dot-live" />
+          <span className="tabular">用户文件落盘：{data?.relay.storedUserBytes ?? 0} B</span>
         </div>
       </div>
 
-      {/* System Runtime & Disk Health Visual Card */}
-      <section className="panel" style={{ display: 'grid', gap: 14 }}>
+      {/* Balanced 4x2 Architectural Hairline Metric Strip (Zero Empty Grid Cells) */}
+      <div className="metric-strip" role="region" aria-label="核心运行指标">
+        <div className="metric-cell">
+          <div className="metric-cell-head">
+            <span>累计独立用户（UV）</span>
+          </div>
+          <div className="metric-cell-value">{data?.analytics?.totalUniqueUsers ?? 0}</div>
+          <div className="metric-cell-sub">近 7 日活跃 {data?.analytics?.weekUniqueUsers ?? 0}</div>
+        </div>
+
+        <div className="metric-cell">
+          <div className="metric-cell-head">
+            <span>今日活跃用户（DAU）</span>
+            <span className="status-dot status-dot-live" />
+          </div>
+          <div className="metric-cell-value">{data?.analytics?.todayUniqueUsers ?? 0}</div>
+          <div className="metric-cell-sub">今日事件 {data?.analytics?.todayEvents ?? 0} 次</div>
+        </div>
+
+        <div className="metric-cell">
+          <div className="metric-cell-head">
+            <span>在线信令设备</span>
+          </div>
+          <div className="metric-cell-value">{data?.signaling.onlinePeers ?? 0}</div>
+          <div className="metric-cell-sub">
+            同网房间 {data?.signaling.activeLanRooms ?? 0} · 配对 {data?.signaling.pairedSessions ?? 0}
+          </div>
+        </div>
+
+        <div className="metric-cell">
+          <div className="metric-cell-head">
+            <span>安装包累计下载</span>
+          </div>
+          <div className="metric-cell-value">{data?.totalDownloads ?? 0}</div>
+          <div className="metric-cell-sub">覆盖 {data?.analytics?.provinceCount ?? 0} 个省份/地区</div>
+        </div>
+
+        <div className="metric-cell">
+          <div className="metric-cell-head">
+            <span>活跃流式转发会话</span>
+          </div>
+          <div className="metric-cell-value">{data?.relay.activeSessions ?? 0}</div>
+          <div className="metric-cell-sub">上限 {data?.relay.maxConcurrentSessions ?? 64} 路并发</div>
+        </div>
+
+        <div className="metric-cell">
+          <div className="metric-cell-head">
+            <span>实时转发速率</span>
+          </div>
+          <div className="metric-cell-value">{formatBytes(data?.relay.currentBytesPerSec ?? 0)}/s</div>
+          <div className="metric-cell-sub">纯内存有界流控</div>
+        </div>
+
+        <div className="metric-cell">
+          <div className="metric-cell-head">
+            <span>待处理诊断问题</span>
+            {openDiag > 0 && <span className="status-dot" style={{ color: 'var(--danger)' }} />}
+          </div>
+          <div className="metric-cell-value" style={{ color: openDiag > 0 ? 'var(--danger)' : undefined }}>
+            {openDiag}
+          </div>
+          <div className="metric-cell-sub">聚类问题组 {data?.diagnostics?.uniqueGroups ?? 0}</div>
+        </div>
+
+        <div className="metric-cell">
+          <div className="metric-cell-head">
+            <span>生效中全局公告</span>
+          </div>
+          <div className="metric-cell-value">{data?.activeAnnouncements ?? 0}</div>
+          <div className="metric-cell-sub">同步推送至官网与安卓端</div>
+        </div>
+      </div>
+
+      {/* System Runtime & Monochrome Disk Composition */}
+      <section className="panel" style={{ display: 'grid', gap: 16 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-          <h2 style={{ fontSize: 17 }}>服务端运行健康与空间占用</h2>
+          <h2 style={{ fontSize: 15.5 }}>服务端运行时与磁盘构成</h2>
           <span className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
             {sys?.goVersion || 'Go Runtime'} · 连续运行 {formatUptime(sys?.uptimeSec ?? 0)}
           </span>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 12 }}>
-          <div style={{ padding: 12, borderRadius: 14, background: 'var(--surface-tile)' }}>
-            <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>活跃协程（Goroutines）</div>
-            <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginBlockStart: 4 }}>
-              {sys?.goroutines ?? 0}
-            </div>
+        <div className="metric-strip" style={{ boxShadow: 'none' }}>
+          <div className="metric-cell" style={{ padding: '14px 16px' }}>
+            <div className="metric-cell-head"><span>活跃协程</span></div>
+            <div className="mono" style={{ fontSize: 19, fontWeight: 600 }}>{sys?.goroutines ?? 0}</div>
           </div>
-          <div style={{ padding: 12, borderRadius: 14, background: 'var(--surface-tile)' }}>
-            <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>进程内存堆占用</div>
-            <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginBlockStart: 4 }}>
-              {formatBytes(sys?.heapAllocBytes ?? 0)}
-            </div>
+          <div className="metric-cell" style={{ padding: '14px 16px' }}>
+            <div className="metric-cell-head"><span>堆内存占用</span></div>
+            <div className="mono" style={{ fontSize: 19, fontWeight: 600 }}>{formatBytes(sys?.heapAllocBytes ?? 0)}</div>
           </div>
-          <div style={{ padding: 12, borderRadius: 14, background: 'var(--surface-tile)' }}>
-            <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>APK 安装包仓储占用</div>
-            <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginBlockStart: 4 }}>
-              {formatBytes(sys?.diskReleasesBytes ?? 0)}
-            </div>
+          <div className="metric-cell" style={{ padding: '14px 16px' }}>
+            <div className="metric-cell-head"><span>APK 安装包仓储</span></div>
+            <div className="mono" style={{ fontSize: 19, fontWeight: 600 }}>{formatBytes(relBytes)}</div>
           </div>
-          <div style={{ padding: 12, borderRadius: 14, background: 'var(--surface-tile)' }}>
-            <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>资源包与数据库体积</div>
-            <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginBlockStart: 4 }}>
-              {formatBytes((sys?.diskResourcesBytes ?? 0) + (sys?.diskDbBytes ?? 0))}
-            </div>
+          <div className="metric-cell" style={{ padding: '14px 16px' }}>
+            <div className="metric-cell-head"><span>资源包与数据库</span></div>
+            <div className="mono" style={{ fontSize: 19, fontWeight: 600 }}>{formatBytes(resBytes + dbBytes)}</div>
           </div>
         </div>
 
-        <div style={{ display: 'grid', gap: 6 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--ink-tertiary)' }}>
-            <span>服务器存储构成（全部为官方版本包、资源包与元数据库，用户传输文件 0 字节）</span>
-            <span className="mono">{formatBytes(totalDisk)}</span>
+        <div style={{ display: 'grid', gap: 8 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, fontSize: 12, color: 'var(--ink-tertiary)' }}>
+            <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <span style={{ inlineSize: 8, blockSize: 8, borderRadius: 2, background: '#18181b' }} />
+                <span>APK 仓储 {formatBytes(relBytes)}</span>
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <span style={{ inlineSize: 8, blockSize: 8, borderRadius: 2, background: '#71717a' }} />
+                <span>资源包 {formatBytes(resBytes)}</span>
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <span style={{ inlineSize: 8, blockSize: 8, borderRadius: 2, background: '#d4d4d8' }} />
+                <span>元数据库 {formatBytes(dbBytes)}</span>
+              </span>
+            </div>
+            <span className="mono">总计 {formatBytes(totalDisk)}（用户文件 0 B）</span>
           </div>
-          <div style={{ display: 'flex', blockSize: 8, borderRadius: 999, overflow: 'hidden', background: 'var(--surface-secondary)' }}>
-            <div style={{ width: `${((sys?.diskReleasesBytes ?? 0) / totalDisk) * 100}%`, background: '#007aff' }} />
-            <div style={{ width: `${((sys?.diskResourcesBytes ?? 0) / totalDisk) * 100}%`, background: '#10b981' }} />
-            <div style={{ width: `${((sys?.diskDbBytes ?? 0) / totalDisk) * 100}%`, background: '#f59e0b' }} />
+          <div style={{ display: 'flex', blockSize: 6, borderRadius: 999, overflow: 'hidden', background: 'var(--surface-subtle)' }}>
+            <div style={{ width: `${(relBytes / totalDisk) * 100}%`, background: '#18181b' }} />
+            <div style={{ width: `${(resBytes / totalDisk) * 100}%`, background: '#71717a' }} />
+            <div style={{ width: `${(dbBytes / totalDisk) * 100}%`, background: '#d4d4d8' }} />
           </div>
         </div>
       </section>
 
-      {/* Live Connected Signaling Peers Table */}
-      <section className="panel" style={{ display: 'grid', gap: 12 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h2 style={{ fontSize: 17 }}>当前在线设备实时监视（{data?.livePeers?.length ?? 0}）</h2>
-          <span className="badge badge-accent">
-            同网房间数：{data?.signaling.activeLanRooms ?? 0} · 已配对会话：{data?.signaling.pairedSessions ?? 0}
+      {/* Live Connected Signaling Peers */}
+      <section className="panel" style={{ display: 'grid', gap: 14 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+          <h2 style={{ fontSize: 15.5 }}>当前在线信令设备（{data?.livePeers?.length ?? 0}）</h2>
+          <span className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+            同网房间 {data?.signaling.activeLanRooms ?? 0} · 已配对 {data?.signaling.pairedSessions ?? 0}
           </span>
         </div>
         <div tabIndex={0} role="region" aria-label="当前在线设备表" className="table-wrapper">
@@ -187,7 +222,7 @@ export function DashboardPanel() {
               <tr>
                 <th>设备名称</th>
                 <th>终端类型</th>
-                <th>局域网分组标签</th>
+                <th>局域网分组</th>
                 <th>在线时长</th>
                 <th>连接状态</th>
               </tr>
@@ -199,20 +234,21 @@ export function DashboardPanel() {
                   <td data-label="终端类型">
                     {peer.deviceType === 'android' ? '安卓 App' : peer.deviceType === 'mobile' ? '手机网页' : '电脑网页'}
                   </td>
-                  <td data-label="局域网分组标签" className="mono">
+                  <td data-label="局域网分组" className="mono" style={{ fontSize: 12.5 }}>
                     LAN-{peer.lanRoomTag}
                   </td>
                   <td data-label="在线时长">{formatUptime(peer.connectedSec)}</td>
                   <td data-label="连接状态">
-                    <span className={`badge ${peer.paired ? 'badge-success' : 'badge-accent'}`}>
-                      {peer.paired ? '已建立加密互传' : '在线待配对'}
+                    <span className={`badge ${peer.paired ? 'badge-success' : ''}`}>
+                      <span className={`status-dot ${peer.paired ? 'status-dot-live' : ''}`} />
+                      <span>{peer.paired ? '已配对传输' : '在线待配对'}</span>
                     </span>
                   </td>
                 </tr>
               ))}
               {(data?.livePeers || []).length === 0 && (
                 <tr>
-                  <td colSpan={5} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 22 }}>
+                  <td colSpan={5} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 24 }}>
                     当前暂无在线信令设备
                   </td>
                 </tr>
@@ -224,13 +260,13 @@ export function DashboardPanel() {
 
       {/* Pure-Memory Relay Policy */}
       <section className="panel">
-        <h2 style={{ fontSize: 17, marginBlockEnd: 14 }}>纯内存流式转发保护策略（热生效）</h2>
+        <h2 style={{ fontSize: 15.5, marginBlockEnd: 14 }}>纯内存流式转发保护策略（热生效）</h2>
         <form
           onSubmit={handleSaveSettings}
-          style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 16, alignItems: 'end' }}
+          style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 14, alignItems: 'end' }}
         >
           <div className="field">
-            <label htmlFor="cfg-max-sess">最大并发流式会话数</label>
+            <label htmlFor="cfg-max-sess">最大并发会话数</label>
             <input
               id="cfg-max-sess"
               type="number"
@@ -242,7 +278,7 @@ export function DashboardPanel() {
             />
           </div>
           <div className="field">
-            <label htmlFor="cfg-max-rate">单会话速率上限（MB/秒）</label>
+            <label htmlFor="cfg-max-rate">单会话速率上限（MB/s）</label>
             <input
               id="cfg-max-rate"
               type="number"
@@ -254,7 +290,7 @@ export function DashboardPanel() {
             />
           </div>
           <div className="field">
-            <label htmlFor="cfg-idle">空闲自动断连超时（秒）</label>
+            <label htmlFor="cfg-idle">空闲断连超时（秒）</label>
             <input
               id="cfg-idle"
               type="number"

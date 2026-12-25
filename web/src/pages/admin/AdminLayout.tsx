@@ -1,5 +1,15 @@
 import { useEffect, useState } from 'react';
 import { api } from '../../api/client';
+import {
+  IconActivity,
+  IconBell,
+  IconGlobe,
+  IconLayers,
+  IconLock,
+  IconPackage,
+  IconSliders,
+  IconTerminal
+} from '../../components/Icons';
 import { AdminLoginPage } from './AdminLoginPage';
 import { DashboardPanel } from './DashboardPanel';
 import { AnalyticsPanel } from './AnalyticsPanel';
@@ -20,15 +30,33 @@ type AdminTab =
   | 'cloud'
   | 'account';
 
-const TABS: Array<{ id: AdminTab; label: string }> = [
-  { id: 'dashboard', label: '概览与实时监控' },
-  { id: 'analytics', label: '用户与地域分布' },
-  { id: 'crashes', label: '智能日志解析' },
-  { id: 'announcements', label: '公告通知管理' },
-  { id: 'releases', label: '版本与灰度发布' },
-  { id: 'resources', label: '按需资源与预设' },
-  { id: 'cloud', label: '机型云控降级' },
-  { id: 'account', label: '账号与安全' }
+interface TabGroup {
+  heading: string;
+  items: Array<{ id: AdminTab; label: string; icon: typeof IconActivity }>;
+}
+
+const TAB_GROUPS: TabGroup[] = [
+  {
+    heading: '观测与诊断',
+    items: [
+      { id: 'dashboard', label: '概览与实时监控', icon: IconActivity },
+      { id: 'analytics', label: '用户与地域分布', icon: IconGlobe },
+      { id: 'crashes', label: '智能日志解析', icon: IconTerminal }
+    ]
+  },
+  {
+    heading: '发布与运营',
+    items: [
+      { id: 'announcements', label: '公告通知管理', icon: IconBell },
+      { id: 'releases', label: '版本与灰度发布', icon: IconPackage },
+      { id: 'resources', label: '按需资源与预设', icon: IconLayers },
+      { id: 'cloud', label: '机型云控降级', icon: IconSliders }
+    ]
+  },
+  {
+    heading: '安全',
+    items: [{ id: 'account', label: '账号与安全', icon: IconLock }]
+  }
 ];
 
 export function AdminLayout() {
@@ -56,7 +84,7 @@ export function AdminLayout() {
     return (
       <main className="band">
         <div className="container">
-          <p style={{ color: 'var(--ink-tertiary)' }}>正在校验管理员会话...</p>
+          <p style={{ color: 'var(--ink-tertiary)', fontSize: 14 }}>正在校验管理员会话...</p>
         </div>
       </main>
     );
@@ -69,32 +97,48 @@ export function AdminLayout() {
   return (
     <div className="admin-shell">
       <aside className="admin-sidebar" aria-label="后台功能菜单">
-        <div style={{ padding: '8px 12px 14px', borderBlockEnd: '1px solid var(--border-hairline)', marginBlockEnd: 6 }}>
-          <div style={{ fontSize: 15, fontWeight: 700 }}>流匣运维控制台</div>
-          <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>当前账号：{adminUser}</div>
-        </div>
-
-        {TABS.map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            className="nav-link"
-            style={{ justifyContent: 'flex-start', paddingBlock: 10 }}
-            aria-current={activeTab === t.id ? 'page' : undefined}
-            onClick={() => setActiveTab(t.id)}
-          >
-            {t.label}
-          </button>
+        {TAB_GROUPS.map((group) => (
+          <div key={group.heading} style={{ display: 'contents' }}>
+            <div className="admin-sidebar-section">{group.heading}</div>
+            {group.items.map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="admin-nav-btn"
+                  aria-current={activeTab === item.id ? 'page' : undefined}
+                  onClick={() => setActiveTab(item.id)}
+                >
+                  <Icon size={15} />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
         ))}
 
-        <button
-          type="button"
-          className="btn btn-ghost btn-sm"
-          style={{ marginBlockStart: 'auto', justifyContent: 'flex-start', color: 'var(--danger)' }}
-          onClick={() => void handleLogout()}
+        <div
+          style={{
+            marginBlockStart: 'auto',
+            paddingBlockStart: 14,
+            borderBlockStart: '1px solid var(--border-hairline)',
+            display: 'grid',
+            gap: 8
+          }}
         >
-          退出登录
-        </button>
+          <div style={{ paddingInline: 10, fontSize: 12, color: 'var(--ink-tertiary)' }}>
+            当前账号：<strong style={{ color: 'var(--ink-primary)' }}>{adminUser}</strong>
+          </div>
+          <button
+            type="button"
+            className="admin-nav-btn"
+            style={{ color: 'var(--danger)' }}
+            onClick={() => void handleLogout()}
+          >
+            退出登录
+          </button>
+        </div>
       </aside>
 
       <main className="admin-main">

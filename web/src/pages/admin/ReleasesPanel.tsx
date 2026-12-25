@@ -5,8 +5,8 @@ import { FileDropInput } from '../../components/FileDropInput';
 
 export function ReleasesPanel() {
   const [list, setList] = useState<ReleaseInfo[]>([]);
-  const [versionName, setVersionName] = useState('1.0.0');
-  const [versionCode, setVersionCode] = useState('100');
+  const [versionName, setVersionName] = useState('1.2.0');
+  const [versionCode, setVersionCode] = useState('102');
   const [abi, setAbi] = useState('arm64-v8a');
   const [rolloutPercent, setRolloutPercent] = useState('100');
   const [targetModels, setTargetModels] = useState('');
