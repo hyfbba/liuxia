@@ -1,6 +1,7 @@
 export const CHUNK_HEADER_BYTES = 12;
-// Exact 65536-byte (64 KB) aligned SCTP frame (65524 payload + 12 header) avoids 12-byte trailing fragment stalls
-export const DEFAULT_CHUNK_SIZE = 64 * 1024 - CHUNK_HEADER_BYTES;
+// Exact 16384-byte (16 KB) SCTP frame (16372 payload + 12 header): RFC 8831 universal sweet spot
+// that avoids 55-packet UDP fragmentation stalls and dcsctp EOR penalties over Wi-Fi.
+export const DEFAULT_CHUNK_SIZE = 16 * 1024 - CHUNK_HEADER_BYTES;
 
 export interface ChunkFrame {
   transferHash: number;
@@ -46,7 +47,7 @@ export function decodeChunkFrame(raw: Uint8Array): ChunkFrame {
   };
 }
 
-async function readBlobArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
+export async function readBlobArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
   if (typeof blob.arrayBuffer === 'function') {
     return blob.arrayBuffer();
   }
@@ -59,7 +60,12 @@ async function readBlobArrayBuffer(blob: Blob): Promise<ArrayBuffer> {
 }
 
 export async function sha256Hex(data: Uint8Array | Blob): Promise<string> {
-  const buf = data instanceof Blob ? await readBlobArrayBuffer(data) : toArrayBuffer(data);
+  const buf =
+    data instanceof Blob
+      ? await readBlobArrayBuffer(data)
+      : data.byteOffset === 0 && data.byteLength === data.buffer.byteLength && data.buffer instanceof ArrayBuffer
+        ? data.buffer
+        : toArrayBuffer(data);
   const digest = await crypto.subtle.digest('SHA-256', buf);
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, '0'))

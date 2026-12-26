@@ -80,7 +80,7 @@ export function CrashesPanel() {
         if (res.summary) setSummary(res.summary);
         if (selectedCrash) {
           const fresh = (res.crashes || []).find((c) => c.id === selectedCrash.id);
-          if (fresh) setSelectedCrash(fresh);
+          setSelectedCrash(fresh || null);
         }
       })
       .catch((err) => setErrorTip(err instanceof Error ? err.message : '读取诊断日志失败'));
@@ -627,7 +627,8 @@ export function CrashesPanel() {
             onChange={async (f) => {
               setRawLogFile(f);
               if (!f) return;
-              const txt = await f.text();
+              // Slice raw File before reading text so multi-hundred-MB logs never spike browser RAM
+              const txt = await f.slice(0, 96 * 1024).text();
               setRawLogInput(sliceToMaxUtf8Bytes(txt, 96 * 1024));
             }}
           />

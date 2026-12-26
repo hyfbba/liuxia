@@ -114,6 +114,8 @@ fun LiuxiaAppShell(
     ocrRootDir: File,
     externalIncomingUris: List<Uri> = emptyList(),
     onConsumeExternalIncomingUris: () -> Unit = {},
+    externalIncomingText: String? = null,
+    onConsumeExternalIncomingText: () -> Unit = {},
     themeMode: String = "system",
     themePreset: String = "obsidian",
     customAccentArgb: Int = 0xFF1A5D47.toInt(),
@@ -182,9 +184,10 @@ fun LiuxiaAppShell(
         }
     }
 
-    // Lifecycle-aware foreground announcement polling (zero battery/network drain while backgrounded)
+    // Lifecycle-aware foreground announcement polling & signaling auto-recovery (zero drain while backgrounded)
     LaunchedEffect(lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            coordinator.ensureSignalingConnected()
             while (isActive) {
                 refreshAnnouncements()
                 delay(45_000L)
@@ -558,6 +561,48 @@ fun LiuxiaAppShell(
             )
         }
 
+        // System Share Sheet Quick Router Dialog for shared text / links (ACTION_SEND text/plain)
+        externalIncomingText?.takeIf { it.isNotBlank() }?.let { sharedText ->
+            AlertDialog(
+                onDismissRequest = onConsumeExternalIncomingText,
+                shape = LiuxiaCardDefaults.CardShape,
+                containerColor = MaterialTheme.colorScheme.surface,
+                title = { Text("已收到系统分享文字") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = sharedText.take(240),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        LiuxiaPrimaryButton(
+                            text = "发往已连接电脑 / 纯内网剪贴板",
+                            onClick = {
+                                onConsumeExternalIncomingText()
+                                if (!coordinator.sendTextMessage(sharedText)) {
+                                    Toast.makeText(context, "请先配对电脑或开启纯内网双向传", Toast.LENGTH_SHORT).show()
+                                }
+                                switchToTab(0)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        com.liuxia.core.ui.LiuxiaOutlineButton(
+                            text = "在工具箱中生成离线二维码",
+                            onClick = {
+                                scannedNonTransferQr = sharedText
+                                onConsumeExternalIncomingText()
+                                switchToTab(2)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = onConsumeExternalIncomingText) { Text("取消") }
+                }
+            )
+        }
+
         // Live Official Announcement Popup (triggers once per newly published/updated notice)
         popupAnnouncement?.let { notice ->
             val levelLabel = when (notice.level.lowercase()) {
@@ -645,8 +690,13 @@ fun LiuxiaAppShell(
                             } else {
                                 ""
                             }
+                            val modeText = if (p.activeThreads > 1) {
+                                "自动识别 ${p.cpuCores} 核 · ${p.activeThreads} 线程并发下载"
+                            } else {
+                                "自动识别 ${p.cpuCores} 核 · 高速下载"
+                            }
                             Text(
-                                text = "4 线程加速下载 ${(p.progress * 100).toInt()}%（${SafeFileNames.formatBytes(p.downloadedBytes)} / ${SafeFileNames.formatBytes(p.totalBytes.coerceAtLeast(rel.fileSize))}$speedLabel）",
+                                text = "$modeText ${(p.progress * 100).toInt()}%（${SafeFileNames.formatBytes(p.downloadedBytes)} / ${SafeFileNames.formatBytes(p.totalBytes.coerceAtLeast(rel.fileSize))}$speedLabel）",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -670,7 +720,9 @@ fun LiuxiaAppShell(
                         enabled = startupUpdateProgress == null,
                         onClick = {
                             startupUpdateError = null
-                            startupUpdateProgress = DownloadProgress(0.02f, 0L, rel.fileSize, 0L)
+                            val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+                            val initialThreads = LiuxiaApiClient.resolveAutoDownloadThreads(rel.fileSize, cores)
+                            startupUpdateProgress = DownloadProgress(0.02f, 0L, rel.fileSize, 0L, initialThreads, cores)
                             scope.launch {
                                 try {
                                     startupUpdater.downloadVerifyAndInstall(rel) { startupUpdateProgress = it }

@@ -20,12 +20,23 @@ class LiuxiaApiClientDownloadTest {
     val tempFolder = TemporaryFolder()
 
     @Test
-    fun parallelRangeDownloadProducesExactBytesAndThrottlesProgress() = runBlocking {
-        val payload = ByteArray(3 * 1024 * 1024 + 137) { idx -> ((idx * 31 + 17) and 0xFF).toByte() }
+    fun autoThreadResolutionScalesWithCpuCoresAndClampsSafely() {
+        assertEquals(1, LiuxiaApiClient.resolveAutoDownloadThreads(512 * 1024L, cpuCores = 8))
+        assertEquals(4, LiuxiaApiClient.resolveAutoDownloadThreads(29 * 1024 * 1024L, cpuCores = 4))
+        assertEquals(8, LiuxiaApiClient.resolveAutoDownloadThreads(29 * 1024 * 1024L, cpuCores = 8))
+        assertEquals(12, LiuxiaApiClient.resolveAutoDownloadThreads(29 * 1024 * 1024L, cpuCores = 16))
+        assertEquals(2, LiuxiaApiClient.resolveAutoDownloadThreads(29 * 1024 * 1024L, cpuCores = 1))
+        // 3 MB file on 8-core device caps at 6 segments (512 KB floor per segment)
+        assertEquals(6, LiuxiaApiClient.resolveAutoDownloadThreads(3 * 1024 * 1024L, cpuCores = 8))
+    }
+
+    @Test
+    fun parallelRangeDownloadScalesToOctaCoreProducesExactBytesAndThrottlesProgress() = runBlocking {
+        val payload = ByteArray(5 * 1024 * 1024 + 137) { idx -> ((idx * 31 + 17) and 0xFF).toByte() }
         val rangeCalls = AtomicInteger(0)
 
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.executor = Executors.newFixedThreadPool(6)
+        server.executor = Executors.newFixedThreadPool(10)
         server.createContext("/apk") { ex ->
             ex.responseHeaders.add("Accept-Ranges", "bytes")
             if (ex.requestMethod.equals("HEAD", ignoreCase = true)) {
@@ -52,18 +63,27 @@ class LiuxiaApiClientDownloadTest {
         server.start()
         try {
             val port = server.address.port
-            val client = LiuxiaApiClient { ServerTrustBoundary("http://127.0.0.1:$port") }
-            val dest = File(tempFolder.root, "liuxia-update-103-arm64-v8a.apk")
+            val client = LiuxiaApiClient(
+                trustBoundaryProvider = { ServerTrustBoundary("http://127.0.0.1:$port") },
+                cpuCoresProvider = { 8 }
+            )
+            val dest = File(tempFolder.root, "liuxia-update-109-arm64-v8a.apk")
             val progressCount = AtomicInteger(0)
             var lastProgress = 0f
+            var reportedThreads = 0
+            var reportedCores = 0
 
             val res = client.downloadFileWithStats("http://127.0.0.1:$port/apk", dest) { p ->
                 progressCount.incrementAndGet()
                 lastProgress = p.progress
+                reportedThreads = p.activeThreads
+                reportedCores = p.cpuCores
             }
 
             assertTrue("parallel download should succeed: ${res.exceptionOrNull()}", res.isSuccess)
-            assertEquals("expected 4 parallel Range requests", 4, rangeCalls.get())
+            assertEquals("expected 8 parallel Range requests for 8-core phone", 8, rangeCalls.get())
+            assertEquals(8, reportedThreads)
+            assertEquals(8, reportedCores)
             assertArrayEquals(payload, dest.readBytes())
             assertEquals(1f, lastProgress, 0.001f)
             assertTrue("progress callbacks should be throttled", progressCount.get() in 1..60)

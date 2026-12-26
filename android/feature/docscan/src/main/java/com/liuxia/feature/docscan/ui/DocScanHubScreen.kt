@@ -114,6 +114,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 private data class OcrSession(val bitmap: Bitmap, val text: String)
 
@@ -179,14 +180,8 @@ fun DocScanHubScreen(
     var sigStrokes by remember { mutableStateOf<List<List<Offset>>>(emptyList()) }
     var sigCanvasSize by remember { mutableStateOf(IntSize(600, 240)) }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            wmLivePreview?.let { if (!it.isRecycled) it.recycle() }
-            wmSourceThumb?.let { if (!it.isRecycled) it.recycle() }
-            previewBitmap?.let { if (!it.isRecycled) it.recycle() }
-            ocrSession?.bitmap?.let { if (!it.isRecycled) it.recycle() }
-        }
-    }
+    // On API 26+, NativeAllocationRegistry frees UI-bound Bitmaps safely once HWUI RenderThread releases them;
+    // never manually recycle Compose UI Bitmaps in DisposableEffect or state swaps (prevents HWUI crashes).
 
     LaunchedEffect(packManager, cacheRevision) {
         val langs = withContext(Dispatchers.IO) { packManager.listInstalledLanguages() }
@@ -206,9 +201,7 @@ fun DocScanHubScreen(
         runCatching {
             withContext(Dispatchers.IO) { decodeUriBitmap(context, uri, maxSide = 960) }
         }.onSuccess { thumb ->
-            val prev = wmSourceThumb
             wmSourceThumb = thumb
-            if (prev != null && prev !== thumb && !prev.isRecycled) prev.recycle()
             statusText = if (thumb != null) {
                 "已从系统分享载入图片，可直接选择水印模板并存本地相册"
             } else {
@@ -1104,11 +1097,14 @@ fun DocScanHubScreen(
                                 enabled = downloadProgress == null,
                                 onClick = {
                                     scope.launch {
+                                        val finished = AtomicBoolean(false)
                                         downloadProgress = 0.05f
                                         try {
                                             val langCode = inferOcrLangCode(pack.packKey)
                                             packManager.downloadAndVerifyPack(pack, langCode) { p ->
-                                                scope.launch(Dispatchers.Main.immediate) { downloadProgress = p }
+                                                scope.launch(Dispatchers.Main.immediate) {
+                                                    if (!finished.get()) downloadProgress = p
+                                                }
                                             }.onSuccess {
                                                 val langs = withContext(Dispatchers.IO) { packManager.listInstalledLanguages() }
                                                 installedOcrLangs = langs
@@ -1116,6 +1112,7 @@ fun DocScanHubScreen(
                                                 statusText = "离线识别语言包（$langCode）下载并校验完成"
                                             }.onFailure { statusText = it.message ?: "下载失败" }
                                         } finally {
+                                            finished.set(true)
                                             downloadProgress = null
                                         }
                                     }
@@ -1252,16 +1249,19 @@ private fun decodeUriBitmap(context: Context, uri: Uri, maxSide: Int = 2200): Bi
     }
 }
 
-private fun scaleBitmapDown(source: Bitmap, maxSide: Int): Bitmap {
+private fun scaleBitmapDown(source: Bitmap, maxSide: Int): Bitmap? {
     val largest = maxOf(source.width, source.height)
-    if (largest <= maxSide) return source.copy(Bitmap.Config.ARGB_8888, false) ?: source
+    if (largest <= maxSide) return runCatching { source.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
     val ratio = maxSide.toFloat() / largest.toFloat()
-    return Bitmap.createScaledBitmap(
-        source,
-        (source.width * ratio).toInt().coerceAtLeast(1),
-        (source.height * ratio).toInt().coerceAtLeast(1),
-        true
-    )
+    return runCatching {
+        val scaled = Bitmap.createScaledBitmap(
+            source,
+            (source.width * ratio).toInt().coerceAtLeast(1),
+            (source.height * ratio).toInt().coerceAtLeast(1),
+            true
+        )
+        if (scaled === source) source.copy(Bitmap.Config.ARGB_8888, false) else scaled
+    }.getOrNull()
 }
 
 private fun shareOutputFile(context: Context, file: File): Boolean = runCatching {

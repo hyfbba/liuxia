@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -128,6 +129,15 @@ func NewHandler(deps Deps) http.Handler {
 		})
 
 		mux.HandleFunc("GET /dl/latest", func(w http.ResponseWriter, r *http.Request) {
+			ua := r.UserAgent()
+			if strings.Contains(ua, "MicroMessenger") || strings.Contains(ua, "QQ/") {
+				abiParam := strings.TrimSpace(r.URL.Query().Get("abi"))
+				if abiParam == "" {
+					abiParam = "arm64-v8a"
+				}
+				http.Redirect(w, r, "/?download="+url.QueryEscape(abiParam), http.StatusFound)
+				return
+			}
 			rel, err := deps.Releases.LatestPublic(r.Context(), r.URL.Query().Get("abi"))
 			if errors.Is(err, release.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "暂无可下载安装包")
@@ -394,10 +404,11 @@ func NewHandler(deps Deps) http.Handler {
 			extractClientIP(r, deps.Config.TrustProxy),
 		)
 		if errors.Is(err, auth.ErrInvalidCredentials) {
-			writeError(w, http.StatusUnauthorized, "当前密码不正确")
+			// Return 400 (not 401) because the admin session itself is valid; only currentPassword validation failed.
+			writeError(w, http.StatusBadRequest, "当前密码不正确")
 			return
 		}
-		if errors.Is(err, auth.ErrInvalidUsername) || errors.Is(err, auth.ErrWeakPassword) || errors.Is(err, auth.ErrUsernameTaken) {
+		if errors.Is(err, auth.ErrInvalidUsername) || errors.Is(err, auth.ErrWeakPassword) || errors.Is(err, auth.ErrPasswordTooLong) || errors.Is(err, auth.ErrUsernameTaken) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -635,26 +646,30 @@ func NewHandler(deps Deps) http.Handler {
 	mux.Handle("PUT /api/v1/admin/relay-settings", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var raw struct {
 			RelayEnabled          *bool  `json:"relayEnabled"`
-			MaxConcurrentSessions int    `json:"maxConcurrentSessions"`
-			MaxBytesPerSec        int64  `json:"maxBytesPerSec"`
-			GlobalMaxBytesPerSec  int64  `json:"globalMaxBytesPerSec"`
-			IdleTimeoutSec        int    `json:"idleTimeoutSec"`
+			MaxConcurrentSessions *int   `json:"maxConcurrentSessions"`
+			MaxBytesPerSec        *int64 `json:"maxBytesPerSec"`
+			GlobalMaxBytesPerSec  *int64 `json:"globalMaxBytesPerSec"`
+			IdleTimeoutSec        *int   `json:"idleTimeoutSec"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&raw); err != nil {
 			writeError(w, http.StatusBadRequest, "转发配置格式无效")
 			return
 		}
-		cur, _ := deps.DB.GetRelaySettings()
-		relayEnabled := cur.RelayEnabled
+		in, _ := deps.DB.GetRelaySettings()
 		if raw.RelayEnabled != nil {
-			relayEnabled = *raw.RelayEnabled
+			in.RelayEnabled = *raw.RelayEnabled
 		}
-		in := store.RelaySettings{
-			RelayEnabled:          relayEnabled,
-			MaxConcurrentSessions: raw.MaxConcurrentSessions,
-			MaxBytesPerSec:        raw.MaxBytesPerSec,
-			GlobalMaxBytesPerSec:  raw.GlobalMaxBytesPerSec,
-			IdleTimeoutSec:        raw.IdleTimeoutSec,
+		if raw.MaxConcurrentSessions != nil {
+			in.MaxConcurrentSessions = *raw.MaxConcurrentSessions
+		}
+		if raw.MaxBytesPerSec != nil {
+			in.MaxBytesPerSec = *raw.MaxBytesPerSec
+		}
+		if raw.GlobalMaxBytesPerSec != nil {
+			in.GlobalMaxBytesPerSec = *raw.GlobalMaxBytesPerSec
+		}
+		if raw.IdleTimeoutSec != nil {
+			in.IdleTimeoutSec = *raw.IdleTimeoutSec
 		}
 		updated, err := deps.DB.UpdateRelaySettings(in)
 		if err != nil {

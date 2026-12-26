@@ -2,11 +2,13 @@ package com.liuxia.core.common
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import java.io.File
 
 data class LocalSaveResult(
@@ -56,9 +58,18 @@ object LocalMediaSaver {
                 )
             }
 
+            val ext = safeName.substringAfterLast('.', "").lowercase()
+            val systemRecognizedMime = ext.isNotEmpty() &&
+                MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) != null
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
-                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                // Omit MIME_TYPE on Downloads for unrecognized/octet-stream extensions (.lxvault, .apks)
+                // so Android 11-15 MediaProvider never appends ".bin" to the filename!
+                if (collection != MediaStore.Downloads.EXTERNAL_CONTENT_URI ||
+                    (mimeType != "application/octet-stream" && systemRecognizedMime)
+                ) {
+                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                }
                 put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
@@ -93,6 +104,22 @@ object LocalMediaSaver {
             sourceFile.copyTo(dest, overwrite = false)
             runCatching { MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(mimeType), null) }
             LocalSaveResult(displayPath = dest.absolutePath, file = dest)
+        }
+    }
+
+    fun saveBitmapToGallery(
+        context: Context,
+        bitmap: Bitmap,
+        displayName: String
+    ): Result<LocalSaveResult> = runCatching {
+        val tmp = File(context.cacheDir, "tmp_gallery_${System.currentTimeMillis()}.png")
+        try {
+            tmp.outputStream().buffered().use { out ->
+                require(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) { "编码二维码图片失败" }
+            }
+            saveToPublicStorage(context, tmp, displayName, "image/png").getOrThrow()
+        } finally {
+            runCatching { tmp.delete() }
         }
     }
 

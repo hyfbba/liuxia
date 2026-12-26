@@ -20,6 +20,7 @@ import (
 var (
 	ErrNotFound    = errors.New("resource pack not found")
 	safeKeyPattern = regexp.MustCompile(`^[a-zA-Z0-9._-]{2,64}$`)
+	safeExtPattern = regexp.MustCompile(`^\.[a-zA-Z0-9]{1,15}$`)
 )
 
 type Pack struct {
@@ -76,7 +77,7 @@ func (s *Service) Upsert(ctx context.Context, in UpsertInput, fileReader io.Read
 	}
 
 	ext := filepath.Ext(filepath.Base(origFilename))
-	if len(ext) > 16 || strings.ContainsAny(ext, `/\`) {
+	if !safeExtPattern.MatchString(ext) {
 		ext = ""
 	}
 	safeFile := filepath.Base(fmt.Sprintf("%s-%s%s", key, ver, ext))
@@ -86,15 +87,15 @@ func (s *Service) Upsert(ctx context.Context, in UpsertInput, fileReader io.Read
 	if !strings.HasPrefix(absDest, absBase+string(os.PathSeparator)) {
 		return Pack{}, errors.New("资源文件目标路径非法")
 	}
-	tmpPath := destPath + ".uploading"
 
 	var oldFilePath string
 	_ = s.db.SQL().QueryRowContext(ctx, `SELECT file_path FROM resource_packs WHERE pack_key = ?;`, key).Scan(&oldFilePath)
 
-	out, err := os.Create(tmpPath)
+	out, err := os.CreateTemp(s.baseDir, ".resource-*.uploading")
 	if err != nil {
 		return Pack{}, err
 	}
+	tmpPath := out.Name()
 	hasher := sha256.New()
 	written, copyErr := io.Copy(io.MultiWriter(out, hasher), fileReader)
 	closeErr := out.Close()

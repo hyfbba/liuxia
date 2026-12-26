@@ -35,6 +35,7 @@ var (
 	ErrInvalidSession     = errors.New("invalid session")
 	ErrInvalidUsername    = errors.New("用户名需为 3~32 位字母、数字、下划线或短横线")
 	ErrWeakPassword       = errors.New("新密码长度至少需要 8 位")
+	ErrPasswordTooLong    = errors.New("新密码长度不能超过 72 字节")
 	ErrUsernameTaken      = errors.New("该管理员用户名已存在")
 
 	validUsernameRegexp = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,32}$`)
@@ -177,6 +178,9 @@ func (m *Manager) UpdateCredentials(
 	if newPassword != "" {
 		if len([]rune(newPassword)) < 8 {
 			return "", "", ErrWeakPassword
+		}
+		if len(newPassword) > 72 {
+			return "", "", ErrPasswordTooLong
 		}
 		b, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
 		if err != nil {

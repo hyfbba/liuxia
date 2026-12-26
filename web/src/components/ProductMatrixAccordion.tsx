@@ -130,7 +130,15 @@ export function ProductMatrixAccordion({
             role="listitem"
             className="pm-card"
             data-active={isActive ? 'true' : 'false'}
+            tabIndex={isActive ? undefined : 0}
+            aria-label={isActive ? undefined : `展开 ${item.title}`}
             onClick={() => setActiveId(item.id)}
+            onKeyDown={(e) => {
+              if (!isActive && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault();
+                setActiveId(item.id);
+              }
+            }}
             onMouseEnter={(e) => {
               if (e.currentTarget.ownerDocument.defaultView && window.innerWidth > 960) {
                 setActiveId(item.id);

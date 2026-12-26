@@ -56,14 +56,23 @@ export function DashboardPanel() {
     e.preventDefault();
     setSavedTip('');
     setError('');
+    if (
+      !Number.isFinite(maxSessions) ||
+      !Number.isFinite(maxRateMB) ||
+      !Number.isFinite(globalMaxRateMB) ||
+      !Number.isFinite(idleSec)
+    ) {
+      setError('请填写有效的数字流控参数');
+      return;
+    }
     setSaving(true);
     try {
       await api.adminUpdateRelaySettings({
         relayEnabled,
-        maxConcurrentSessions: Math.max(0, maxSessions),
-        maxBytesPerSec: Math.max(1, maxRateMB) * 1024 * 1024,
-        globalMaxBytesPerSec: Math.max(1, globalMaxRateMB) * 1024 * 1024,
-        idleTimeoutSec: Math.max(10, idleSec)
+        maxConcurrentSessions: Math.min(2048, Math.max(0, Math.round(maxSessions))),
+        maxBytesPerSec: Math.min(256, Math.max(1, Math.round(maxRateMB))) * 1024 * 1024,
+        globalMaxBytesPerSec: Math.min(512, Math.max(1, Math.round(globalMaxRateMB))) * 1024 * 1024,
+        idleTimeoutSec: Math.min(600, Math.max(10, Math.round(idleSec)))
       });
       setSavedTip(
         relayEnabled
@@ -408,24 +417,24 @@ export function DashboardPanel() {
               />
             </div>
             <div className="field">
-              <label htmlFor="cfg-max-rate">单会话速率上限（MB/s）</label>
+              <label htmlFor="cfg-max-rate">单会话速率上限（MB/s，最大 256）</label>
               <input
                 id="cfg-max-rate"
                 type="number"
                 min={1}
-                max={500}
+                max={256}
                 className="input"
                 value={maxRateMB}
                 onChange={(e) => setMaxRateMB(Number(e.target.value))}
               />
             </div>
             <div className="field">
-              <label htmlFor="cfg-global-rate">全局总带宽上限（MB/s）</label>
+              <label htmlFor="cfg-global-rate">全局总带宽上限（MB/s，最大 512）</label>
               <input
                 id="cfg-global-rate"
                 type="number"
                 min={1}
-                max={2000}
+                max={512}
                 className="input"
                 value={globalMaxRateMB}
                 onChange={(e) => setGlobalMaxRateMB(Number(e.target.value))}

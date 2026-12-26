@@ -127,6 +127,7 @@ export function WatermarkStudioModal({
   const [fontSize, setFontSize] = useState(WATERMARK_TEMPLATES[0].fontSize);
   const [angle, setAngle] = useState(WATERMARK_TEMPLATES[0].angle);
   const [spacing, setSpacing] = useState(WATERMARK_TEMPLATES[0].spacing);
+  const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
@@ -271,32 +272,44 @@ export function WatermarkStudioModal({
   };
 
   const handleSaveLocally = async () => {
+    if (busy) return;
+    setBusy(true);
     setError('');
-    const outFile = await exportFullImageBlob();
-    if (!outFile) {
-      setError('导出图片失败（图片分辨率过高或浏览器画布受限），请换一张图片重试');
-      return;
+    try {
+      const outFile = await exportFullImageBlob();
+      if (!outFile) {
+        setError('导出图片失败（图片分辨率过高或浏览器画布受限），请换一张图片重试');
+        return;
+      }
+      const url = URL.createObjectURL(outFile);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = outFile.name;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      setNotice(`已直接保存到本地（已自动剥离拍摄定位与 EXIF）：${outFile.name}`);
+    } finally {
+      setBusy(false);
     }
-    const url = URL.createObjectURL(outFile);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = outFile.name;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    setNotice(`已直接保存到本地（已自动剥离拍摄定位与 EXIF）：${outFile.name}`);
   };
 
   const handleSendToPeer = async () => {
+    if (busy) return;
+    setBusy(true);
     setError('');
-    const outFile = await exportFullImageBlob();
-    if (!outFile || !onSendFile) {
-      setError('导出图片失败，请重试');
-      return;
+    try {
+      const outFile = await exportFullImageBlob();
+      if (!outFile || !onSendFile) {
+        setError('导出图片失败，请重试');
+        return;
+      }
+      onSendFile(outFile);
+      onClose();
+    } finally {
+      setBusy(false);
     }
-    onSendFile(outFile);
-    onClose();
   };
 
   return (
@@ -306,7 +319,7 @@ export function WatermarkStudioModal({
       aria-labelledby="watermark-studio-title"
       onCancel={(e) => {
         e.preventDefault();
-        onClose();
+        if (!busy) onClose();
       }}
     >
       <div className="modal-header">
@@ -489,28 +502,28 @@ export function WatermarkStudioModal({
       </div>
 
       <div className="modal-footer" style={{ flexWrap: 'wrap' }}>
-        <button type="button" className="btn btn-secondary" onClick={onClose}>
+        <button type="button" className="btn btn-secondary" disabled={busy} onClick={onClose}>
           关闭
         </button>
         {connected && onSendFile && (
           <button
             type="button"
             className="btn btn-outline"
-            disabled={!imageEl}
+            disabled={!imageEl || busy}
             onClick={() => void handleSendToPeer()}
           >
             <IconTransfer size={15} />
-            <span>直接发给对方</span>
+            <span>{busy ? '导出中...' : '直接发给对方'}</span>
           </button>
         )}
         <button
           type="button"
           className="btn btn-primary"
-          disabled={!imageEl}
+          disabled={!imageEl || busy}
           onClick={() => void handleSaveLocally()}
         >
           <IconDownload size={15} />
-          <span>不传输，直接保存到本地</span>
+          <span>{busy ? '正在生成水印...' : '不传输，直接保存到本地'}</span>
         </button>
       </div>
     </dialog>

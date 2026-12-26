@@ -57,8 +57,10 @@ type wsFrame struct {
 }
 
 type waitingSlot struct {
-	conn   *websocket.Conn
-	paired chan *websocket.Conn
+	conn     *websocket.Conn
+	paired   chan *websocket.Conn
+	connBRef *atomic.Pointer[websocket.Conn]
+	pipeRec  *activeRelayPipe
 }
 
 type Broker struct {
@@ -203,6 +205,24 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(maxRelayFrameBytes)
 
+	done := make(chan struct{})
+	var closeOnce sync.Once
+	var connBRef atomic.Pointer[websocket.Conn]
+	stop := func() {
+		closeOnce.Do(func() {
+			close(done)
+			_ = conn.Close()
+			if cb := connBRef.Load(); cb != nil {
+				_ = cb.Close()
+			}
+		})
+	}
+	pipeRec := &activeRelayPipe{
+		sessionID: sessionID,
+		startedAt: time.Now(),
+		stop:      stop,
+	}
+
 	b.mu.Lock()
 	cfg = b.getSettings()
 	if !cfg.RelayEnabled || cfg.MaxConcurrentSessions <= 0 {
@@ -219,7 +239,12 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	slot, exists := b.waiting[sessionID]
 	if exists {
+		// Atomically transition waiting -> activeByID under the same mutex so DisconnectAll / 3rd peer cannot race.
 		delete(b.waiting, sessionID)
+		slot.connBRef.Store(conn)
+		slot.pipeRec.startedAt = time.Now()
+		b.activeByID[sessionID] = slot.pipeRec
+		b.activeSessions.Store(int64(len(b.activeByID)))
 		b.mu.Unlock()
 		slot.paired <- conn
 		// Second peer joins; the first goroutine orchestrates the full-duplex zero-disk pipe.
@@ -234,24 +259,13 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slot = &waitingSlot{
-		conn:   conn,
-		paired: make(chan *websocket.Conn, 1),
+		conn:     conn,
+		paired:   make(chan *websocket.Conn, 1),
+		connBRef: &connBRef,
+		pipeRec:  pipeRec,
 	}
 	b.waiting[sessionID] = slot
 	b.mu.Unlock()
-
-	done := make(chan struct{})
-	var closeOnce sync.Once
-	var connBRef atomic.Pointer[websocket.Conn]
-	stop := func() {
-		closeOnce.Do(func() {
-			close(done)
-			_ = conn.Close()
-			if cb := connBRef.Load(); cb != nil {
-				_ = cb.Close()
-			}
-		})
-	}
 
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
@@ -292,42 +306,44 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 	select {
 	case peerB = <-slot.paired:
 	case <-aExited:
-		b.cleanupWaiting(sessionID, slot, conn)
-		stop()
+		b.cleanupWaiting(sessionID, slot, stop)
 		return
 	case <-r.Context().Done():
-		b.cleanupWaiting(sessionID, slot, conn)
-		stop()
+		b.cleanupWaiting(sessionID, slot, stop)
 		<-aExited
 		return
 	case <-waitTimer.C:
-		b.cleanupWaiting(sessionID, slot, conn)
-		stop()
+		b.cleanupWaiting(sessionID, slot, stop)
 		<-aExited
 		return
 	}
 
 	connBRef.Store(peerB)
 	touch()
-	b.pipeFullDuplex(sessionID, conn, peerB, chAB, aExited, done, stop, &lastActivity, readLoop)
+	b.pipeFullDuplex(sessionID, pipeRec, conn, peerB, chAB, aExited, done, stop, &lastActivity, readLoop)
 }
 
-func (b *Broker) cleanupWaiting(sessionID string, slot *waitingSlot, conn *websocket.Conn) {
+func (b *Broker) cleanupWaiting(sessionID string, slot *waitingSlot, stop func()) {
 	b.mu.Lock()
 	if b.waiting[sessionID] == slot {
 		delete(b.waiting, sessionID)
 	}
+	if b.activeByID[sessionID] == slot.pipeRec {
+		delete(b.activeByID, sessionID)
+		b.activeSessions.Store(int64(len(b.activeByID)))
+	}
 	b.mu.Unlock()
 	select {
 	case peerB := <-slot.paired:
-		_ = peerB.Close()
+		slot.connBRef.Store(peerB)
 	default:
 	}
-	_ = conn.Close()
+	stop()
 }
 
 func (b *Broker) pipeFullDuplex(
 	sessionID string,
+	pipeRec *activeRelayPipe,
 	connA, connB *websocket.Conn,
 	chAB <-chan wsFrame,
 	aExited <-chan struct{},
@@ -336,15 +352,6 @@ func (b *Broker) pipeFullDuplex(
 	lastActivity *atomic.Int64,
 	readLoop func(src *websocket.Conn, dstCh chan<- wsFrame),
 ) {
-	pipeRec := &activeRelayPipe{
-		sessionID: sessionID,
-		startedAt: time.Now(),
-		stop:      stop,
-	}
-	b.mu.Lock()
-	b.activeByID[sessionID] = pipeRec
-	b.activeSessions.Store(int64(len(b.activeByID)))
-	b.mu.Unlock()
 	defer func() {
 		stop()
 		<-aExited

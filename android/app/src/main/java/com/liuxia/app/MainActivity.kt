@@ -19,6 +19,7 @@ import com.liuxia.core.ui.LiuxiaTheme
 
 class MainActivity : ComponentActivity() {
     private var incomingShareUrisState = mutableStateOf<List<Uri>>(emptyList())
+    private var incomingShareTextState = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -26,7 +27,9 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
         }
-        handleIncomingShareIntent(intent)
+        if (savedInstanceState == null) {
+            handleIncomingShareIntent(intent)
+        }
 
         val app = application as LiuxiaApplication
         setContent {
@@ -35,6 +38,7 @@ class MainActivity : ComponentActivity() {
             var customAccentArgb by remember { mutableStateOf(app.endpointStore.getCustomAccentArgb()) }
             var hapticsEnabled by remember { mutableStateOf(app.endpointStore.isHapticsEnabled()) }
             val incomingShares by incomingShareUrisState
+            val incomingShareText by incomingShareTextState
             val systemDark = isSystemInDarkTheme()
             val resolvedDark = when (themeMode) {
                 "dark" -> true
@@ -75,7 +79,15 @@ class MainActivity : ComponentActivity() {
                     processingWorkDir = app.processingWorkDir,
                     ocrRootDir = app.ocrRootDir,
                     externalIncomingUris = incomingShares,
-                    onConsumeExternalIncomingUris = { incomingShareUrisState.value = emptyList() },
+                    onConsumeExternalIncomingUris = {
+                        incomingShareUrisState.value = emptyList()
+                        clearConsumedShareIntent()
+                    },
+                    externalIncomingText = incomingShareText,
+                    onConsumeExternalIncomingText = {
+                        incomingShareTextState.value = null
+                        clearConsumedShareIntent()
+                    },
                     themeMode = themeMode,
                     themePreset = themePreset,
                     customAccentArgb = customAccentArgb,
@@ -108,6 +120,16 @@ class MainActivity : ComponentActivity() {
         handleIncomingShareIntent(intent)
     }
 
+    private fun clearConsumedShareIntent() {
+        intent?.let { cur ->
+            if (cur.action == Intent.ACTION_SEND || cur.action == Intent.ACTION_SEND_MULTIPLE) {
+                cur.action = Intent.ACTION_MAIN
+                cur.removeExtra(Intent.EXTRA_STREAM)
+                cur.removeExtra(Intent.EXTRA_TEXT)
+            }
+        }
+    }
+
     private fun handleIncomingShareIntent(intent: Intent?) {
         if (intent == null) return
         val extracted: List<Uri> = when (intent.action) {
@@ -132,6 +154,13 @@ class MainActivity : ComponentActivity() {
         }
         if (extracted.isNotEmpty()) {
             incomingShareUrisState.value = extracted
+            return
+        }
+        if (intent.action == Intent.ACTION_SEND) {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+            if (!sharedText.isNullOrBlank()) {
+                incomingShareTextState.value = sharedText
+            }
         }
     }
 }

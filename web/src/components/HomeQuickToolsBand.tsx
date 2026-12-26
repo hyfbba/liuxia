@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { StreamingSha256 } from '../protocol/sha256';
 import { formatBytes } from '../protocol/filename';
+import { copyTextReliable } from '../protocol/clipboard';
 import { FileDropInput } from './FileDropInput';
 import { IconCheck, IconLock, IconShield } from './Icons';
 
@@ -211,8 +212,14 @@ export function HomeQuickToolsBand({
                       className="btn btn-secondary btn-sm"
                       disabled={!hashHex || hashing}
                       onClick={() => {
-                        navigator.clipboard?.writeText(hashHex);
-                        setCopiedHash(true);
+                        void copyTextReliable(hashHex).then((ok) => {
+                          if (ok) {
+                            setCopiedHash(true);
+                            window.setTimeout(() => setCopiedHash(false), 2000);
+                          } else {
+                            setHashError('当前环境不支持自动复制，请长按或手动选中上方指纹复制');
+                          }
+                        });
                       }}
                     >
                       <IconCheck size={14} />

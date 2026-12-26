@@ -362,3 +362,51 @@ func TestRelayKillSwitchAndDuplicateSessionGuard(t *testing.T) {
 		t.Fatalf("expected 0 active sessions after DisconnectSession, got %d", broker.Stats().ActiveSessions)
 	}
 }
+
+func TestRelayLargeFrameAtMinRateDoesNotDeadlock(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "relay_large_frame.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer db.Close()
+
+	tokens := staticValidator{"big-1": "tok-big-1"}
+	broker := relay.NewBroker(db, tokens)
+	// Minimum rate (64 KB/s) with a 384 KB frame (> old 256 KB burst) must NOT deadlock
+	broker.ReloadSettings(store.RelaySettings{
+		RelayEnabled:          true,
+		MaxConcurrentSessions: 4,
+		MaxBytesPerSec:        64 * 1024,
+		GlobalMaxBytesPerSec:  64 * 1024,
+		IdleTimeoutSec:        10,
+	})
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/ws/relay/{sessionId}", broker.ServeWS)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ws/relay/big-1?token=tok-big-1"
+	sender, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial sender: %v", err)
+	}
+	defer sender.Close()
+	receiver, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial receiver: %v", err)
+	}
+	defer receiver.Close()
+
+	bigPayload := bytes.Repeat([]byte("A"), 384*1024)
+	if err := sender.WriteMessage(websocket.BinaryMessage, bigPayload); err != nil {
+		t.Fatalf("write big frame: %v", err)
+	}
+	_ = receiver.SetReadDeadline(time.Now().Add(3 * time.Second))
+	mt, got, err := receiver.ReadMessage()
+	if err != nil {
+		t.Fatalf("expected 384KB frame at 64KB/s rate without deadlock, got err=%v", err)
+	}
+	if mt != websocket.BinaryMessage || len(got) != len(bigPayload) {
+		t.Fatalf("unexpected frame type=%d len=%d", mt, len(got))
+	}
+}

@@ -212,16 +212,16 @@ fun TransferScreen(
                             AndroidChannelMode.IDLE -> if (state.offlineLanUrl != null) "纯内网直连中" else "等待连接"
                         },
                         containerColor = when (state.channelMode) {
-                            AndroidChannelMode.LAN_WEBRTC -> LiuxiaColors.SuccessTint
+                            AndroidChannelMode.LAN_WEBRTC -> MaterialTheme.colorScheme.secondaryContainer
                             AndroidChannelMode.RELAY_ZERO_DISK -> MaterialTheme.colorScheme.secondaryContainer
                             AndroidChannelMode.LAN_FAILED, AndroidChannelMode.CONNECTING -> LiuxiaColors.WarningTint
-                            AndroidChannelMode.IDLE -> if (state.offlineLanUrl != null) LiuxiaColors.SuccessTint else MaterialTheme.colorScheme.surfaceVariant
+                            AndroidChannelMode.IDLE -> if (state.offlineLanUrl != null) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant
                         },
                         contentColor = when (state.channelMode) {
-                            AndroidChannelMode.LAN_WEBRTC -> LiuxiaColors.Success
+                            AndroidChannelMode.LAN_WEBRTC -> MaterialTheme.colorScheme.onSecondaryContainer
                             AndroidChannelMode.RELAY_ZERO_DISK -> MaterialTheme.colorScheme.onSecondaryContainer
-                            AndroidChannelMode.LAN_FAILED, AndroidChannelMode.CONNECTING -> LiuxiaColors.Warning
-                            AndroidChannelMode.IDLE -> if (state.offlineLanUrl != null) LiuxiaColors.Success else MaterialTheme.colorScheme.onSurfaceVariant
+                            AndroidChannelMode.LAN_FAILED, AndroidChannelMode.CONNECTING -> MaterialTheme.colorScheme.tertiary
+                            AndroidChannelMode.IDLE -> if (state.offlineLanUrl != null) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
                         },
                         showDot = isConnected || state.offlineLanUrl != null
                     )
@@ -290,6 +290,22 @@ fun TransferScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // Queued System Shares waiting for LAN connection (prevents dropping files on cold start!)
+        if (state.queuedExternalShareCount > 0) {
+            item {
+                LiuxiaSectionCard(
+                    title = "待发送系统分享（${state.queuedExternalShareCount} 个文件）",
+                    subtitle = "配对电脑网页或开启「纯内网双向传」后将自动推送",
+                    leadingIcon = Icons.Rounded.UploadFile,
+                    trailing = {
+                        TextButton(onClick = coordinator::clearQueuedExternalShares) {
+                            Text("清空", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                ) {}
             }
         }
 
@@ -427,20 +443,37 @@ fun TransferScreen(
 
                 // Primary hero actions on dark obsidian surface
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    LiuxiaPrimaryButton(
-                        text = "扫码连电脑",
-                        icon = Icons.Rounded.QrCodeScanner,
-                        onClick = onOpenQrScanner,
-                        onDarkSurface = true,
-                        modifier = Modifier.weight(1.1f)
-                    )
-                    LiuxiaOutlineButton(
-                        text = if (state.offlineLanUrl != null) "关闭纯内网" else "纯内网双向传",
-                        icon = Icons.Rounded.WifiTethering,
-                        onClick = { coordinator.toggleOfflineLanServer() },
-                        onDarkSurface = true,
-                        modifier = Modifier.weight(1.05f)
-                    )
+                    if (isConnected) {
+                        LiuxiaPrimaryButton(
+                            text = "推送千兆 TCP 直连",
+                            icon = Icons.Rounded.WifiTethering,
+                            onClick = { coordinator.pushLanTurboToPeer() },
+                            onDarkSurface = true,
+                            modifier = Modifier.weight(1.15f)
+                        )
+                        LiuxiaOutlineButton(
+                            text = if (state.offlineLanUrl != null) "关闭纯内网" else "本机纯内网",
+                            icon = Icons.Rounded.QrCodeScanner,
+                            onClick = { coordinator.toggleOfflineLanServer() },
+                            onDarkSurface = true,
+                            modifier = Modifier.weight(0.95f)
+                        )
+                    } else {
+                        LiuxiaPrimaryButton(
+                            text = "扫码连电脑",
+                            icon = Icons.Rounded.QrCodeScanner,
+                            onClick = onOpenQrScanner,
+                            onDarkSurface = true,
+                            modifier = Modifier.weight(1.1f)
+                        )
+                        LiuxiaOutlineButton(
+                            text = if (state.offlineLanUrl != null) "关闭纯内网" else "纯内网双向传",
+                            icon = Icons.Rounded.WifiTethering,
+                            onClick = { coordinator.toggleOfflineLanServer() },
+                            onDarkSurface = true,
+                            modifier = Modifier.weight(1.05f)
+                        )
+                    }
                 }
 
                 // Bidirectional Pure-LAN Workbench status when active
@@ -575,7 +608,7 @@ fun TransferScreen(
                     title = "${state.activeLabel}$speedText",
                     trailing = {
                         TextButton(onClick = coordinator::cancelActiveTransfer) {
-                            Text("取消传输", color = LiuxiaColors.Danger)
+                            Text("取消传输", color = MaterialTheme.colorScheme.error)
                         }
                     }
                 ) {
@@ -774,7 +807,7 @@ fun TransferScreen(
                                     Icon(
                                         imageVector = Icons.Rounded.DeleteOutline,
                                         contentDescription = "删除本地文件",
-                                        tint = LiuxiaColors.Danger
+                                        tint = MaterialTheme.colorScheme.error
                                     )
                                 }
                             }

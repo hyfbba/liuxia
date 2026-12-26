@@ -26,6 +26,12 @@ export function ResourcesPanel() {
 
   useEffect(load, []);
 
+  useEffect(() => {
+    return () => {
+      abortRef.current?.();
+    };
+  }, []);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!file) {

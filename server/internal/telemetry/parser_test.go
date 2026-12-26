@@ -15,6 +15,9 @@ func TestAnalyzeDiagnosticMedia3AndAppFrame(t *testing.T) {
 	at android.os.Handler.dispatchMessage(Handler.java:106)`
 
 	parsed := AnalyzeDiagnostic("media", "ExportException", trace, "压缩 4K 视频失败")
+	if parsed.ExceptionClass != "ExportException" {
+		t.Fatalf("expected ExportException (must not overwrite from at handleError frame), got %q", parsed.ExceptionClass)
+	}
 	if parsed.Category != "音视频硬件编解码" {
 		t.Fatalf("expected Media3 category, got %q", parsed.Category)
 	}

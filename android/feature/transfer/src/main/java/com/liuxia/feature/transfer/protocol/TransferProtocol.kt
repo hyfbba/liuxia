@@ -31,6 +31,8 @@ object TransferProtocol {
         data class FileDone(val transferId: String, val fileId: Int, val sha256: String, val totalChunks: Int = 0) : Control
         data class FileAck(val transferId: String, val fileId: Int, val verified: Boolean) : Control
         data class TextMessage(val id: String, val text: String, val timestamp: Long) : Control
+        data object RequestLanTurbo : Control
+        data class LanTurboInfo(val url: String, val error: String = "") : Control
         data class Unknown(val type: String) : Control
     }
 
@@ -110,6 +112,18 @@ object TransferProtocol {
             put("timestamp", timestamp)
         }.toString()
 
+    fun encodeRequestLanTurbo(): String =
+        JSONObject().apply {
+            put("type", "REQUEST_LAN_TURBO")
+        }.toString()
+
+    fun encodeLanTurboInfo(url: String, error: String = ""): String =
+        JSONObject().apply {
+            put("type", "LAN_TURBO_INFO")
+            put("url", url)
+            if (error.isNotBlank()) put("error", error)
+        }.toString()
+
     fun parseControl(rawJson: String): Control {
         val obj = JSONObject(rawJson)
         return when (val type = obj.optString("type")) {
@@ -166,6 +180,11 @@ object TransferProtocol {
                 obj.optString("id", ""),
                 obj.optString("text", ""),
                 obj.optLong("timestamp", 0L)
+            )
+            "REQUEST_LAN_TURBO" -> Control.RequestLanTurbo
+            "LAN_TURBO_INFO" -> Control.LanTurboInfo(
+                url = obj.optString("url", ""),
+                error = obj.optString("error", "")
             )
             else -> Control.Unknown(type)
         }

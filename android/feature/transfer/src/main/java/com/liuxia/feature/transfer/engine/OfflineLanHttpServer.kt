@@ -133,6 +133,7 @@ class OfflineLanHttpServer(
 
     fun start(fileToShare: File? = null): String? {
         stop()
+        val ip = resolveLanIpv4() ?: return null
         sharedEntries.clear()
         clipboardMessages.clear()
         if (fileToShare != null) {
@@ -148,7 +149,6 @@ class OfflineLanHttpServer(
         val pool = Executors.newFixedThreadPool(MAX_WORKERS)
         workerPool = pool
         running = true
-        val ip = resolveLanIpv4() ?: "127.0.0.1"
         val url = "http://$ip:${ss.localPort}/?pin=$pinCode"
 
         thread(name = "liuxia-offline-http", isDaemon = true) {
@@ -207,6 +207,9 @@ class OfflineLanHttpServer(
             when {
                 (method == "GET" || method == "HEAD") && cleanPath == "/download" -> {
                     handleDownload(path, headers, out, headOnly = method == "HEAD")
+                }
+                method == "GET" && cleanPath == "/files" -> {
+                    handleListFiles(out)
                 }
                 method == "POST" && cleanPath == "/upload" -> {
                     handleUpload(path, headers, input, out)
@@ -280,19 +283,30 @@ class OfflineLanHttpServer(
             append("X-Content-Type-Options: nosniff\r\n")
             append("Connection: close\r\n\r\n")
         }
-        out.write(header.toByteArray(Charsets.UTF_8))
-        out.flush()
-        if (headOnly || contentLength == 0L) return
 
+        if (headOnly || contentLength == 0L) {
+            out.write(header.toByteArray(Charsets.UTF_8))
+            out.flush()
+            return
+        }
+
+        // Open underlying file/stream BEFORE sending 200/206 headers so unreadable files return 404 instead of 0-byte 200 OK
         val backingFile = entry.file
         if (backingFile != null) {
-            RandomAccessFile(backingFile, "r").use { raf ->
-                if (startOffset > 0L) raf.seek(startOffset)
+            val raf = runCatching { RandomAccessFile(backingFile, "r") }.getOrNull()
+            if (raf == null) {
+                writeSimpleResponse(out, "404 Not Found", "text/plain; charset=utf-8", "源文件已不可读取")
+                return
+            }
+            raf.use { reader ->
+                if (startOffset > 0L) reader.seek(startOffset)
+                out.write(header.toByteArray(Charsets.UTF_8))
+                out.flush()
                 val buf = ByteArray(STREAM_BUF_BYTES)
                 var remaining = contentLength
                 while (remaining > 0L && running) {
                     val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                    val n = raf.read(buf, 0, toRead)
+                    val n = reader.read(buf, 0, toRead)
                     if (n <= 0) break
                     out.write(buf, 0, n)
                     remaining -= n
@@ -302,12 +316,17 @@ class OfflineLanHttpServer(
             return
         }
 
-        val opener = entry.streamOpener ?: return
-        val rawStream = opener() ?: return
+        val rawStream = entry.streamOpener?.invoke()
+        if (rawStream == null) {
+            writeSimpleResponse(out, "404 Not Found", "text/plain; charset=utf-8", "源文件授权已失效或无法读取")
+            return
+        }
         BufferedInputStream(rawStream, STREAM_BUF_BYTES).use { input ->
             if (startOffset > 0L) {
                 skipFully(input, startOffset)
             }
+            out.write(header.toByteArray(Charsets.UTF_8))
+            out.flush()
             val buf = ByteArray(STREAM_BUF_BYTES)
             var remaining = if (contentLength > 0L) contentLength else Long.MAX_VALUE
             while (remaining > 0L && running) {
@@ -334,6 +353,23 @@ class OfflineLanHttpServer(
                 remaining -= n
             }
         }
+    }
+
+    private fun handleListFiles(out: OutputStream) {
+        val arr = JSONArray()
+        sharedEntries.filter { it.isAvailable() }.forEach { entry ->
+            val len = entry.currentLength()
+            arr.put(
+                JSONObject().apply {
+                    put("id", entry.id)
+                    put("name", entry.name)
+                    put("sizeBytes", len)
+                    put("sizeLabel", formatBytes(len))
+                }
+            )
+        }
+        val json = JSONObject().put("files", arr).toString()
+        writeSimpleResponse(out, "200 OK", "application/json; charset=utf-8", json)
     }
 
     private fun handleListMessages(out: OutputStream) {
@@ -424,11 +460,16 @@ class OfflineLanHttpServer(
             }
             committed = true
             onUploadCompleted?.invoke(cleanName, written, ref)
+            val respJson = JSONObject().apply {
+                put("status", "ok")
+                put("name", cleanName)
+                put("size", written)
+            }.toString()
             writeSimpleResponse(
                 out,
                 "200 OK",
                 "application/json; charset=utf-8",
-                """{"status":"ok","name":"${escapeHtml(cleanName)}","size":$written}"""
+                respJson
             )
         } catch (t: Throwable) {
             if (!committed) {
@@ -467,15 +508,17 @@ body{margin:0;background:#fafafa;color:#0a0a0a;font-family:-apple-system,"PingFa
 .msg{padding:9px 12px;border-radius:8px;background:#fafafa;border:1px solid #e4e4e7;cursor:pointer;display:grid;gap:2px}
 </style></head><body><div class="wrap">
 <div class="hero"><span class="pill">千兆纯内网 TCP 直连 · 0 B 服务器流量</span><h2 style="margin:10px 0 4px">流匣纯内网满速互传</h2><div style="opacity:.68;font-size:13px">直连路由器内网满速 TCP 通道，支持大文件 HTTP 断点续传、零拷贝读取与纯内网双向文字同步。</div></div>
-<div class="card"><h3 style="margin:0;font-size:16px">从电脑发送文件到手机</h3>
-<div id="drop" class="drop"><input id="fi" type="file" multiple hidden><div style="font-weight:600">拖拽文件到这里，或点击选择电脑文件</div><div class="muted">支持几百 MB / GB 级大视频、相册、文档、安装包直存手机流匣目录</div></div>
+<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><h3 style="margin:0;font-size:16px">从电脑发送文件到手机</h3><button id="cancelUp" class="btn" type="button" style="display:none;background:#c92a2a">取消发送</button></div>
+<div id="drop" class="drop"><input id="fi" type="file" multiple hidden><div style="font-weight:600">拖拽文件到这里，或点击选择电脑文件</div><div class="muted">支持几百 MB / GB 级大视频、相册、文档、安装包原生千兆 TCP 满速直存手机流匣目录</div></div>
 <div class="bar"><div id="fill" class="fill"></div></div><div id="tip" class="muted">就绪</div></div>
-<div class="card"><h3 style="margin:0;font-size:16px">从手机下载文件到电脑（${entries.size}）</h3>$filesHtml</div>
+<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><h3 id="filesTitle" style="margin:0;font-size:16px">从手机下载文件到电脑（${entries.size}）</h3><span class="muted">手机端新增文件 2 秒自动同步</span></div><div id="fileList" style="display:grid;gap:8px">$filesHtml</div></div>
 <div class="card"><h3 style="margin:0;font-size:16px">纯内网双向剪贴板与文字快传</h3>
 <div style="display:flex;gap:8px"><input id="txt" class="inp" placeholder="输入链接或文字，直接发给手机（0 服务器流量）..."><button id="sendTxt" class="btn" type="button">发送</button></div>
 <div id="msgs" style="display:grid;gap:8px"></div></div>
 </div><script>
-const pin="$pinCode",drop=document.getElementById("drop"),fi=document.getElementById("fi"),tip=document.getElementById("tip"),fill=document.getElementById("fill"),txt=document.getElementById("txt"),sendTxt=document.getElementById("sendTxt"),msgs=document.getElementById("msgs");
+const pin="$pinCode",drop=document.getElementById("drop"),fi=document.getElementById("fi"),tip=document.getElementById("tip"),fill=document.getElementById("fill"),cancelUp=document.getElementById("cancelUp"),fileList=document.getElementById("fileList"),filesTitle=document.getElementById("filesTitle"),txt=document.getElementById("txt"),sendTxt=document.getElementById("sendTxt"),msgs=document.getElementById("msgs");
+let activeXhr=null,abortAll=false;
+cancelUp.onclick=()=>{abortAll=true;if(activeXhr)activeXhr.abort();};
 drop.onclick=()=>fi.click();
 drop.ondragover=e=>{e.preventDefault();drop.classList.add("over")};
 drop.ondragleave=()=>drop.classList.remove("over");
@@ -483,24 +526,76 @@ drop.ondrop=e=>{e.preventDefault();drop.classList.remove("over");uploadAll(e.dat
 fi.onchange=()=>uploadAll(fi.files);
 async function uploadAll(list){
   if(!list||!list.length)return;
+  abortAll=false;cancelUp.style.display="inline-flex";
   try{
     for(let i=0;i<list.length;i++){
-      const f=list[i],t0=performance.now();tip.textContent="正在发送 "+(i+1)+"/"+list.length+"："+f.name;
+      if(abortAll)throw new Error("已手动取消发送");
+      const f=list[i],t0=performance.now();
+      let winT=t0,winB=0,instMbps="0.0";
+      tip.textContent="正在发送 "+(i+1)+"/"+list.length+"："+f.name;
       await new Promise((res,rej)=>{
-        const xhr=new XMLHttpRequest();
+        const xhr=new XMLHttpRequest();activeXhr=xhr;
         xhr.open("POST","/upload?pin="+encodeURIComponent(pin)+"&name="+encodeURIComponent(f.name));
-        xhr.upload.onprogress=e=>{if(e.lengthComputable){const pct=Math.round(e.loaded/e.total*100);const mbps=(e.loaded/1048576/Math.max(0.05,(performance.now()-t0)/1000)).toFixed(1);fill.style.width=pct+"%";tip.textContent="正在发送 "+(i+1)+"/"+list.length+"："+f.name+"（"+pct+"% · "+mbps+" MB/s）";}};
-        xhr.onload=()=>xhr.status===200?res():rej(new Error("上传失败（HTTP "+xhr.status+"）"));
-        xhr.onerror=()=>rej(new Error("网络连接中断，请检查同局域网连接"));
+        xhr.upload.onprogress=e=>{
+          if(e.lengthComputable){
+            const now=performance.now(),pct=Math.round(e.loaded/e.total*100);
+            const dt=(now-winT)/1000;
+            if(dt>=0.35){instMbps=((e.loaded-winB)/1048576/dt).toFixed(1);winT=now;winB=e.loaded;}
+            else if(winB===0){instMbps=(e.loaded/1048576/Math.max(0.05,(now-t0)/1000)).toFixed(1);}
+            fill.style.width=pct+"%";
+            tip.textContent="正在发送 "+(i+1)+"/"+list.length+"："+f.name+"（"+pct+"% · "+instMbps+" MB/s）";
+          }
+        };
+        xhr.onload=()=>{activeXhr=null;xhr.status===200?res():rej(new Error("上传失败（HTTP "+xhr.status+"）"));};
+        xhr.onabort=()=>{activeXhr=null;rej(new Error("已手动取消发送"));};
+        xhr.onerror=()=>{activeXhr=null;rej(new Error("网络连接中断，请检查同局域网连接"));};
         xhr.send(f);
       });
     }
-    fill.style.width="100%";tip.textContent="全部 "+list.length+" 个文件已极速送达手机！";
+    fill.style.width="100%";tip.textContent="全部 "+list.length+" 个文件已原生千兆直达手机！";
   }catch(err){
-    fill.style.width="0%";tip.textContent="传输失败："+(err&&err.message?err.message:"请重新尝试");
+    fill.style.width="0%";tip.textContent="传输提示："+(err&&err.message?err.message:"请重新尝试");
   }finally{
-    fi.value="";
+    activeXhr=null;cancelUp.style.display="none";fi.value="";
   }
+}
+let lastFilesSig="";
+async function loadFiles(){
+  try{
+    const r=await fetch("/files?pin="+encodeURIComponent(pin));
+    if(!r.ok)return;
+    const d=await r.json();
+    const list=d.files||[];
+    const sig=list.map(x=>x.id+":"+x.sizeBytes).join("|");
+    if(sig===lastFilesSig)return;
+    lastFilesSig=sig;
+    filesTitle.textContent="从手机下载文件到电脑（"+list.length+"）";
+    fileList.innerHTML="";
+    if(!list.length){
+      const p=document.createElement("p");p.className="muted";p.style.margin="0";
+      p.textContent="手机端暂未添加待下载文件，可在手机端直接勾选相册/视频/应用加入，或直接在上方拖拽电脑文件发给手机。";
+      fileList.appendChild(p);return;
+    }
+    list.forEach(item=>{
+      const row=document.createElement("div");row.className="row";
+      const left=document.createElement("div");
+      const b=document.createElement("b");b.textContent=item.name;
+      const sub=document.createElement("div");sub.className="muted";sub.textContent=item.sizeLabel+" · 支持千兆断点续传";
+      left.appendChild(b);left.appendChild(sub);
+      const a=document.createElement("a");a.className="btn";a.href="/download?id="+encodeURIComponent(item.id)+"&pin="+encodeURIComponent(pin);a.textContent="满速保存";
+      row.appendChild(left);row.appendChild(a);fileList.appendChild(row);
+    });
+  }catch(e){}
+}
+async function copyPlain(text){
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    try{await navigator.clipboard.writeText(text);return true;}catch(e){}
+  }
+  try{
+    const ta=document.createElement("textarea");ta.value=text;ta.style.position="fixed";ta.style.opacity="0";
+    document.body.appendChild(ta);ta.focus();ta.select();
+    const ok=document.execCommand("copy");document.body.removeChild(ta);return !!ok;
+  }catch(e){return false;}
 }
 async function loadMsgs(){
   try{
@@ -513,7 +608,7 @@ async function loadMsgs(){
       const s=document.createElement("div");s.className="muted";s.textContent=m.sender+"（点击复制）";
       const t=document.createElement("div");t.textContent=m.text;
       div.appendChild(s);div.appendChild(t);
-      div.onclick=()=>{navigator.clipboard&&navigator.clipboard.writeText(m.text);s.textContent=m.sender+"（已复制）";};
+      div.onclick=async()=>{const ok=await copyPlain(m.text);s.textContent=m.sender+(ok?"（已复制）":"（请手动选中复制）");};
       msgs.appendChild(div);
     });
   }catch(e){}
@@ -525,7 +620,7 @@ async function doSendMsg(){
 }
 sendTxt.onclick=doSendMsg;
 txt.onkeydown=e=>{if(e.key==="Enter")doSendMsg()};
-loadMsgs();setInterval(loadMsgs,3000);
+loadFiles();loadMsgs();setInterval(()=>{loadFiles();loadMsgs();},2500);
 </script></body></html>"""
     }
 
@@ -595,10 +690,13 @@ loadMsgs();setInterval(loadMsgs,3000);
             for (iface in ifaces) {
                 if (!runCatching { iface.isUp && !iface.isLoopback && !iface.isVirtual }.getOrDefault(false)) continue
                 val n = iface.name.lowercase()
+                // Exclude cellular/VPN/tunnel/dummy interfaces so LAN URL never advertises unreachable carrier/VPN IPs
+                if (n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("tun") ||
+                    n.startsWith("ppp") || n.startsWith("dummy") || n.startsWith("lo") || n.startsWith("wg")
+                ) continue
                 val priority = when {
                     n.startsWith("wlan") || n.startsWith("swlan") || n.startsWith("ap") -> 0
                     n.startsWith("eth") || n.startsWith("en") -> 1
-                    n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("tun") || n.startsWith("ppp") || n.startsWith("dummy") -> 9
                     else -> 4
                 }
                 for (addr in iface.inetAddresses.toList()) {

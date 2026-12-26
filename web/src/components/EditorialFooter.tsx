@@ -13,7 +13,8 @@ export function EditorialFooter({ onNavigate, onTriggerDownload }: EditorialFoot
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const dlUrl = `${window.location.origin}/dl/latest?abi=arm64-v8a`;
+    // Route QR through SPA homepage with ?download= so WeChat/QQ scanners automatically see WeChatGuideOverlay
+    const dlUrl = `${window.location.origin}/?download=arm64-v8a`;
     QRCode.toString(dlUrl, {
       type: 'svg',
       margin: 1,

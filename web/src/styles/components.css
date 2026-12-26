@@ -178,19 +178,22 @@
   border: 1px solid var(--border-hairline);
 }
 
-.notice-success {
+.notice-success,
+.notice-banner-success {
   background: var(--success-tint);
   color: var(--success);
   border-color: var(--success-border);
 }
 
-.notice-warning {
+.notice-warning,
+.notice-banner-warning {
   background: var(--warning-tint);
   color: var(--warning);
   border-color: var(--warning-border);
 }
 
-.notice-danger {
+.notice-danger,
+.notice-banner-danger {
   background: var(--danger-tint);
   color: var(--danger);
   border-color: var(--danger-border);

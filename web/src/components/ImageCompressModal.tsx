@@ -80,7 +80,7 @@ export function ImageCompressModal({
     };
   }, [sourceFile]);
 
-  const buildOutputFile = async (): Promise<File | null> => {
+  const buildOutputFile = async (): Promise<{ file: File; w: number; h: number } | null> => {
     if (!imageEl || !sourceFile) return null;
     let w = imageEl.naturalWidth;
     let h = imageEl.naturalHeight;
@@ -100,7 +100,6 @@ export function ImageCompressModal({
     }
     ctx.drawImage(imageEl, 0, 0, w, h);
 
-    const ext = format === 'image/webp' ? 'webp' : format === 'image/png' ? 'png' : 'jpg';
     const base = sourceFile.name.replace(/\.[^.]+$/, '');
     return new Promise((resolve) => {
       canvas.toBlob(
@@ -109,9 +108,14 @@ export function ImageCompressModal({
             resolve(null);
             return;
           }
-          setPreviewSize(blob.size);
-          setOutDims({ w, h });
-          resolve(new File([blob], `${base}_净化压缩.${ext}`, { type: format }));
+          // Derive extension and MIME from actual encoded blob.type (handles Safari WebP->PNG fallback cleanly)
+          const actualMime = blob.type || format;
+          const ext = actualMime === 'image/webp' ? 'webp' : actualMime === 'image/png' ? 'png' : 'jpg';
+          resolve({
+            file: new File([blob], `${base}_净化压缩.${ext}`, { type: actualMime }),
+            w,
+            h
+          });
         },
         format,
         format === 'image/png' ? undefined : quality
@@ -123,9 +127,10 @@ export function ImageCompressModal({
     if (!imageEl || !sourceFile) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void buildOutputFile().then((f) => {
-        if (!cancelled && f) {
-          setPreviewSize(f.size);
+      void buildOutputFile().then((res) => {
+        if (!cancelled && res) {
+          setPreviewSize(res.file.size);
+          setOutDims({ w: res.w, h: res.h });
         }
       });
     }, 120);
@@ -139,11 +144,14 @@ export function ImageCompressModal({
     setBusy(true);
     setError('');
     try {
-      const outFile = await buildOutputFile();
-      if (!outFile) {
+      const res = await buildOutputFile();
+      if (!res) {
         setError('图片导出失败，请降低输出分辨率后重试');
         return;
       }
+      const outFile = res.file;
+      setPreviewSize(outFile.size);
+      setOutDims({ w: res.w, h: res.h });
       const url = URL.createObjectURL(outFile);
       const a = document.createElement('a');
       a.href = url;
@@ -163,12 +171,12 @@ export function ImageCompressModal({
     setBusy(true);
     setError('');
     try {
-      const outFile = await buildOutputFile();
-      if (!outFile) {
+      const res = await buildOutputFile();
+      if (!res) {
         setError('图片导出失败，请重试');
         return;
       }
-      onSendFile(outFile);
+      onSendFile(res.file);
       onClose();
     } finally {
       setBusy(false);

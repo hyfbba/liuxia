@@ -11,6 +11,7 @@ import {
   type TransferProgress
 } from '../protocol/transferClient';
 import { formatBytes } from '../protocol/filename';
+import { copyTextReliable } from '../protocol/clipboard';
 import { ConfirmSaveModal } from '../components/ConfirmSaveModal';
 import { ImageCompressModal } from '../components/ImageCompressModal';
 import { VaultDrawer } from '../components/VaultDrawer';
@@ -66,7 +67,7 @@ function isMobileUserAgent(): boolean {
   return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
 }
 
-export function TransferPage() {
+export function TransferPage({ search = '' }: { search?: string } = {}) {
   const isMobile = isMobileUserAgent();
   const [deviceName] = useState(() => detectRealDeviceName(isMobile));
   const [pairCode, setPairCode] = useState('');
@@ -91,6 +92,9 @@ export function TransferPage() {
   const [messages, setMessages] = useState<ChatTextMessage[]>([]);
   const [draftText, setDraftText] = useState('');
   const [errorTip, setErrorTip] = useState('');
+  const [lanTurboUrl, setLanTurboUrl] = useState('');
+  const [lanTurboLoading, setLanTurboLoading] = useState(false);
+  const [copiedLanTurbo, setCopiedLanTurbo] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(() => {
     if (typeof window === 'undefined') return false;
@@ -113,10 +117,21 @@ export function TransferPage() {
   const clientRef = useRef<TransferClient | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const autoCleanTempRef = useRef(autoCleanTemp);
+  const autoRemoveAfterSendRef = useRef(autoRemoveAfterSend);
   const autoPairedInviteRef = useRef(false);
   const revokeTimersRef = useRef<number[]>([]);
+  const liveBlobUrlsRef = useRef<Set<string>>(new Set());
   autoCleanTempRef.current = autoCleanTemp;
+  autoRemoveAfterSendRef.current = autoRemoveAfterSend;
   const canPickDirectory = typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function';
+
+  useEffect(() => {
+    const queryStr = search || (typeof window !== 'undefined' ? window.location.search : '');
+    const tool = new URLSearchParams(queryStr).get('tool');
+    if (tool === 'vault') setVaultOpen(true);
+    else if (tool === 'watermark') setWatermarkOpen(true);
+    else if (tool === 'compress') setCompressOpen(true);
+  }, [search]);
 
   useEffect(() => {
     const client = new TransferClient(deviceName, isMobile ? 'mobile' : 'desktop', {
@@ -142,19 +157,51 @@ export function TransferPage() {
         if (ok) {
           setIncomingPair(null);
           setErrorTip('');
+        } else {
+          setPendingOffer(null);
+          setLanTurboUrl('');
+          setLanTurboLoading(false);
+        }
+      },
+      onLanTurboInfo: (info) => {
+        setLanTurboLoading(false);
+        if (info.url) {
+          setLanTurboUrl(info.url);
+          setErrorTip('');
+        } else if (info.error) {
+          setErrorTip(info.error);
         }
       },
       onFileOffer: (offer) => setPendingOffer(offer),
+      onOfferCancelled: (tid) => {
+        setPendingOffer((prev) => (prev?.transferId === tid ? null : prev));
+      },
       onProgress: (p) => {
         const key = `${p.transferId}_${p.fileId}`;
         setProgressMap((prev) => ({ ...prev, [key]: p }));
+        if (autoRemoveAfterSendRef.current && p.direction === 'send' && p.status === 'done' && p.verified === true) {
+          const tid = window.setTimeout(() => {
+            setProgressMap((prev) => {
+              const cur = prev[key];
+              if (!cur || cur.status !== 'done' || !cur.verified) return prev;
+              const next = { ...prev };
+              delete next[key];
+              return next;
+            });
+          }, 1200);
+          revokeTimersRef.current.push(tid);
+        }
       },
       onFileReceived: (rec) => {
+        if (rec.blobUrl) {
+          liveBlobUrlsRef.current.add(rec.blobUrl);
+        }
         // Keep Blob URL alive long enough (10 min) so Chrome/Safari/mobile never truncate multi-hundred-MB downloads!
         if (autoCleanTempRef.current && rec.blobUrl) {
           const urlToFree = rec.blobUrl;
           const tid = window.setTimeout(() => {
             URL.revokeObjectURL(urlToFree);
+            liveBlobUrlsRef.current.delete(urlToFree);
             setReceivedList((prev) =>
               prev.map((item) => (item.blobUrl === urlToFree ? { ...item, blobUrl: undefined } : item))
             );
@@ -172,17 +219,31 @@ export function TransferPage() {
     clientRef.current = client;
     client.connect();
 
-    const handleUnload = () => {
+    const handleBeforeUnload = () => {
       client.disconnect();
     };
-    window.addEventListener('beforeunload', handleUnload);
-    window.addEventListener('pagehide', handleUnload);
+    const handlePageHide = (e: PageTransitionEvent) => {
+      if (!e.persisted) {
+        client.disconnect();
+      }
+    };
+    const handlePageShow = (e: PageTransitionEvent) => {
+      if (e.persisted && clientRef.current === client) {
+        client.connect(window.location.origin, { preserveTransport: true });
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
 
     return () => {
-      window.removeEventListener('beforeunload', handleUnload);
-      window.removeEventListener('pagehide', handleUnload);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
       revokeTimersRef.current.forEach((t) => window.clearTimeout(t));
       revokeTimersRef.current = [];
+      liveBlobUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+      liveBlobUrlsRef.current.clear();
       client.disconnect();
       clientRef.current = null;
     };
@@ -239,42 +300,62 @@ export function TransferPage() {
       fileInputRef.current.value = '';
     }
     setErrorTip('');
-    await clientRef.current?.sendFiles(arr);
+    try {
+      await clientRef.current?.sendFiles(arr);
+    } catch (err) {
+      setErrorTip(err instanceof Error ? err.message : '发送文件失败，请检查设备连接');
+    }
   };
 
   const handleAcceptOffer = async () => {
     if (!pendingOffer) return;
     const offer = pendingOffer;
     setPendingOffer(null);
-    await clientRef.current?.acceptOffer(offer, targetDir);
+    try {
+      await clientRef.current?.acceptOffer(offer, targetDir);
+    } catch (err) {
+      setErrorTip(err instanceof Error ? err.message : '确认接收失败，传输通道可能已断开');
+    }
   };
 
   const handleRejectOffer = async () => {
     if (!pendingOffer) return;
     const id = pendingOffer.transferId;
     setPendingOffer(null);
-    await clientRef.current?.rejectOffer(id);
+    try {
+      await clientRef.current?.rejectOffer(id);
+    } catch {
+      // ignore if transport already closed
+    }
   };
 
   const handleRemoveReceived = (rec: ReceivedFileRecord) => {
     if (rec.blobUrl) {
       URL.revokeObjectURL(rec.blobUrl);
+      liveBlobUrlsRef.current.delete(rec.blobUrl);
     }
     setReceivedList((prev) => prev.filter((item) => item.id !== rec.id));
   };
 
   const handleClearAllRecords = () => {
     receivedList.forEach((rec) => {
-      if (rec.blobUrl) URL.revokeObjectURL(rec.blobUrl);
+      if (rec.blobUrl) {
+        URL.revokeObjectURL(rec.blobUrl);
+        liveBlobUrlsRef.current.delete(rec.blobUrl);
+      }
     });
     setReceivedList([]);
     setProgressMap({});
   };
 
   const handleSendText = async () => {
-    if (!draftText.trim()) return;
-    await clientRef.current?.sendText(draftText);
-    setDraftText('');
+    if (!connected || !draftText.trim()) return;
+    try {
+      await clientRef.current?.sendText(draftText);
+      setDraftText('');
+    } catch (err) {
+      setErrorTip(err instanceof Error ? err.message : '发送文字失败，请检查设备连接');
+    }
   };
 
   const channelLabel = useMemo(() => {
@@ -485,9 +566,14 @@ export function TransferPage() {
                     className="btn btn-secondary btn-sm"
                     onClick={() => {
                       const invite = `${window.location.origin}/transfer?code=${pairCode}`;
-                      void navigator.clipboard?.writeText(invite);
-                      setCopiedInvite(true);
-                      window.setTimeout(() => setCopiedInvite(false), 2000);
+                      void copyTextReliable(invite).then((ok) => {
+                        if (ok) {
+                          setCopiedInvite(true);
+                          window.setTimeout(() => setCopiedInvite(false), 2000);
+                        } else {
+                          setErrorTip(`浏览器未授予剪贴板权限，请手动复制：${invite}`);
+                        }
+                      });
                     }}
                   >
                     <IconCopy size={13} />
@@ -670,6 +756,81 @@ export function TransferPage() {
                 )}
               </div>
 
+              {connected && (
+                <div
+                  className="switch-row"
+                  style={{
+                    marginBlockEnd: 16,
+                    background: lanTurboUrl ? 'var(--success-tint)' : 'var(--surface-page)',
+                    borderColor: lanTurboUrl ? 'rgba(26, 127, 83, 0.28)' : 'var(--border-hairline)',
+                    flexWrap: 'wrap',
+                    gap: 10
+                  }}
+                >
+                  <div style={{ minInlineSize: 200, flex: 1 }}>
+                    <div style={{ fontWeight: 600, fontSize: 13.5, display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <IconWifi size={14} />
+                      <span>
+                        {lanTurboUrl
+                          ? '千兆原生纯内网直连通道已就绪（跑满千兆路由器 · 0 服务器流量）'
+                          : '传几百兆或数 GB 大文件？一键开启千兆原生直连通道'}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--ink-tertiary)', marginBlockStart: 2, wordBreak: 'break-all' }}>
+                      {lanTurboUrl
+                        ? `手机直连地址：${lanTurboUrl}（绕过浏览器加密分片限制，适合超大视频与安装包满速互传）`
+                        : '当前已启用 4 通道无阻塞并发直连；与手机互传超大文件时，可一键拉起手机原生局域网满速页'}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                    {lanTurboUrl ? (
+                      <>
+                        <a
+                          href={lanTurboUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-dark btn-sm"
+                        >
+                          立即打开满速工作台
+                        </a>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => {
+                            void copyTextReliable(lanTurboUrl).then((ok) => {
+                              if (ok) {
+                                setCopiedLanTurbo(true);
+                                window.setTimeout(() => setCopiedLanTurbo(false), 2000);
+                              } else {
+                                setErrorTip(`请手动复制千兆直连地址：${lanTurboUrl}`);
+                              }
+                            });
+                          }}
+                        >
+                          <IconCopy size={13} />
+                          <span>{copiedLanTurbo ? '已复制' : '复制地址'}</span>
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-dark btn-sm"
+                        disabled={lanTurboLoading}
+                        onClick={() => {
+                          setLanTurboLoading(true);
+                          void clientRef.current?.requestLanTurbo().catch((err) => {
+                            setLanTurboLoading(false);
+                            setErrorTip(err instanceof Error ? err.message : '拉起千兆直连通道失败');
+                          });
+                        }}
+                      >
+                        {lanTurboLoading ? '正在拉起手机通道...' : '一键开启千兆直连'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               <div
                 className={`dropzone ${isDragging ? 'dragging' : ''}`}
                 onDragOver={(e) => {
@@ -715,7 +876,7 @@ export function TransferPage() {
                   value={draftText}
                   onChange={(e) => setDraftText(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && connected && draftText.trim()) {
                       void handleSendText();
                     }
                   }}
@@ -866,7 +1027,11 @@ export function TransferPage() {
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
-                        onClick={() => void navigator.clipboard?.writeText(m.text)}
+                        onClick={() =>
+                          void copyTextReliable(m.text).then((ok) => {
+                            if (!ok) setErrorTip('复制失败，请手动选中文字复制');
+                          })
+                        }
                       >
                         <IconCopy size={14} />
                         <span>复制</span>

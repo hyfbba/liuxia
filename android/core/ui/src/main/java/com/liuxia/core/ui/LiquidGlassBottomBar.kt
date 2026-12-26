@@ -1,6 +1,8 @@
 package com.liuxia.core.ui
 
+import android.graphics.RuntimeShader
 import android.os.Build
+import androidx.annotation.RequiresApi
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.EaseOut
@@ -33,7 +35,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -42,17 +43,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -65,8 +70,8 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastCoerceIn
@@ -85,13 +90,11 @@ import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sign
-import kotlin.math.sin
 
 data class LiquidNavTab(
     val id: String,
@@ -106,192 +109,186 @@ fun rememberLiuxiaBackdrop(): LayerBackdrop = rememberLayerBackdrop()
 
 fun Modifier.liuxiaBackdropSource(backdrop: LayerBackdrop): Modifier = this.layerBackdrop(backdrop)
 
+private const val INTERACTIVE_HIGHLIGHT_AGSL = """
+uniform float2 size;
+layout(color) uniform half4 color;
+uniform float radius;
+uniform float2 position;
+
+half4 main(float2 coord) {
+    float dist = distance(coord, position);
+    float intensity = smoothstep(radius, radius * 0.35, dist);
+    return color * intensity;
+}
+"""
+
 /**
- * Kyant0/AndroidLiquidGlass DampedDragAnimation physics refined for silky zero-jitter Compose Android:
- * - Single coordinated Job per animation channel (move / press / velocity) prevents competing springs.
- * - Symmetric horizontal stretch (`abs(velocity)`) avoids direction-flip pops.
- * - `targetValue` updates synchronously before coroutine launch so LaunchedEffect never fights user gestures.
+ * Compose state bridge wrapping [LiquidDockPhysicsEngine] with a single frame-locked `withFrameNanos`
+ * driver so:
+ * - High-rate 240Hz/480Hz touch input NEVER starves or cancels spring coroutines.
+ * - All frame-rate reads happen inside `graphicsLayer` / `drawBackdrop` / `drawWithContent` (0 recompositions/frame).
+ * - Loop stops automatically at rest (0% idle CPU/GPU overhead).
  */
-private class LiquidDockPhysics(
+private class LiquidDockController(
     private val scope: CoroutineScope,
-    initialValue: Float,
-    private val valueRange: ClosedFloatingPointRange<Float>,
-    private val initialScale: Float = 1f,
-    private val pressedScale: Float = 78f / 56f
+    initialIndex: Float,
+    private val tabCount: Int
 ) {
-    private val tapValueSpec = spring<Float>(dampingRatio = 0.92f, stiffness = 520f, visibilityThreshold = 0.001f)
-    private val velocitySpec = spring<Float>(dampingRatio = 0.90f, stiffness = 360f, visibilityThreshold = 0.01f)
-    private val pressSpec = spring<Float>(dampingRatio = 1f, stiffness = 700f, visibilityThreshold = 0.001f)
-    private val scaleXSpec = spring<Float>(dampingRatio = 0.82f, stiffness = 420f, visibilityThreshold = 0.001f)
-    private val scaleYSpec = spring<Float>(dampingRatio = 0.86f, stiffness = 420f, visibilityThreshold = 0.001f)
+    private val engine = LiquidDockPhysicsEngine(
+        initialIndex = initialIndex,
+        maxIndex = (tabCount - 1).coerceAtLeast(1).toFloat()
+    )
 
-    private val valueAnim = Animatable(initialValue, 0.001f)
-    private val velocityAnim = Animatable(0f, 0.05f)
-    private val pressAnim = Animatable(0f, 0.001f)
-    private val scaleXAnim = Animatable(initialScale, 0.001f)
-    private val scaleYAnim = Animatable(initialScale, 0.001f)
-    private val offsetAnim = Animatable(0f, 0.5f)
+    var pos by mutableFloatStateOf(engine.pos)
+        private set
+    var press by mutableFloatStateOf(engine.press)
+        private set
+    var combinedScaleX by mutableFloatStateOf(engine.combinedScaleX())
+        private set
+    var combinedScaleY by mutableFloatStateOf(engine.combinedScaleY())
+        private set
+    var panelDragPx by mutableFloatStateOf(engine.panelDragPx)
+        private set
 
-    // Direct synchronous UI-thread state during active touch drag:
-    // Eliminates 240Hz/480Hz touch-sampling coroutine cancellation starvation completely!
-    private var dragOverrideValue by mutableFloatStateOf(Float.NaN)
-    private var dragOverrideSpeed by mutableFloatStateOf(0f)
-    private var dragOverrideOffsetPx by mutableFloatStateOf(0f)
+    private var frameLoopJob: Job? = null
+    private var lastPagerFrameNanos: Long = 0L
 
-    private var moveJob: Job? = null
-    private var pressJob: Job? = null
-    private var velJob: Job? = null
-    private var offsetJob: Job? = null
-    private var desiredTarget: Float = initialValue
+    val currentPos: Float get() = engine.pos
 
-    val value: Float get() = if (!dragOverrideValue.isNaN()) dragOverrideValue else valueAnim.value
-    val targetValue: Float get() = desiredTarget
-    val pressProgress: Float get() = pressAnim.value
-    val scaleX: Float get() = scaleXAnim.value
-    val scaleY: Float get() = scaleYAnim.value
-    val velocity: Float get() = if (!dragOverrideValue.isNaN()) dragOverrideSpeed else velocityAnim.value
-    val panelDragOffsetPx: Float get() = if (!dragOverrideValue.isNaN()) dragOverrideOffsetPx else offsetAnim.value
-
-    fun press() {
-        pressJob?.cancel()
-        pressJob = scope.launch {
-            launch { pressAnim.animateTo(1f, pressSpec) }
-            launch { scaleXAnim.animateTo(pressedScale, scaleXSpec) }
-            launch { scaleYAnim.animateTo(pressedScale, scaleYSpec) }
-        }
+    private fun publishSnapshot() {
+        pos = engine.pos
+        press = engine.press
+        combinedScaleX = engine.combinedScaleX()
+        combinedScaleY = engine.combinedScaleY()
+        panelDragPx = engine.panelDragPx
     }
 
-    fun release() {
-        pressJob?.cancel()
-        pressJob = scope.launch {
-            launch { pressAnim.animateTo(0f, pressSpec) }
-            launch { scaleXAnim.animateTo(initialScale, scaleXSpec) }
-            launch { scaleYAnim.animateTo(initialScale, scaleYSpec) }
-        }
-        velJob?.cancel()
-        velJob = scope.launch {
-            velocityAnim.animateTo(0f, velocitySpec)
-        }
-    }
-
-    fun snapFromPager(pos: Float) {
-        val clamped = pos.coerceIn(valueRange)
-        dragOverrideValue = Float.NaN
-        desiredTarget = clamped
-        moveJob?.cancel()
-        moveJob = scope.launch {
-            valueAnim.snapTo(clamped)
-        }
-    }
-
-    fun updateDragDirect(target: Float, smoothedSpeed: Float, offsetPx: Float) {
-        val clamped = target.coerceIn(valueRange)
-        if (dragOverrideValue.isNaN()) {
-            moveJob?.cancel()
-            velJob?.cancel()
-            offsetJob?.cancel()
-        }
-        desiredTarget = clamped
-        dragOverrideValue = clamped
-        dragOverrideSpeed = smoothedSpeed.coerceIn(0f, 2.5f)
-        dragOverrideOffsetPx = offsetPx
-    }
-
-    fun finishDragToTab(targetTab: Float) {
-        val clamped = targetTab.coerceIn(valueRange)
-        val lastPos = if (!dragOverrideValue.isNaN()) dragOverrideValue else valueAnim.value
-        val lastSpeed = if (!dragOverrideValue.isNaN()) dragOverrideSpeed else velocityAnim.value
-        val lastOffset = if (!dragOverrideValue.isNaN()) dragOverrideOffsetPx else offsetAnim.value
-
-        desiredTarget = clamped
-        moveJob?.cancel()
-        pressJob?.cancel()
-        velJob?.cancel()
-        offsetJob?.cancel()
-
-        offsetJob = scope.launch {
-            offsetAnim.snapTo(lastOffset)
-            offsetAnim.animateTo(0f, spring(dampingRatio = 1f, stiffness = 360f))
-        }
-        velJob = scope.launch {
-            velocityAnim.snapTo(lastSpeed)
-            velocityAnim.animateTo(0f, velocitySpec)
-        }
-        moveJob = scope.launch {
-            valueAnim.snapTo(lastPos)
-            // Clear synchronous drag override only AFTER Animatables have snapped to exact release frame (0px jump)
-            dragOverrideValue = Float.NaN
-            val dist = abs(clamped - lastPos)
-            if (dist >= 0.02f) {
-                val glide = launch { valueAnim.animateTo(clamped, tapValueSpec) }
-                val settleThreshold = (dist * 0.14f).coerceIn(0.04f, 0.14f)
-                snapshotFlow { abs(valueAnim.value - clamped) }
-                    .filter { it <= settleThreshold }
-                    .first()
-                release()
-                glide.join()
-            } else {
-                valueAnim.animateTo(clamped, tapValueSpec)
-                release()
-            }
-        }
-    }
-
-    fun animateToTab(targetTab: Float) {
-        val clamped = targetTab.coerceIn(valueRange)
-        val startVal = if (!dragOverrideValue.isNaN()) dragOverrideValue else valueAnim.value
-        desiredTarget = clamped
-        moveJob?.cancel()
-        pressJob?.cancel()
-        velJob?.cancel()
-
-        val dist = abs(clamped - startVal)
-        if (dist < 0.02f) {
-            moveJob = scope.launch {
-                if (!dragOverrideValue.isNaN()) {
-                    valueAnim.snapTo(startVal)
-                    dragOverrideValue = Float.NaN
+    private fun ensureFrameLoop() {
+        if (frameLoopJob?.isActive == true) return
+        frameLoopJob = scope.launch {
+            var prevNanos = 0L
+            while (isActive && engine.isSimulationActive) {
+                withFrameNanos { nowNanos ->
+                    val dtSec = if (prevNanos == 0L) 1f / 60f else ((nowNanos - prevNanos) / 1_000_000_000f)
+                    prevNanos = nowNanos
+                    engine.step(dtSec)
+                    publishSnapshot()
                 }
-                valueAnim.animateTo(clamped, tapValueSpec)
             }
-            release()
-            return
+            publishSnapshot()
         }
+    }
 
-        val stretchPeak = (0.75f + (dist - 1f).coerceAtLeast(0f) * 0.25f).coerceAtMost(1.35f)
-        pressJob = scope.launch {
-            launch { pressAnim.animateTo(1f, pressSpec) }
-            launch { scaleXAnim.animateTo(pressedScale, scaleXSpec) }
-            launch { scaleYAnim.animateTo(pressedScale, scaleYSpec) }
+    fun beginActiveTabPress() {
+        engine.beginActiveTabPress()
+        publishSnapshot()
+        ensureFrameLoop()
+    }
+
+    fun pulseInPlace() {
+        engine.pulseInPlace()
+        publishSnapshot()
+        ensureFrameLoop()
+    }
+
+    fun animateToTab(targetIndex: Float) {
+        engine.animateToTab(targetIndex)
+        publishSnapshot()
+        ensureFrameLoop()
+    }
+
+    fun updateDrag(rawUnclampedTabPos: Float, rawPanelOffsetPx: Float) {
+        engine.updateDrag(rawUnclampedTabPos, rawPanelOffsetPx)
+        ensureFrameLoop()
+    }
+
+    fun finishDrag(allowFlingProjection: Boolean = true): Int {
+        val targetIdx = engine.finishDrag(tabCount = tabCount, allowFlingProjection = allowFlingProjection)
+        publishSnapshot()
+        ensureFrameLoop()
+        return targetIdx
+    }
+
+    fun releaseToTab(targetIndex: Float) {
+        engine.releaseToTab(targetIndex)
+        publishSnapshot()
+        ensureFrameLoop()
+    }
+
+    fun syncExternalSelection(selectedIndex: Float) {
+        engine.syncExternalSelection(selectedIndex)
+        if (engine.isSimulationActive) {
+            ensureFrameLoop()
         }
-        velJob = scope.launch {
-            velocityAnim.animateTo(stretchPeak, velocitySpec)
-        }
-        moveJob = scope.launch {
-            if (!dragOverrideValue.isNaN()) {
-                valueAnim.snapTo(startVal)
-                dragOverrideValue = Float.NaN
-            }
-            val glide = launch { valueAnim.animateTo(clamped, tapValueSpec) }
-            val settleThreshold = (dist * 0.12f).coerceIn(0.05f, 0.16f)
-            snapshotFlow { abs(valueAnim.value - clamped) }
-                .filter { it <= settleThreshold }
-                .first()
-            release()
-            glide.join()
-        }
+    }
+
+    fun updatePagerSwipe(pagerPos: Float, pageOffsetFraction: Float) {
+        val now = System.nanoTime()
+        val dtSec = if (lastPagerFrameNanos == 0L) 1f / 60f else ((now - lastPagerFrameNanos) / 1_000_000_000f)
+        lastPagerFrameNanos = now
+        engine.updatePagerSwipe(pagerPos, pageOffsetFraction, dtSec)
+        publishSnapshot()
+        ensureFrameLoop()
+    }
+
+    fun finishPagerSwipe(settledIndex: Float) {
+        lastPagerFrameNanos = 0L
+        engine.finishPagerSwipe(settledIndex)
+        publishSnapshot()
+        ensureFrameLoop()
     }
 }
 
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private fun Modifier.liquidInteractiveHighlight(
+    shader: RuntimeShader?,
+    isDark: Boolean,
+    isRtl: Boolean,
+    maxIdx: Float,
+    tabWidthPx: Float,
+    controller: LiquidDockController,
+    panelOffsetProvider: () -> Float
+): Modifier = drawWithContent {
+    val p = controller.press
+    if (p > 0.005f && size.width > 1f && size.height > 1f) {
+        val ambientAlpha = (if (isDark) 0.11f else 0.08f) * p
+        drawRect(
+            color = Color.White.copy(alpha = ambientAlpha),
+            blendMode = BlendMode.Plus
+        )
+        if (shader != null) {
+            val visualPos = if (isRtl) (maxIdx - controller.pos) else controller.pos
+            val centerX = ((visualPos + 0.5f) * tabWidthPx + panelOffsetProvider()).fastCoerceIn(0f, size.width)
+            val centerY = size.height * 0.5f
+            val radius = (size.minDimension * 1.65f).coerceAtLeast(1f)
+            val spotColor = Color.White.copy(alpha = (if (isDark) 0.22f else 0.17f) * p)
+            runCatching {
+                shader.setFloatUniform("size", size.width, size.height)
+                shader.setColorUniform("color", spotColor.toArgb())
+                shader.setFloatUniform("radius", radius)
+                shader.setFloatUniform("position", centerX, centerY)
+                drawRect(
+                    brush = ShaderBrush(shader),
+                    blendMode = BlendMode.Plus
+                )
+            }
+        }
+    }
+    drawContent()
+}
+
 /**
- * Authentic Kyant0/AndroidLiquidGlass 3-Layer iOS 26 Liquid Glass Bottom Navigation Bar:
- * - Layer 1: Crisp, bright translucent frosted glass dock (`vibrancy` + `blur(8dp)` + `lens(24dp, 24dp)`).
- * - Layer 2: Hidden `alpha(0f)` `tabsBackdrop` tinted with the active theme's accent color.
- * - Layer 3: Floating crystal-clear liquid droplet (`rememberCombinedBackdrop(backdrop, tabsBackdrop)`):
- *   - At rest (`pressProgress = 0`): ZERO warping (`lens(0, 0)`), subtle resting pill, razor-sharp theme-colored icon & label.
- *   - On tap, drag, or HorizontalPager user swipe (`pressProgress -> 1`): swells to `78/56` (~1.39x), turns crystal-clear glass
- *     (`1f - progress` clears the resting grey fill), and applies `lens(10dp * p, 14dp * p, chromaticAberration = true)`
- *     + `Highlight` + `Shadow` + `InnerShadow` + symmetric velocity squash-and-stretch.
+ * Authentic iOS 26 / Kyant0 3-Layer Liquid Glass Bottom Navigation Bar:
+ * - Layer 1: Luminous frosted glass capsule (`vibrancy` + `blur(8dp)` + `lens(24dp)` + AGSL radial sheen).
+ * - Layer 2: Hidden `alpha(0f)` `tabsBackdrop` tinted with active theme accent & magnified on bloom.
+ * - Layer 3: Floating crystal-clear water droplet (`rememberCombinedBackdrop(backdrop, tabsBackdrop)`):
+ *   - Tap ANY tab: droplet immediately blooms into crystal-clear refracting liquid glass, stretches horizontally
+ *     along its flight path, magnifies & refracts icons underneath with prismatic dispersion, and settles with
+ *     an organic underdamped water-tension bounce (never prematurely cancelled by recomposition).
+ *   - Tap active tab: gentle in-place liquid pulse & elastic bounce.
+ *   - Drag anywhere on the bar (active OR inactive tab — no long-press required): immediate silky water-inertia
+ *     tracking, velocity-driven squash & stretch, edge rubber-banding, and fling-to-next-tab momentum.
+ *   - Zero frame-rate recompositions: all animated state is read strictly in graphics/draw phases.
  */
 @Composable
 fun LiquidGlassBottomBar(
@@ -324,7 +321,6 @@ fun LiquidGlassBottomBar(
     val useLiquidGlass = !lowPowerMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
     val useBlurOnly = !lowPowerMode && Build.VERSION.SDK_INT in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2
 
-    // Low-power / pre-Android-13 crisp matte dock
     if (!useLiquidGlass) {
         CrispFallbackBottomBar(
             tabs = tabs,
@@ -344,56 +340,51 @@ fun LiquidGlassBottomBar(
 
     val tabsBackdrop = rememberLayerBackdrop()
     val combinedBackdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop)
+    val highlightShader = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { RuntimeShader(INTERACTIVE_HIGHLIGHT_AGSL) }.getOrNull()
+        } else {
+            null
+        }
+    }
 
-    val physics = remember(scope, tabCount) {
-        LiquidDockPhysics(
+    val controller = remember(scope, tabCount) {
+        LiquidDockController(
             scope = scope,
-            initialValue = selectedIndex.toFloat(),
-            valueRange = 0f..maxIdx
+            initialIndex = selectedIndex.toFloat(),
+            tabCount = tabCount
         )
     }
 
     var isDragging by remember { mutableStateOf(false) }
     var lastHapticTab by remember { mutableIntStateOf(selectedIndex) }
+    var wasFollowingPager by remember { mutableStateOf(false) }
 
-    // Single source of truth:
-    // - Only track HorizontalPager continuously when the user's finger is actually swiping the pager (`isPagerSwiping`).
-    // - When `selectedIndex` (the requested target tab) changes externally (Back button, QR scan, button jump),
-    //   animate smoothly in one unbroken arc — NEVER fighting intermediate pager pages!
     val clampedPagerPos = pagerPosition.coerceIn(0f, maxIdx)
     val followPagerNow = !isDragging && isPagerSwiping
 
-    LaunchedEffect(clampedPagerPos, followPagerNow) {
+    LaunchedEffect(clampedPagerPos, pageOffsetFraction, followPagerNow) {
         if (followPagerNow) {
-            physics.snapFromPager(clampedPagerPos)
+            wasFollowingPager = true
+            controller.updatePagerSwipe(clampedPagerPos, pageOffsetFraction)
+        } else if (wasFollowingPager) {
+            wasFollowingPager = false
+            controller.finishPagerSwipe(currentSelectedIndex.toFloat())
         }
     }
 
+    // Only react to EXTERNAL selection changes (Back button, QR scan, button jump);
+    // NEVER cancel an in-flight tap/drag droplet already gliding toward `selectedIndex`!
     LaunchedEffect(selectedIndex, isDragging, isPagerSwiping) {
         if (!isDragging && !isPagerSwiping) {
-            val target = selectedIndex.toFloat().coerceIn(0f, maxIdx)
-            if (abs(physics.targetValue - target) > 0.002f) {
-                physics.animateToTab(target)
-            } else {
-                physics.release()
-            }
+            controller.syncExternalSelection(selectedIndex.toFloat())
         }
     }
 
-    val swipeLift = if (followPagerNow) {
-        sin(abs(pageOffsetFraction).coerceIn(0f, 1f) * PI).toFloat().coerceIn(0f, 1f) * 0.92f
-    } else {
-        0f
-    }
-    val effectivePress = maxOf(physics.pressProgress, swipeLift).coerceIn(0f, 1f)
-    val effectiveScaleX = if (followPagerNow) lerp(1f, 78f / 56f, swipeLift) else physics.scaleX
-    val effectiveScaleY = if (followPagerNow) lerp(1f, 78f / 56f, swipeLift) else physics.scaleY
-
-    // Kyant's clean light/dark translucent glass container (bright & luminous, never muddy grey)
     val containerColor = if (isDark) {
-        Color(0xFF16161A).copy(alpha = 0.56f)
+        Color(0xFF16161A).copy(alpha = 0.50f)
     } else {
-        Color(0xFFFAFAFA).copy(alpha = 0.52f)
+        Color(0xFFFAFAFA).copy(alpha = 0.46f)
     }
     val baseTabInk = if (isDark) Color(0xFFE4E4E7).copy(alpha = 0.68f) else Color(0xFF18181B).copy(alpha = 0.62f)
     val accentColor = palette.glassActiveContent
@@ -413,20 +404,20 @@ fun LiquidGlassBottomBar(
         ) {
             val totalWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
             val padPx = with(density) { 4.dp.toPx() }
-            val tabWidthPx = ((totalWidthPx - padPx * 2f) / tabCount).coerceAtLeast(1f)
+            val innerWidthPx = (totalWidthPx - padPx * 2f).coerceAtLeast(1f)
+            val tabWidthPx = (innerWidthPx / tabCount).coerceAtLeast(1f)
             val tabWidthDp = with(density) { tabWidthPx.toDp() }
+            val maxPanelSwayPx = with(density) { 5f.dp.toPx() }
 
-            val panelOffset by remember(density, totalWidthPx) {
-                derivedStateOf {
-                    val fraction = (physics.panelDragOffsetPx / totalWidthPx).fastCoerceIn(-1f, 1f)
-                    with(density) { 4f.dp.toPx() * fraction.sign * EaseOut.transform(abs(fraction)) }
-                }
+            val panelOffsetPxProvider: () -> Float = {
+                val fraction = (controller.panelDragPx / totalWidthPx).fastCoerceIn(-1f, 1f)
+                maxPanelSwayPx * fraction.sign * EaseOut.transform(abs(fraction))
             }
 
-            // LAYER 1: Visible Base Frosted Liquid Glass Bar with Neutral Tabs
+            // LAYER 1: Visible Base Frosted Liquid Glass Bar with Neutral Tabs + Moving AGSL Sheen
             Row(
                 modifier = Modifier
-                    .graphicsLayer { translationX = panelOffset }
+                    .graphicsLayer { translationX = panelOffsetPxProvider() }
                     .drawBackdrop(
                         backdrop = backdrop,
                         shape = { CircleShape },
@@ -436,43 +427,67 @@ fun LiquidGlassBottomBar(
                             lens(24f.dp.toPx(), 24f.dp.toPx())
                         },
                         highlight = {
-                            Highlight.Default.copy(alpha = if (isDark) 0.22f else 0.45f)
+                            Highlight.Default.copy(alpha = if (isDark) 0.24f else 0.48f)
                         },
                         shadow = {
                             Shadow(
                                 radius = 16.dp,
-                                alpha = if (isDark) 0.35f else 0.10f
+                                alpha = if (isDark) 0.36f else 0.11f
                             )
                         },
                         layerBlock = {
-                            val scale = lerp(1f, 1f + 16f.dp.toPx() / size.width.coerceAtLeast(1f), effectivePress)
+                            val p = controller.press
+                            val scale = lerp(1f, 1f + 14f.dp.toPx() / size.width.coerceAtLeast(1f), p)
                             scaleX = scale
                             scaleY = scale
                         },
                         onDrawSurface = { drawRect(containerColor) }
                     )
+                    .liquidInteractiveHighlight(
+                        shader = highlightShader,
+                        isDark = isDark,
+                        isRtl = isRtl,
+                        maxIdx = maxIdx,
+                        tabWidthPx = tabWidthPx,
+                        controller = controller,
+                        panelOffsetProvider = panelOffsetPxProvider
+                    )
                     .height(64.dp)
                     .fillMaxWidth()
                     .padding(4.dp)
                     .pointerInput(tabCount, tabWidthPx, touchSlop, isRtl) {
+                        val dragActivationSlop = (touchSlop * 0.45f).coerceAtLeast(6f)
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             val downX = down.position.x
-                            val visualDownX = if (isRtl) (totalWidthPx - padPx * 2f) - downX else downX
+                            val visualDownX = if (isRtl) innerWidthPx - downX else downX
                             val tappedIdx = (visualDownX / tabWidthPx).toInt().coerceIn(0, tabCount - 1)
                             val grabbedActiveTab = tappedIdx == currentSelectedIndex
-                            val dragStartVal = physics.value
+                            val dragStartPos = controller.currentPos
                             var draggingNow = false
+                            var movedPastSlop = false
                             var dragOriginX = downX
-                            var lastX = downX
-                            var lastTime = down.uptimeMillis
-                            var emaSpeed = 0f
                             var accumDx = 0f
+                            var lastX = downX
                             var completedNormally = false
                             lastHapticTab = currentSelectedIndex
 
+                            // Touching active tab inflates crystal droplet IMMEDIATELY (0ms wait).
+                            // Touching & holding an inactive tab > 220ms flows the droplet smoothly under your finger too!
+                            var holdFlowJob: Job? = null
                             if (grabbedActiveTab) {
-                                physics.press()
+                                controller.beginActiveTabPress()
+                            } else {
+                                holdFlowJob = scope.launch {
+                                    delay(220L)
+                                    if (!draggingNow) {
+                                        draggingNow = true
+                                        isDragging = true
+                                        dragOriginX = downX
+                                        controller.updateDrag(tappedIdx.toFloat(), 0f)
+                                        LiuxiaHaptics.scrubTick(view, currentHapticsEnabled)
+                                    }
+                                }
                             }
 
                             try {
@@ -482,36 +497,30 @@ fun LiquidGlassBottomBar(
                                     if (!change.pressed) break
 
                                     val curX = change.position.x
-                                    if (!draggingNow && abs(curX - downX) > touchSlop) {
+                                    if (!movedPastSlop && abs(curX - downX) > dragActivationSlop) {
+                                        holdFlowJob?.cancel()
+                                        movedPastSlop = true
                                         draggingNow = true
                                         isDragging = true
-                                        dragOriginX = curX
-                                        if (!grabbedActiveTab) {
-                                            physics.press()
-                                        }
+                                        dragOriginX = downX
                                     }
 
-                                    if (draggingNow) {
+                                    if (draggingNow && movedPastSlop) {
                                         val dx = curX - lastX
-                                        val dt = (change.uptimeMillis - lastTime).coerceAtLeast(8L)
-                                        val rawSpeed = (abs(dx) / tabWidthPx) / (dt / 1000f) * 0.16f
-                                        emaSpeed = (emaSpeed * 0.72f + rawSpeed * 0.28f).coerceIn(0f, 2.5f)
                                         lastX = curX
-                                        lastTime = change.uptimeMillis
                                         accumDx = (accumDx + dx).coerceIn(-totalWidthPx, totalWidthPx)
 
-                                        val deltaVisual = if (isRtl) -(curX - dragOriginX) else (curX - dragOriginX)
-                                        val curVisualX = if (isRtl) (totalWidthPx - padPx * 2f) - curX else curX
-                                        val continuous = if (grabbedActiveTab) {
-                                            (dragStartVal + deltaVisual / tabWidthPx).fastCoerceIn(0f, maxIdx)
+                                        val rawUnclampedPos = if (grabbedActiveTab) {
+                                            val deltaVisual = if (isRtl) -(curX - dragOriginX) else (curX - dragOriginX)
+                                            dragStartPos + deltaVisual / tabWidthPx
                                         } else {
-                                            val rawTarget = ((curVisualX / tabWidthPx) - 0.5f).fastCoerceIn(0f, maxIdx)
-                                            lerp(physics.value, rawTarget, 0.45f)
+                                            val curVisualX = if (isRtl) innerWidthPx - curX else curX
+                                            (curVisualX / tabWidthPx) - 0.5f
                                         }
-                                        // Direct synchronous UI-thread update (zero coroutine cancellation starvation at 240Hz+)
-                                        physics.updateDragDirect(continuous, emaSpeed, accumDx)
 
-                                        val hoveredIdx = continuous.fastRoundToInt().fastCoerceIn(0, tabCount - 1)
+                                        controller.updateDrag(rawUnclampedPos, accumDx)
+
+                                        val hoveredIdx = rawUnclampedPos.fastRoundToInt().fastCoerceIn(0, tabCount - 1)
                                         if (hoveredIdx != lastHapticTab) {
                                             lastHapticTab = hoveredIdx
                                             LiuxiaHaptics.scrubTick(view, currentHapticsEnabled)
@@ -521,25 +530,30 @@ fun LiquidGlassBottomBar(
                                 }
                                 completedNormally = true
                             } finally {
-                                if (draggingNow) {
-                                    val targetIdx = physics.value.fastRoundToInt().fastCoerceIn(0, tabCount - 1)
+                                holdFlowJob?.cancel()
+                                if (movedPastSlop) {
                                     isDragging = false
-                                    physics.finishDragToTab(targetIdx.toFloat())
-                                    if (completedNormally && targetIdx != currentSelectedIndex) {
-                                        currentOnSelect(targetIdx)
+                                    if (completedNormally) {
+                                        val landedIdx = controller.finishDrag(allowFlingProjection = true)
+                                        if (landedIdx != currentSelectedIndex) {
+                                            LiuxiaHaptics.tabTick(view, currentHapticsEnabled)
+                                            currentOnSelect(landedIdx)
+                                        }
+                                    } else {
+                                        controller.releaseToTab(currentSelectedIndex.toFloat())
                                     }
                                 } else if (completedNormally) {
+                                    isDragging = false
                                     if (tappedIdx != currentSelectedIndex) {
                                         LiuxiaHaptics.tabTick(view, currentHapticsEnabled)
-                                        physics.animateToTab(tappedIdx.toFloat())
+                                        controller.animateToTab(tappedIdx.toFloat())
                                         currentOnSelect(tappedIdx)
                                     } else {
-                                        physics.release()
+                                        controller.pulseInPlace()
                                     }
                                 } else {
-                                    // Interrupted by system gesture / cancellation: never leave droplet stuck!
                                     isDragging = false
-                                    physics.finishDragToTab(currentSelectedIndex.toFloat())
+                                    controller.releaseToTab(currentSelectedIndex.toFloat())
                                 }
                             }
                         }
@@ -554,7 +568,7 @@ fun LiquidGlassBottomBar(
                         onAccessibilityClick = {
                             if (idx != currentSelectedIndex) {
                                 LiuxiaHaptics.tabTick(view, currentHapticsEnabled)
-                                physics.animateToTab(idx.toFloat())
+                                controller.animateToTab(idx.toFloat())
                                 currentOnSelect(idx)
                             }
                         },
@@ -564,31 +578,41 @@ fun LiquidGlassBottomBar(
             }
 
             // LAYER 2: Invisible Accent-Tinted Magnified Tabs Layer captured into `tabsBackdrop`
-            // (Revealed strictly inside the moving Liquid Glass droplet capsule via CombinedBackdrop!)
+            // (Revealed strictly inside the floating water droplet lens via CombinedBackdrop!)
             CompositionLocalProvider(
-                LocalTabScale provides { lerp(1f, 1.16f, effectivePress) }
+                LocalTabScale provides { lerp(1f, 1.22f, controller.press) }
             ) {
                 Row(
                     modifier = Modifier
                         .clearAndSetSemantics {}
                         .alpha(0f)
                         .layerBackdrop(tabsBackdrop)
-                        .graphicsLayer { translationX = panelOffset }
+                        .graphicsLayer { translationX = panelOffsetPxProvider() }
                         .drawBackdrop(
                             backdrop = backdrop,
                             shape = { CircleShape },
                             effects = {
+                                val p = controller.press
                                 vibrancy()
                                 blur(8f.dp.toPx())
                                 lens(
-                                    24f.dp.toPx() * effectivePress,
-                                    24f.dp.toPx() * effectivePress
+                                    24f.dp.toPx() * p,
+                                    24f.dp.toPx() * p
                                 )
                             },
                             highlight = {
-                                Highlight.Default.copy(alpha = effectivePress)
+                                Highlight.Default.copy(alpha = controller.press)
                             },
                             onDrawSurface = { drawRect(containerColor) }
+                        )
+                        .liquidInteractiveHighlight(
+                            shader = highlightShader,
+                            isDark = isDark,
+                            isRtl = isRtl,
+                            maxIdx = maxIdx,
+                            tabWidthPx = tabWidthPx,
+                            controller = controller,
+                            panelOffsetProvider = panelOffsetPxProvider
                         )
                         .height(64.dp)
                         .fillMaxWidth()
@@ -607,48 +631,52 @@ fun LiquidGlassBottomBar(
                 }
             }
 
-            // LAYER 3: Floating Crystal-Clear Liquid Glass Droplet Pill (Zero-Warp at Rest, True iOS 26 Refraction in Motion!)
+            // LAYER 3: Floating Crystal-Clear Water Droplet Lens (Zero-Warp at Rest, Authentic iOS 26 Fluid Optics in Motion!)
             Box(
                 modifier = Modifier
                     .padding(horizontal = 4.dp)
                     .graphicsLayer {
-                        val visualPos = if (isRtl) (maxIdx - physics.value) else physics.value
-                        translationX = visualPos * tabWidthPx + panelOffset
+                        val visualPos = if (isRtl) (maxIdx - controller.pos) else controller.pos
+                        translationX = visualPos * tabWidthPx + panelOffsetPxProvider()
                     }
                     .drawBackdrop(
                         backdrop = combinedBackdrop,
                         shape = { CircleShape },
                         effects = {
+                            val p = controller.press
                             lens(
-                                refractionHeight = 10f.dp.toPx() * effectivePress,
-                                refractionAmount = 14f.dp.toPx() * effectivePress,
+                                refractionHeight = 12f.dp.toPx() * p,
+                                refractionAmount = 16f.dp.toPx() * p,
                                 chromaticAberration = true
                             )
                         },
                         highlight = {
-                            Highlight.Default.copy(alpha = effectivePress)
+                            val p = controller.press
+                            Highlight.Default.copy(alpha = (0.14f + 0.86f * p).coerceAtMost(1f))
                         },
                         shadow = {
-                            Shadow(alpha = effectivePress * 0.85f)
+                            val p = controller.press
+                            Shadow(alpha = p * 0.90f)
                         },
                         innerShadow = {
+                            val p = controller.press
                             InnerShadow(
-                                radius = 8f.dp * effectivePress,
-                                alpha = effectivePress * 0.85f
+                                radius = 9f.dp * p,
+                                alpha = p * 0.90f
                             )
                         },
                         layerBlock = {
-                            val speed = (abs(physics.velocity) / 2.5f).fastCoerceIn(0f, 1f)
-                            scaleX = effectiveScaleX * (1f + speed * 0.14f)
-                            scaleY = effectiveScaleY * (1f - speed * 0.08f)
+                            scaleX = controller.combinedScaleX
+                            scaleY = controller.combinedScaleY
                         },
                         onDrawSurface = {
-                            // Subtle clean pill at rest -> fades completely clear into crystal liquid glass when lifted!
+                            val p = controller.press
+                            // Clean subtle resting pill -> dissolves to 100% crystal water glass when blooming!
                             drawRect(
-                                color = if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.08f),
-                                alpha = 1f - effectivePress
+                                color = if (isDark) Color.White.copy(alpha = 0.13f) else Color.Black.copy(alpha = 0.085f),
+                                alpha = 1f - p
                             )
-                            drawRect(Color.Black.copy(alpha = 0.025f * effectivePress))
+                            drawRect(Color.Black.copy(alpha = 0.025f * p))
                         }
                     )
                     .height(56.dp)
@@ -735,11 +763,10 @@ private fun CrispFallbackBottomBar(
         if (!isPagerSwiping) {
             animatedPos.animateTo(
                 targetValue = selectedIndex.toFloat().coerceIn(0f, maxIdx),
-                animationSpec = spring(dampingRatio = 0.94f, stiffness = 520f)
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f)
             )
         }
     }
-    val pos = animatedPos.value.coerceIn(0f, maxIdx)
 
     val barFill = if (isDark) MaterialTheme.colorScheme.surface.copy(alpha = 0.96f) else Color.White.copy(alpha = 0.97f)
     val borderBrush = remember(isDark) {
@@ -784,7 +811,14 @@ private fun CrispFallbackBottomBar(
 
             Box(
                 modifier = Modifier
-                    .graphicsLayer { translationX = pos * slotWidthPx }
+                    .graphicsLayer {
+                        val pos = animatedPos.value.coerceIn(0f, maxIdx)
+                        val visualPos = if (isRtl) (maxIdx - pos) else pos
+                        val speedStretch = (abs(animatedPos.velocity) * 0.028f).coerceIn(0f, 0.16f)
+                        translationX = visualPos * slotWidthPx
+                        scaleX = 1f + speedStretch
+                        scaleY = 1f - speedStretch * 0.45f
+                    }
                     .width(slotWidth)
                     .fillMaxHeight()
                     .clip(CircleShape)

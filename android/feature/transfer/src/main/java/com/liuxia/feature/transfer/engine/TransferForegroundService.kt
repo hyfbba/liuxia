@@ -91,6 +91,7 @@ class TransferForegroundService : Service() {
         private val isRunning = AtomicBoolean(false)
         private val startRequested = AtomicBoolean(false)
         private val lastNotifyAtMs = AtomicLong(0L)
+        private val fgsBlockedUntilMs = AtomicLong(0L)
 
         private fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -124,11 +125,18 @@ class TransferForegroundService : Service() {
             if (isRunning.get() || !startRequested.compareAndSet(false, true)) {
                 if (progress in 1..99 && now - prev < 400L) return
                 lastNotifyAtMs.set(now)
-                runCatching {
-                    ensureChannel(context)
-                    val mgr = context.getSystemService(NotificationManager::class.java)
-                    mgr?.notify(NOTIFICATION_ID, buildNotification(context, title, progress))
+                if (isRunning.get()) {
+                    runCatching {
+                        ensureChannel(context)
+                        val mgr = context.getSystemService(NotificationManager::class.java)
+                        mgr?.notify(NOTIFICATION_ID, buildNotification(context, title, progress))
+                    }
                 }
+                return
+            }
+
+            if (now < fgsBlockedUntilMs.get()) {
+                startRequested.set(false)
                 return
             }
 
@@ -147,19 +155,27 @@ class TransferForegroundService : Service() {
             }.getOrDefault(false)
             if (!launched) {
                 startRequested.set(false)
+                // Avoid spamming startForegroundService() every 120ms if Android blocked background FGS launch
+                fgsBlockedUntilMs.set(now + 10_000L)
             }
         }
 
         fun stop(context: Context) {
+            fgsBlockedUntilMs.set(0L)
             val wasRequested = startRequested.getAndSet(false)
             val wasRunning = isRunning.getAndSet(false)
             if (!wasRequested && !wasRunning) return
-            runCatching {
-                context.stopService(Intent(context, TransferForegroundService::class.java))
-            }
-            runCatching {
-                val mgr = context.getSystemService(NotificationManager::class.java)
-                mgr?.cancel(NOTIFICATION_ID)
+            // Only call stopService() if onStartCommand() already satisfied startForeground();
+            // otherwise let the queued onStartCommand() satisfy startForeground() and immediately stopSelf()
+            // so Android never throws ForegroundServiceDidNotStartInTimeException on fast transfers!
+            if (wasRunning) {
+                runCatching {
+                    context.stopService(Intent(context, TransferForegroundService::class.java))
+                }
+                runCatching {
+                    val mgr = context.getSystemService(NotificationManager::class.java)
+                    mgr?.cancel(NOTIFICATION_ID)
+                }
             }
         }
     }

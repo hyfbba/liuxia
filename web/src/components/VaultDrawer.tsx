@@ -51,6 +51,10 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
       setError('请先选择文件并输入口令');
       return;
     }
+    if (typeof crypto === 'undefined' || !crypto.subtle) {
+      setError('当前浏览器处于非 HTTPS 环境，Web Crypto 加密接口不可用；请通过 HTTPS 官网或本机 localhost 打开使用');
+      return;
+    }
     setBusy(true);
     setError('');
     setMessage('');
@@ -161,6 +165,7 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
           <button
             type="button"
             className={`btn btn-sm ${mode === 'decrypt' ? 'btn-dark' : 'btn-secondary'}`}
+            disabled={busy}
             onClick={() => {
               setMode('decrypt');
               setError('');
@@ -172,6 +177,7 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
           <button
             type="button"
             className={`btn btn-sm ${mode === 'encrypt' ? 'btn-dark' : 'btn-secondary'}`}
+            disabled={busy}
             onClick={() => {
               setMode('encrypt');
               setError('');
@@ -182,17 +188,20 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
           </button>
         </div>
 
-        <FileDropInput
-          id="vault-file-input"
-          label={mode === 'decrypt' ? '选择收到的加密包（.lxvault）' : '选择要离线加密并保存到本地的文件'}
-          hint={mode === 'decrypt' ? '解密后将直接保存到本机，全程不上传' : '加密生成后将直接保存到本机，不强制传输'}
-          file={file}
-          onChange={(f) => {
-            setFile(f);
-            setError('');
-            setMessage('');
-          }}
-        />
+        <div style={busy ? { pointerEvents: 'none', opacity: 0.6 } : undefined}>
+          <FileDropInput
+            id="vault-file-input"
+            label={mode === 'decrypt' ? '选择收到的加密包（.lxvault）' : '选择要离线加密并保存到本地的文件'}
+            hint={mode === 'decrypt' ? '解密后将直接保存到本机，全程不上传' : '加密生成后将直接保存到本机，不强制传输'}
+            file={file}
+            onChange={(f) => {
+              if (busy) return;
+              setFile(f);
+              setError('');
+              setMessage('');
+            }}
+          />
+        </div>
 
         <div className="field">
           <label htmlFor="vault-password-input">加密口令</label>
@@ -200,6 +209,7 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
             id="vault-password-input"
             type="password"
             className="input"
+            disabled={busy}
             placeholder="请输入双方约定的保护口令"
             value={password}
             onChange={(e) => setPassword(e.target.value)}

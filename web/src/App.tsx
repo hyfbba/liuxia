@@ -16,16 +16,21 @@ function normalizeRoute(pathname: string): RoutePath {
 
 export function App() {
   const [route, setRoute] = useState<RoutePath>(() => normalizeRoute(window.location.pathname));
+  const [search, setSearch] = useState<string>(() => window.location.search || '');
   const [latestRelease, setLatestRelease] = useState<ReleaseInfo | null>(null);
   const [announcements, setAnnouncements] = useState<AnnouncementInfo[]>([]);
   const [dismissedAnn, setDismissedAnn] = useState(false);
   const [releaseChecked, setReleaseChecked] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
   const [wechatGuideUrl, setWechatGuideUrl] = useState<string | null>(null);
+  const [autoDownloadHandled, setAutoDownloadHandled] = useState(false);
   const inAppKind = detectCurrentInAppBrowser();
 
   useEffect(() => {
-    const onPop = () => setRoute(normalizeRoute(window.location.pathname));
+    const onPop = () => {
+      setRoute(normalizeRoute(window.location.pathname));
+      setSearch(window.location.search || '');
+    };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, []);
@@ -58,12 +63,13 @@ export function App() {
     }
   }, [route]);
 
-  const navigate = (next: RoutePath, hash?: string, search?: string) => {
-    const queryPart = search ? (search.startsWith('?') ? search : `?${search}`) : '';
+  const navigate = (next: RoutePath, hash?: string, nextSearch?: string) => {
+    const queryPart = nextSearch ? (nextSearch.startsWith('?') ? nextSearch : `?${nextSearch}`) : '';
     const targetUrl = `${next}${queryPart}${hash ? `#${hash}` : ''}`;
-    if (next !== route || (queryPart && window.location.search !== queryPart)) {
+    if (next !== route || window.location.search !== queryPart) {
       window.history.pushState({}, '', targetUrl);
       setRoute(next);
+      setSearch(queryPart);
       if (hash) {
         window.setTimeout(() => {
           document.getElementById(hash)?.scrollIntoView({ behavior: 'smooth' });
@@ -99,6 +105,15 @@ export function App() {
     }
     window.location.href = url;
   };
+
+  useEffect(() => {
+    if (autoDownloadHandled || !releaseChecked) return;
+    const dlAbi = new URLSearchParams(search).get('download');
+    if (!dlAbi) return;
+    setAutoDownloadHandled(true);
+    const safeAbi = dlAbi === 'armeabi-v7a' || dlAbi === 'universal' ? dlAbi : 'arm64-v8a';
+    triggerDownload(`/dl/latest?abi=${safeAbi}`);
+  }, [autoDownloadHandled, releaseChecked, search]);
 
   return (
     <div style={{ minBlockSize: '100dvh', display: 'flex', flexDirection: 'column' }}>
@@ -186,7 +201,7 @@ export function App() {
             onTriggerDownload={() => triggerDownload()}
           />
         )}
-        {route === '/transfer' && <TransferPage />}
+        {route === '/transfer' && <TransferPage search={search} />}
         {route === '/admin' && <AdminLayout />}
       </div>
 

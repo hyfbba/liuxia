@@ -152,7 +152,11 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	evicted := h.register(peer)
+	staleGroups := make(map[string]struct{})
 	for _, old := range evicted {
+		if old.lanGroup != "" && old.lanGroup != lanGroup {
+			staleGroups[old.lanGroup] = struct{}{}
+		}
 		old.writeMu.Lock()
 		_ = old.ws.WriteControl(
 			websocket.CloseMessage,
@@ -161,6 +165,9 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		)
 		old.writeMu.Unlock()
 		_ = old.ws.Close()
+	}
+	for oldGrp := range staleGroups {
+		h.broadcastLANPeers(oldGrp)
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
@@ -228,6 +235,16 @@ func (h *Hub) register(p *peerConn) []*peerConn {
 				}
 				if oldPeer.pairCode != "" && h.pairCodes[oldPeer.pairCode] == oldID {
 					delete(h.pairCodes, oldPeer.pairCode)
+				}
+				for sid, sess := range h.sessions {
+					if sess.peerA == oldID || sess.peerB == oldID {
+						delete(h.sessions, sid)
+					}
+				}
+				for pkey := range h.pendingPairs {
+					if strings.HasPrefix(pkey, oldID+"->") || strings.HasSuffix(pkey, "->"+oldID) {
+						delete(h.pendingPairs, pkey)
+					}
 				}
 				evicted = append(evicted, oldPeer)
 			}

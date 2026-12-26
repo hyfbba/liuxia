@@ -26,7 +26,7 @@ type ParsedDiagnosis struct {
 
 var (
 	reAtFrame    = regexp.MustCompile(`^\s*at\s+([A-Za-z0-9_.$<>]+)\(([^)]+)\)`)
-	reException  = regexp.MustCompile(`(?:Caused by:\s*)?([A-Za-z0-9_.$]+(?:Exception|Error|Throwable))(?::\s*(.*))?`)
+	reException  = regexp.MustCompile(`^(?:Caused by:\s*)?([A-Za-z0-9_.$]+(?:Exception|Error|Throwable))(?::\s*(.*))?`)
 	reLineDigits = regexp.MustCompile(`:\d+\)`)
 	reOOMWord    = regexp.MustCompile(`\boom\b`)
 )
@@ -50,12 +50,6 @@ func AnalyzeDiagnostic(module, errorType, stackTrace, userNote string) ParsedDia
 		if trimmed == "" {
 			continue
 		}
-		if m := reException.FindStringSubmatch(trimmed); len(m) >= 2 {
-			deepestException = m[1]
-			if len(m) >= 3 {
-				deepestMessage = strings.TrimSpace(m[2])
-			}
-		}
 		if m := reAtFrame.FindStringSubmatch(trimmed); len(m) >= 3 {
 			methodFull := m[1]
 			loc := m[2]
@@ -72,6 +66,13 @@ func AnalyzeDiagnostic(module, errorType, stackTrace, userNote string) ParsedDia
 					Raw:        trimmed,
 					IsAppFrame: isApp,
 				})
+			}
+			continue
+		}
+		if m := reException.FindStringSubmatch(trimmed); len(m) >= 2 {
+			deepestException = m[1]
+			if len(m) >= 3 {
+				deepestMessage = strings.TrimSpace(m[2])
 			}
 		}
 	}

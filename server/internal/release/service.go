@@ -92,12 +92,11 @@ func (s *Service) Create(ctx context.Context, in CreateInput, fileReader io.Read
 	if !strings.HasPrefix(absDest, absBase+string(os.PathSeparator)) {
 		return Release{}, errors.New("安装包目标路径非法")
 	}
-	tmpPath := destPath + ".uploading"
-
-	outFile, err := os.Create(tmpPath)
+	outFile, err := os.CreateTemp(s.baseDir, ".release-*.uploading")
 	if err != nil {
 		return Release{}, fmt.Errorf("create apk file: %w", err)
 	}
+	tmpPath := outFile.Name()
 	hasher := sha256.New()
 	written, copyErr := io.Copy(io.MultiWriter(outFile, hasher), fileReader)
 	closeErr := outFile.Close()
@@ -111,10 +110,8 @@ func (s *Service) Create(ctx context.Context, in CreateInput, fileReader io.Read
 		}
 		return Release{}, errors.New("安装包文件为空")
 	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return Release{}, err
-	}
+	_, statErr := os.Stat(destPath)
+	existedBefore := statErr == nil
 
 	sumHex := hex.EncodeToString(hasher.Sum(nil))
 	modelsJSON, _ := json.Marshal(in.TargetModels)
@@ -123,7 +120,12 @@ func (s *Service) Create(ctx context.Context, in CreateInput, fileReader io.Read
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	_, err = s.db.SQL().ExecContext(
+	tx, err := s.db.SQL().BeginTx(ctx, nil)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return Release{}, err
+	}
+	_, err = tx.ExecContext(
 		ctx,
 		`INSERT INTO app_releases (
 			version_name, version_code, abi, channel, file_path, file_size, sha256,
@@ -145,7 +147,19 @@ func (s *Service) Create(ctx context.Context, in CreateInput, fileReader io.Read
 		in.Changelog, in.MinOSSDK, boolToInt(in.ForceUpdate), in.RolloutPercent, string(modelsJSON), status, now,
 	)
 	if err != nil {
-		_ = os.Remove(destPath)
+		_ = tx.Rollback()
+		_ = os.Remove(tmpPath)
+		return Release{}, err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = tx.Rollback()
+		_ = os.Remove(tmpPath)
+		return Release{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		if !existedBefore {
+			_ = os.Remove(destPath)
+		}
 		return Release{}, err
 	}
 	var id int64
@@ -212,6 +226,7 @@ func (s *Service) LatestPublic(ctx context.Context, abi string) (Release, error)
 	if err != nil {
 		return Release{}, err
 	}
+	explicitABI := strings.TrimSpace(abi) != ""
 	wantABI := NormalizeABI(abi)
 	pickBest := func(minRollout int) (Release, bool) {
 		var best *Release
@@ -227,7 +242,14 @@ func (s *Service) LatestPublic(ctx context.Context, abi string) (Release, error)
 			} else if r.ABI == "universal" {
 				rank = 1
 			}
-			if best == nil || r.VersionCode > best.VersionCode || (r.VersionCode == best.VersionCode && rank > bestRank) {
+			if explicitABI && rank == 0 {
+				continue
+			}
+			compatCur := rank > 0
+			compatBest := bestRank > 0
+			if best == nil ||
+				(compatCur && !compatBest) ||
+				(compatCur == compatBest && (r.VersionCode > best.VersionCode || (r.VersionCode == best.VersionCode && rank > bestRank))) {
 				cp := r
 				best = &cp
 				bestRank = rank

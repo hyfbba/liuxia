@@ -919,8 +919,13 @@ fun ProfileScreen(
                     } else {
                         ""
                     }
+                    val modeText = if (p.activeThreads > 1) {
+                        "自动识别 ${p.cpuCores} 核 · ${p.activeThreads} 线程并发下载"
+                    } else {
+                        "自动识别 ${p.cpuCores} 核 · 高速下载"
+                    }
                     Text(
-                        text = "4 线程加速下载 ${(p.progress * 100).toInt()}%（${SafeFileNames.formatBytes(p.downloadedBytes)} / ${SafeFileNames.formatBytes(p.totalBytes.coerceAtLeast(updateInfo?.fileSize ?: 0L))}$speedText）",
+                        text = "$modeText ${(p.progress * 100).toInt()}%（${SafeFileNames.formatBytes(p.downloadedBytes)} / ${SafeFileNames.formatBytes(p.totalBytes.coerceAtLeast(updateInfo?.fileSize ?: 0L))}$speedText）",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -967,7 +972,9 @@ fun ProfileScreen(
                             onClick = {
                                 val rel = updateInfo ?: return@LiuxiaPrimaryButton
                                 scope.launch {
-                                    updateProgress = DownloadProgress(0.02f, 0L, rel.fileSize, 0L)
+                                    val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+                                    val initialThreads = LiuxiaApiClient.resolveAutoDownloadThreads(rel.fileSize, cores)
+                                    updateProgress = DownloadProgress(0.02f, 0L, rel.fileSize, 0L, initialThreads, cores)
                                     try {
                                         updater.downloadVerifyAndInstall(rel) { updateProgress = it }
                                             .onSuccess { updateStatus = "校验通过并已调起安装，升级后安装包将自动清理" }

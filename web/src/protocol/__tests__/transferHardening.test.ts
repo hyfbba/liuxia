@@ -411,4 +411,127 @@ describe('TransferClient receive safety: unique filename, serial queue, and corr
     expect(dir.files.has('empty.txt')).toBe(true);
     expect(dir.files.get('empty.txt')!.byteLength).toBe(0);
   });
+
+  it('cancelling a pending unaccepted offer emits cancelled immediately and notifies receiver onOfferCancelled', async () => {
+    const progresses: Array<{ fileId: number; status: string }> = [];
+    const cancelledOffers: string[] = [];
+    const sentControls: Array<Record<string, unknown>> = [];
+
+    const client = new TransferClient('取消待发测试', 'desktop', {
+      onProgress: (p) => progresses.push({ fileId: p.fileId, status: p.status }),
+      onOfferCancelled: (tid) => cancelledOffers.push(tid)
+    });
+    const internal = client as unknown as {
+      channelMode: string;
+      sendAppControl: (obj: Record<string, unknown>) => Promise<void>;
+      enqueueIncomingControl: (msg: Record<string, unknown>) => Promise<void>;
+    };
+    internal.channelMode = 'lan_webrtc';
+    internal.sendAppControl = async (obj) => {
+      sentControls.push(obj);
+    };
+
+    const f1 = new File([new Uint8Array(128)], 'a.bin');
+    const f2 = new File([new Uint8Array(256)], 'b.bin');
+    const tid = await client.sendFiles([f1, f2]);
+    expect(tid).toBeTruthy();
+
+    await client.cancelTransfer(tid!);
+    expect(progresses.filter((p) => p.status === 'cancelled').map((p) => p.fileId)).toEqual([1, 2]);
+    expect(sentControls.some((c) => c.type === 'TRANSFER_CANCEL' && c.transferId === tid)).toBe(true);
+
+    // Late FILE_ACCEPT after cancellation must reply with TRANSFER_CANCEL so receiver is never stranded at 0%
+    sentControls.length = 0;
+    await internal.enqueueIncomingControl({
+      type: 'FILE_ACCEPT',
+      transferId: tid!,
+      acceptedFileIds: [1, 2]
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sentControls.some((c) => c.type === 'TRANSFER_CANCEL' && c.transferId === tid)).toBe(true);
+
+    // Incoming TRANSFER_CANCEL must fire onOfferCancelled to dismiss ConfirmSaveModal
+    await internal.enqueueIncomingControl({
+      type: 'TRANSFER_CANCEL',
+      transferId: 'tx_remote_cancel_9',
+      reason: '发送方已取消'
+    });
+    expect(cancelledOffers).toEqual(['tx_remote_cancel_9']);
+  });
+
+  it('stripes chunks across 4 bulk lanes by lowest bufferedAmount and handles LAN_TURBO_INFO', async () => {
+    const turboEvents: Array<{ url: string; error?: string }> = [];
+    const sentControls: Array<Record<string, unknown>> = [];
+    const client = new TransferClient('4通道并发测试', 'desktop', {
+      onLanTurboInfo: (info) => turboEvents.push(info)
+    });
+    const internal = client as unknown as {
+      channelMode: string;
+      dc: Record<string, unknown>;
+      dataLanes: Array<Record<string, unknown>>;
+      sendAppControl: (obj: Record<string, unknown>) => Promise<void>;
+      enqueueIncomingControl: (msg: Record<string, unknown>) => Promise<void>;
+    };
+    internal.channelMode = 'lan_webrtc';
+    internal.sendAppControl = async (obj) => {
+      sentControls.push(obj);
+    };
+
+    const primary = {
+      label: 'liuxia-transfer',
+      readyState: 'open',
+      bufferedAmount: 0,
+      send: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    };
+    const laneCounts = [0, 0, 0, 0];
+    const bulkLanes = laneCounts.map((_, idx) => {
+      const lane = {
+        label: `liuxia-data-${idx + 1}`,
+        readyState: 'open',
+        bufferedAmount: 0,
+        send: (buf: ArrayBuffer) => {
+          laneCounts[idx]++;
+          // Temporarily reflect queued bytes so next chunk chooses the next least-buffered lane
+          lane.bufferedAmount += buf.byteLength;
+        },
+        addEventListener: () => {},
+        removeEventListener: () => {}
+      };
+      return lane;
+    });
+    internal.dc = primary;
+    internal.dataLanes = [primary, ...bulkLanes];
+
+    // 100 KB file at ~16 KB chunks -> ~7 chunks striped evenly across all 4 bulk lanes
+    const payload = new Uint8Array(100 * 1024).map((_, i) => (i * 19 + 3) & 0xff);
+    const tid = await client.sendFiles([new File([payload], 'turbo.bin')]);
+    expect(tid).toBeTruthy();
+
+    // Drain lane bufferedAmount shortly after sending begins so waitUntilAllLanesDrained completes
+    setTimeout(() => {
+      for (const l of bulkLanes) l.bufferedAmount = 0;
+    }, 15);
+
+    await internal.enqueueIncomingControl({
+      type: 'FILE_ACCEPT',
+      transferId: tid!,
+      acceptedFileIds: [1]
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // All 4 bulk lanes should have received frames (balanced least-buffered striping)
+    expect(laneCounts.every((c) => c >= 1)).toBe(true);
+    expect(sentControls.some((c) => c.type === 'FILE_DONE' && c.transferId === tid)).toBe(true);
+
+    // REQUEST_LAN_TURBO & LAN_TURBO_INFO round-trip
+    await client.requestLanTurbo();
+    expect(sentControls.some((c) => c.type === 'REQUEST_LAN_TURBO')).toBe(true);
+    await internal.enqueueIncomingControl({
+      type: 'LAN_TURBO_INFO',
+      url: 'http://192.168.1.88:55123/?pin=654321'
+    });
+    expect(turboEvents).toEqual([{ url: 'http://192.168.1.88:55123/?pin=654321', error: undefined }]);
+  });
 });

@@ -19,8 +19,8 @@ func newByteLimiter(bytesPerSec int64) *byteLimiter {
 		bytesPerSec = 64 * 1024
 	}
 	burst := bytesPerSec
-	if burst < 256*1024 {
-		burst = 256 * 1024
+	if burst < maxRelayFrameBytes {
+		burst = maxRelayFrameBytes
 	}
 	return &byteLimiter{
 		ratePerSec:   bytesPerSec,
@@ -35,8 +35,8 @@ func (l *byteLimiter) setRate(bytesPerSec int64) {
 		bytesPerSec = 64 * 1024
 	}
 	burst := bytesPerSec
-	if burst < 256*1024 {
-		burst = 256 * 1024
+	if burst < maxRelayFrameBytes {
+		burst = maxRelayFrameBytes
 	}
 	l.mu.Lock()
 	l.ratePerSec = bytesPerSec
@@ -60,12 +60,16 @@ func (l *byteLimiter) wait(n int, done <-chan struct{}) bool {
 		if l.tokens > float64(l.burst) {
 			l.tokens = float64(l.burst)
 		}
-		if l.tokens >= float64(n) {
+		need := float64(n)
+		if need > float64(l.burst) {
+			need = float64(l.burst)
+		}
+		if l.tokens >= need {
 			l.tokens -= float64(n)
 			l.mu.Unlock()
 			return true
 		}
-		deficit := float64(n) - l.tokens
+		deficit := need - l.tokens
 		sleepDur := time.Duration((deficit / float64(l.ratePerSec)) * float64(time.Second))
 		if sleepDur < time.Millisecond {
 			sleepDur = time.Millisecond

@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -80,15 +81,28 @@ data class DownloadProgress(
     val progress: Float,
     val downloadedBytes: Long,
     val totalBytes: Long,
-    val speedBytesPerSec: Long
+    val speedBytesPerSec: Long,
+    val activeThreads: Int = 1,
+    val cpuCores: Int = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
 )
 
 class LiuxiaApiClient(
-    private val trustBoundaryProvider: () -> ServerTrustBoundary
+    private val trustBoundaryProvider: () -> ServerTrustBoundary,
+    private val cpuCoresProvider: () -> Int
 ) {
+    constructor(trustBoundaryProvider: () -> ServerTrustBoundary) : this(
+        trustBoundaryProvider = trustBoundaryProvider,
+        cpuCoresProvider = { Runtime.getRuntime().availableProcessors().coerceAtLeast(1) }
+    )
+    private val downloadDispatcher = Dispatcher().apply {
+        maxRequests = 64
+        maxRequestsPerHost = 16
+    }
+
     val http: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(downloadDispatcher)
         .addNetworkInterceptor(LanSafeCleartextInterceptor())
-        .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(16, 2, TimeUnit.MINUTES))
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -206,10 +220,11 @@ class LiuxiaApiClient(
     ): Result<File> = downloadFileWithStats(url, destFile) { onProgress(it.progress) }
 
     /**
-     * High-throughput file downloader using 4-way parallel HTTP Range segments when the server
-     * advertises `Accept-Ranges: bytes` (for files >= 2 MB), with automatic single-stream
-     * 512 KB buffered fallback, monotonic throttled 80 ms UI progress updates, and guaranteed
-     * cancellation + temp cleanup on error.
+     * High-throughput file downloader that automatically scales parallel HTTP Range segments to the
+     * device's CPU core count (e.g. 8-core phone -> 8 concurrent Range streams, clamped to 2..12)
+     * when the server advertises `Accept-Ranges: bytes` (for files >= 2 MB), backed by a high-concurrency
+     * OkHttp Dispatcher (`maxRequestsPerHost = 16`), 256 KB coalesced disk writes, single-stream fallback,
+     * monotonic 80 ms throttled UI progress updates, and guaranteed cancellation + temp cleanup on error.
      */
     suspend fun downloadFileWithStats(
         url: String,
@@ -218,11 +233,17 @@ class LiuxiaApiClient(
     ): Result<File> = withContext(Dispatchers.IO) {
         destFile.parentFile?.mkdirs()
         val tmp = File(destFile.parentFile, "${destFile.name}.downloading")
+        val cpuCores = cpuCoresProvider().coerceAtLeast(1)
         val result = runCatching {
             val probe = probeRemoteRangeSupport(url)
-            val completedParallel = if (probe != null && probe.acceptRanges && probe.contentLength >= MIN_PARALLEL_BYTES) {
+            val plannedThreads = if (probe != null && probe.acceptRanges) {
+                resolveAutoDownloadThreads(probe.contentLength, cpuCores)
+            } else {
+                1
+            }
+            val completedParallel = if (probe != null && plannedThreads > 1) {
                 try {
-                    downloadParallelRanges(url, tmp, probe.contentLength, onProgress)
+                    downloadParallelRanges(url, tmp, probe.contentLength, plannedThreads, cpuCores, onProgress)
                     true
                 } catch (ce: CancellationException) {
                     tmp.delete()
@@ -236,7 +257,7 @@ class LiuxiaApiClient(
             }
 
             if (!completedParallel) {
-                downloadSingleStream(url, tmp, onProgress)
+                downloadSingleStream(url, tmp, cpuCores, onProgress)
             }
 
             if (destFile.exists()) destFile.delete()
@@ -272,21 +293,27 @@ class LiuxiaApiClient(
         url: String,
         tmp: File,
         totalBytes: Long,
+        threadCount: Int,
+        cpuCores: Int,
         onProgress: (DownloadProgress) -> Unit
     ) = coroutineScope {
         RandomAccessFile(tmp, "rw").use { raf -> raf.setLength(totalBytes) }
 
-        val chunkSize = (totalBytes + PARALLEL_SEGMENTS - 1) / PARALLEL_SEGMENTS
+        val chunkSize = (totalBytes + threadCount - 1) / threadCount
         val copiedTotal = AtomicLong(0L)
         val emittedHighWater = AtomicLong(0L)
         val lastEmitMs = AtomicLong(0L)
         val startedMs = System.currentTimeMillis()
         val progressLock = Any()
 
-        val jobs = (0 until PARALLEL_SEGMENTS).mapNotNull { idx ->
+        val ranges = (0 until threadCount).mapNotNull { idx ->
             val start = idx * chunkSize
-            if (start >= totalBytes) return@mapNotNull null
-            val end = minOf(totalBytes - 1, start + chunkSize - 1)
+            if (start >= totalBytes) null
+            else start to minOf(totalBytes - 1, start + chunkSize - 1)
+        }
+        val activeThreads = ranges.size.coerceAtLeast(1)
+
+        val jobs = ranges.map { (start, end) ->
             async(Dispatchers.IO) {
                 val req = Request.Builder()
                     .url(url)
@@ -300,14 +327,21 @@ class LiuxiaApiClient(
                     RandomAccessFile(tmp, "rw").use { raf ->
                         raf.seek(start)
                         body.byteStream().use { input ->
-                            val buf = ByteArray(IO_READ_BUFFER_BYTES)
+                            // Coalesce smaller TLS reads into 256 KB sequential disk writes to cut syscall overhead
+                            val writeBuf = ByteArray(IO_READ_BUFFER_BYTES)
+                            var buffered = 0
                             var remaining = end - start + 1
                             while (remaining > 0 && isActive) {
-                                val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                                val n = input.read(buf, 0, toRead)
+                                val space = writeBuf.size - buffered
+                                val toRead = minOf(space.toLong(), remaining).toInt()
+                                val n = input.read(writeBuf, buffered, toRead)
                                 if (n <= 0) break
-                                raf.write(buf, 0, n)
+                                buffered += n
                                 remaining -= n
+                                if (buffered >= writeBuf.size || remaining == 0L) {
+                                    raf.write(writeBuf, 0, buffered)
+                                    buffered = 0
+                                }
                                 val done = copiedTotal.addAndGet(n.toLong())
                                 emitThrottledProgress(
                                     done = done,
@@ -316,8 +350,13 @@ class LiuxiaApiClient(
                                     lastEmitMs = lastEmitMs,
                                     highWater = emittedHighWater,
                                     lock = progressLock,
+                                    activeThreads = activeThreads,
+                                    cpuCores = cpuCores,
                                     onProgress = onProgress
                                 )
+                            }
+                            if (buffered > 0) {
+                                raf.write(writeBuf, 0, buffered)
                             }
                             if (!isActive) throw CancellationException("下载已取消")
                             if (remaining != 0L) error("分段下载提前中断")
@@ -334,7 +373,9 @@ class LiuxiaApiClient(
                     progress = 1f,
                     downloadedBytes = totalBytes,
                     totalBytes = totalBytes,
-                    speedBytesPerSec = (totalBytes * 1000L) / elapsedMs
+                    speedBytesPerSec = (totalBytes * 1000L) / elapsedMs,
+                    activeThreads = activeThreads,
+                    cpuCores = cpuCores
                 )
             )
         }
@@ -343,6 +384,7 @@ class LiuxiaApiClient(
     private suspend fun downloadSingleStream(
         url: String,
         tmp: File,
+        cpuCores: Int,
         onProgress: (DownloadProgress) -> Unit
     ) = coroutineScope {
         val req = Request.Builder()
@@ -374,6 +416,8 @@ class LiuxiaApiClient(
                             lastEmitMs = lastEmitMs,
                             highWater = highWater,
                             lock = progressLock,
+                            activeThreads = 1,
+                            cpuCores = cpuCores,
                             onProgress = onProgress
                         )
                     }
@@ -389,7 +433,9 @@ class LiuxiaApiClient(
                         progress = 1f,
                         downloadedBytes = copied,
                         totalBytes = finalTotal,
-                        speedBytesPerSec = (copied * 1000L) / elapsedMs
+                        speedBytesPerSec = (copied * 1000L) / elapsedMs,
+                        activeThreads = 1,
+                        cpuCores = cpuCores
                     )
                 )
             }
@@ -403,6 +449,8 @@ class LiuxiaApiClient(
         lastEmitMs: AtomicLong,
         highWater: AtomicLong,
         lock: Any,
+        activeThreads: Int,
+        cpuCores: Int,
         onProgress: (DownloadProgress) -> Unit
     ) {
         val now = System.currentTimeMillis()
@@ -424,7 +472,9 @@ class LiuxiaApiClient(
                     progress = progressRatio,
                     downloadedBytes = monotonicDone,
                     totalBytes = if (total > 0L) total else 0L,
-                    speedBytesPerSec = (monotonicDone * 1000L) / elapsedMs
+                    speedBytesPerSec = (monotonicDone * 1000L) / elapsedMs,
+                    activeThreads = activeThreads,
+                    cpuCores = cpuCores
                 )
             )
         }
@@ -517,10 +567,28 @@ class LiuxiaApiClient(
     }
 
     companion object {
-        private const val PARALLEL_SEGMENTS = 4
+        private const val MIN_AUTO_THREADS = 2
+        private const val MAX_AUTO_THREADS = 12
         private const val MIN_PARALLEL_BYTES = 2L * 1024 * 1024
+        private const val MIN_SEGMENT_BYTES = 512L * 1024
         private const val IO_READ_BUFFER_BYTES = 256 * 1024
         private const val IO_WRITE_BUFFER_BYTES = 512 * 1024
         private const val PROGRESS_EMIT_INTERVAL_MS = 80L
+
+        /**
+         * Automatically resolves optimal HTTP Range concurrency from the phone's CPU core count:
+         * - Files < 2 MB use 1 stream to avoid handshake overhead.
+         * - Larger files scale with CPU cores (clamped to 2..12, e.g. 8-core phone -> 8 threads)
+         *   while ensuring every segment is at least 512 KB.
+         */
+        fun resolveAutoDownloadThreads(
+            totalBytes: Long,
+            cpuCores: Int = Runtime.getRuntime().availableProcessors()
+        ): Int {
+            if (totalBytes < MIN_PARALLEL_BYTES) return 1
+            val target = cpuCores.coerceIn(MIN_AUTO_THREADS, MAX_AUTO_THREADS)
+            val maxBySize = (totalBytes / MIN_SEGMENT_BYTES).toInt().coerceAtLeast(1)
+            return minOf(target, maxBySize)
+        }
     }
 }

@@ -185,8 +185,25 @@ class TransferProtocolTest {
             postConn.outputStream.use { it.write("""{"text":"hello-lan"}""".toByteArray(Charsets.UTF_8)) }
             assertEquals(200, postConn.responseCode)
             assertEquals("hello-lan", receivedClipboard)
+
+            val filesConn = (URL("$baseOrigin/files?pin=$pin").openConnection() as HttpURLConnection)
+            assertEquals(200, filesConn.responseCode)
+            val filesJson = filesConn.inputStream.bufferedReader().use { it.readText() }
+            assertTrue("live /files endpoint should list shared stream", filesJson.contains("stream.bin"))
         } finally {
             server.stop()
         }
+    }
+
+    @Test
+    fun lanTurboControlMessagesAnd16KbFrameSweetSpotRoundTrip() {
+        assertEquals(16 * 1024 - TransferFrameCodec.HEADER_BYTES, TransferFrameCodec.DEFAULT_CHUNK_SIZE)
+        val reqRaw = TransferProtocol.encodeRequestLanTurbo()
+        assertEquals(TransferProtocol.Control.RequestLanTurbo, TransferProtocol.parseControl(reqRaw))
+
+        val infoRaw = TransferProtocol.encodeLanTurboInfo("http://192.168.1.50:54321/?pin=123456")
+        val parsed = TransferProtocol.parseControl(infoRaw)
+        assertTrue(parsed is TransferProtocol.Control.LanTurboInfo)
+        assertEquals("http://192.168.1.50:54321/?pin=123456", (parsed as TransferProtocol.Control.LanTurboInfo).url)
     }
 }

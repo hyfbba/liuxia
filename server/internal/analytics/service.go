@@ -95,13 +95,14 @@ type cachedGeo struct {
 }
 
 type Service struct {
-	db         *store.DB
-	httpClient *http.Client
-	geoSem     chan struct{}
-	mu         sync.RWMutex
-	memCache   map[string]cachedGeo
-	inflight   map[string]bool
-	disableNet bool
+	db          *store.DB
+	httpClient  *http.Client
+	geoQueue    chan string
+	geoOnce     sync.Once
+	mu          sync.RWMutex
+	memCache    map[string]cachedGeo
+	inflight    map[string]bool
+	disableNet  bool
 }
 
 func NewService(db *store.DB) *Service {
@@ -110,7 +111,7 @@ func NewService(db *store.DB) *Service {
 		httpClient: &http.Client{
 			Timeout: 3 * time.Second,
 		},
-		geoSem:   make(chan struct{}, 8),
+		geoQueue: make(chan string, 256),
 		memCache: make(map[string]cachedGeo),
 		inflight: make(map[string]bool),
 	}
@@ -236,11 +237,13 @@ func (s *Service) GetOverviewWithFilter(ctx context.Context, days int, provinceF
 		ov.DailyTrend = append(ov.DailyTrend, *dayMap[d])
 	}
 
-	// 2. Province distribution
+	// 2. Province distribution (normalize empty province in SQL to prevent duplicate "未知地区")
 	pRows, err := s.db.SQL().QueryContext(ctx, `
-		SELECT province, COUNT(DISTINCT visitor_hash) AS uv, COUNT(*) AS cnt
+		SELECT CASE WHEN province = '' THEN '未知地区' ELSE province END AS prov,
+		       COUNT(DISTINCT visitor_hash) AS uv,
+		       COUNT(*) AS cnt
 		FROM usage_events
-		GROUP BY province
+		GROUP BY prov
 		ORDER BY uv DESC, cnt DESC
 		LIMIT 35;`)
 	if err != nil {
@@ -251,9 +254,6 @@ func (s *Service) GetOverviewWithFilter(ctx context.Context, days int, provinceF
 	for pRows.Next() {
 		var p ProvinceStat
 		if err := pRows.Scan(&p.Province, &p.UniqueVisitors, &p.Events); err == nil {
-			if p.Province == "" {
-				p.Province = "未知地区"
-			}
 			totalProvUV += p.UniqueVisitors
 			temp = append(temp, p)
 		}
@@ -317,9 +317,9 @@ func (s *Service) GetOverviewWithFilter(ctx context.Context, days int, provinceF
 		vRows, err = s.db.SQL().QueryContext(ctx, `
 			SELECT id, ip, country, province, city, isp, event_type, client_type, app_version, path, created_at
 			FROM usage_events
-			WHERE province = ?
+			WHERE province = ? OR (? = '未知地区' AND province = '')
 			ORDER BY id DESC
-			LIMIT 80;`, prov)
+			LIMIT 80;`, prov, prov)
 	} else {
 		vRows, err = s.db.SQL().QueryContext(ctx, `
 			SELECT id, ip, country, province, city, isp, event_type, client_type, app_version, path, created_at
@@ -446,6 +446,42 @@ func (s *Service) putMemCache(ip string, g GeoInfo, ttl time.Duration) {
 	s.mu.Unlock()
 }
 
+func (s *Service) startGeoWorkers() {
+	s.geoOnce.Do(func() {
+		for i := 0; i < 4; i++ {
+			go func() {
+				for ip := range s.geoQueue {
+					s.processGeoLookup(ip)
+				}
+			}()
+		}
+	})
+}
+
+func (s *Service) processGeoLookup(ip string) {
+	defer func() {
+		s.mu.Lock()
+		delete(s.inflight, ip)
+		s.mu.Unlock()
+	}()
+	geo, ok := s.queryGeoProviders(ip)
+	now := time.Now().UTC().Format(time.RFC3339)
+	if ok {
+		s.putMemCache(ip, geo, 24*time.Hour)
+		_, _ = s.db.SQL().Exec(
+			`INSERT OR REPLACE INTO ip_geo_cache (ip, country, province, city, isp, updated_at) VALUES (?, ?, ?, ?, ?, ?);`,
+			ip, geo.Country, geo.Province, geo.City, geo.ISP, now,
+		)
+	} else {
+		// Cache transient failure briefly in RAM (30 min) without poisoning persistent ip_geo_cache
+		s.putMemCache(ip, geo, 30*time.Minute)
+	}
+	_, _ = s.db.SQL().Exec(
+		`UPDATE usage_events SET country = ?, province = ?, city = ?, isp = ? WHERE ip = ? AND (province = '解析中' OR province = '');`,
+		geo.Country, geo.Province, geo.City, geo.ISP, ip,
+	)
+}
+
 func (s *Service) resolveGeoAsync(ip string) {
 	s.mu.Lock()
 	if s.disableNet || s.inflight[ip] {
@@ -455,35 +491,14 @@ func (s *Service) resolveGeoAsync(ip string) {
 	s.inflight[ip] = true
 	s.mu.Unlock()
 
-	go func() {
-		defer func() {
-			s.mu.Lock()
-			delete(s.inflight, ip)
-			s.mu.Unlock()
-		}()
-		select {
-		case s.geoSem <- struct{}{}:
-			defer func() { <-s.geoSem }()
-		default:
-			return
-		}
-		geo, ok := s.queryGeoProviders(ip)
-		now := time.Now().UTC().Format(time.RFC3339)
-		if ok {
-			s.putMemCache(ip, geo, 24*time.Hour)
-			_, _ = s.db.SQL().Exec(
-				`INSERT OR REPLACE INTO ip_geo_cache (ip, country, province, city, isp, updated_at) VALUES (?, ?, ?, ?, ?, ?);`,
-				ip, geo.Country, geo.Province, geo.City, geo.ISP, now,
-			)
-		} else {
-			// Cache transient failure briefly in RAM (30 min) without poisoning persistent ip_geo_cache
-			s.putMemCache(ip, geo, 30*time.Minute)
-		}
-		_, _ = s.db.SQL().Exec(
-			`UPDATE usage_events SET country = ?, province = ?, city = ?, isp = ? WHERE ip = ? AND (province = '解析中' OR province = '');`,
-			geo.Country, geo.Province, geo.City, geo.ISP, ip,
-		)
-	}()
+	s.startGeoWorkers()
+	select {
+	case s.geoQueue <- ip:
+	default:
+		s.mu.Lock()
+		delete(s.inflight, ip)
+		s.mu.Unlock()
+	}
 }
 
 func (s *Service) queryGeoProviders(ip string) (GeoInfo, bool) {

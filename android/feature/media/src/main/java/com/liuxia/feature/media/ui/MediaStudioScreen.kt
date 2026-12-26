@@ -85,6 +85,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 fun MediaStudioScreen(
@@ -114,7 +115,7 @@ fun MediaStudioScreen(
     DisposableEffect(Unit) {
         onDispose {
             activeJob?.cancel()
-            videoCover?.let { bmp -> if (!bmp.isRecycled) bmp.recycle() }
+            // Do NOT manually recycle UI-bound videoCover here; HWUI RenderThread may still draw the exiting AnimatedContent frame.
         }
     }
 
@@ -134,13 +135,9 @@ fun MediaStudioScreen(
                 val thumb = extractVideoCover(context, uri)
                 Triple(dur, size, thumb)
             }
-            val oldCover = videoCover
             durationMs = info.first
             sourceSizeBytes = info.second
             videoCover = info.third
-            if (oldCover != null && oldCover !== info.third && !oldCover.isRecycled) {
-                oldCover.recycle()
-            }
             trimRange = 0f..1f
             statusText = "已载入视频（时长 ${formatDuration(durationMs)} · ${SafeFileNames.formatBytes(sourceSizeBytes)}）"
         }
@@ -285,7 +282,7 @@ fun MediaStudioScreen(
                             Text(
                                 "提示：动态图最长截取 10 秒以控制体积，超出部分将自动截断为前 10 秒",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = LiuxiaColors.Warning
+                                color = MaterialTheme.colorScheme.tertiary
                             )
                         }
                         RangeSlider(
@@ -332,6 +329,7 @@ fun MediaStudioScreen(
                         onClick = {
                             val src = selectedUri ?: return@LiuxiaPrimaryButton
                             activeJob = scope.launch {
+                                val finished = AtomicBoolean(false)
                                 progress = 0.02f
                                 statusText = "正在调用系统硬件管线执行「${mode.label}」..."
                                 val ext = when (mode) {
@@ -356,7 +354,9 @@ fun MediaStudioScreen(
                                             cloudConfig = cloudConfig
                                         )
                                     ) { p ->
-                                        scope.launch(Dispatchers.Main.immediate) { progress = p }
+                                        scope.launch(Dispatchers.Main.immediate) {
+                                            if (!finished.get()) progress = p
+                                        }
                                     }
                                     outputFile = resultFile
                                     statusText = "处理完成：${resultFile.name}（${SafeFileNames.formatBytes(resultFile.length())}）"
@@ -366,6 +366,7 @@ fun MediaStudioScreen(
                                 } catch (err: Throwable) {
                                     statusText = "处理失败：${err.message ?: "请更换视频或参数重试"}"
                                 } finally {
+                                    finished.set(true)
                                     progress = null
                                     activeJob = null
                                 }
