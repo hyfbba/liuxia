@@ -170,7 +170,7 @@ export function CrashesPanel() {
     setErrorTip('');
     try {
       const res = await api.adminAnalyzeLog({
-        stackTrace: sliceToMaxUtf8Bytes(rawLogInput, 96 * 1024),
+        stackTrace: sliceToMaxUtf8Bytes(rawLogInput, 64 * 1024),
         userNote: rawNoteInput
       });
       setLiveAnalysis(res);
@@ -335,6 +335,9 @@ export function CrashesPanel() {
                         type="button"
                         className="btn btn-secondary btn-sm"
                         onClick={() => {
+                          setSearchQuery('');
+                          setSeverityFilter('all');
+                          setStatusFilter('all');
                           setFpFilter(g.fingerprint);
                           setTab('list');
                         }}
@@ -621,15 +624,21 @@ export function CrashesPanel() {
           <FileDropInput
             id="admin-raw-log-file"
             label="拖入本地诊断日志文件（.txt / .log），或在下方直接粘贴"
-            hint="文件仅在当前解析请求中处理，超出 96 KB 会自动截取前段，不会落盘保存"
+            hint="文件仅在当前解析请求中处理，超出 64 KB 会自动截取前段，不会落盘保存"
             accept=".txt,.log,text/plain"
             file={rawLogFile}
             onChange={async (f) => {
               setRawLogFile(f);
               if (!f) return;
-              // Slice raw File before reading text so multi-hundred-MB logs never spike browser RAM
-              const txt = await f.slice(0, 96 * 1024).text();
-              setRawLogInput(sliceToMaxUtf8Bytes(txt, 96 * 1024));
+              try {
+                // Slice raw File before reading text so multi-hundred-MB logs never spike browser RAM
+                // and JSON-escaped payloads stay safely below the server's 128 KB request body cap.
+                const txt = await f.slice(0, 64 * 1024).text();
+                setRawLogInput(sliceToMaxUtf8Bytes(txt, 64 * 1024));
+                setErrorTip('');
+              } catch (err) {
+                setErrorTip(err instanceof Error ? `读取日志文件失败：${err.message}` : '读取日志文件失败');
+              }
             }}
           />
 

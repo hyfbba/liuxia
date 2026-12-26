@@ -11,6 +11,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.net.Uri
+import android.provider.MediaStore
+import android.widget.Toast
 import androidx.exifinterface.media.ExifInterface
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -141,9 +143,16 @@ fun DocScanHubScreen(
     val packManager = remember(ocrRootDir) { OcrPackManager(ocrRootDir, apiClient) }
     val ocrEngine = remember(packManager) { OfflineOcrEngine(packManager) }
 
-    // Scanner state
-    var activeMode by remember { mutableStateOf(EnhanceMode.SHADOW_REMOVE) }
+    // Scanner state (rememberSaveable survives HyperOS camera Activity recreation!)
+    var activeModeName by rememberSaveable { mutableStateOf(EnhanceMode.SHADOW_REMOVE.name) }
+    val activeMode = remember(activeModeName) {
+        EnhanceMode.entries.firstOrNull { it.name == activeModeName } ?: EnhanceMode.SHADOW_REMOVE
+    }
     var isBusy by remember { mutableStateOf(false) }
+    var isSavingLocal by remember { mutableStateOf(false) }
+    var savedLocalInfo by rememberSaveable { mutableStateOf<String?>(null) }
+    var savedLocalUriStr by rememberSaveable { mutableStateOf<String?>(null) }
+    var savedLocalMime by rememberSaveable { mutableStateOf<String?>(null) }
 
     // Watermark Studio state (templates + full custom + live preview + format + spacing + local save)
     var wmTemplate by remember { mutableStateOf(WatermarkTemplatePreset.ID_CARD) }
@@ -157,7 +166,8 @@ fun DocScanHubScreen(
     var wmSpacing by remember { mutableFloatStateOf(WatermarkTemplatePreset.ID_CARD.spacingPx.toFloat()) }
     var redactionPreset by remember { mutableStateOf(RedactionZonePreset.NONE) }
     var targetKbInput by remember { mutableStateOf("800") }
-    var wmSourceUri by remember { mutableStateOf<Uri?>(null) }
+    var wmSourceUriStr by rememberSaveable { mutableStateOf<String?>(null) }
+    val wmSourceUri = remember(wmSourceUriStr) { wmSourceUriStr?.let(Uri::parse) }
     var wmSourceThumb by remember { mutableStateOf<Bitmap?>(null) }
     var wmLivePreview by remember { mutableStateOf<Bitmap?>(null) }
 
@@ -167,8 +177,11 @@ fun DocScanHubScreen(
     var sigCustomPageInput by remember { mutableStateOf("1") }
     var splitStartPage by remember { mutableStateOf("1") }
     var splitEndPage by remember { mutableStateOf("1") }
-    var statusText by remember { mutableStateOf("文档扫描、模板加水印、脱敏与签章全部本机离线完成，可直接保存本地或传给电脑") }
-    var lastOutputFile by remember { mutableStateOf<File?>(null) }
+    var statusText by rememberSaveable { mutableStateOf("文档扫描、模板加水印、脱敏与签章全部本机离线完成，可直接保存本地或传给电脑") }
+    var lastOutputFilePath by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastScanImagePath by rememberSaveable { mutableStateOf<String?>(null) }
+    val lastOutputFile = remember(lastOutputFilePath) { lastOutputFilePath?.let(::File) }
+    val lastScanImageFile = remember(lastScanImagePath) { lastScanImagePath?.let(::File) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var ocrSession by remember { mutableStateOf<OcrSession?>(null) }
     var remotePacks by remember { mutableStateOf<List<ResourcePackDto>>(emptyList()) }
@@ -190,13 +203,16 @@ fun DocScanHubScreen(
             activeOcrLang = langs.first()
         }
         if (lastOutputFile?.exists() != true) {
-            lastOutputFile = null
+            lastOutputFilePath = null
+        }
+        if (lastScanImageFile?.exists() != true) {
+            lastScanImagePath = null
         }
     }
 
     LaunchedEffect(incomingWatermarkUri) {
         val uri = incomingWatermarkUri ?: return@LaunchedEffect
-        wmSourceUri = uri
+        wmSourceUriStr = uri.toString()
         onConsumeIncomingWatermarkUri()
         runCatching {
             withContext(Dispatchers.IO) { decodeUriBitmap(context, uri, maxSide = 960) }
@@ -207,6 +223,26 @@ fun DocScanHubScreen(
             } else {
                 "无法读取分享的图片，请换一张尝试"
             }
+        }
+    }
+
+    // Restore thumbnail & scan preview cleanly if Activity was recreated by HyperOS
+    LaunchedEffect(wmSourceUriStr) {
+        val uri = wmSourceUri ?: return@LaunchedEffect
+        if (wmSourceThumb == null) {
+            runCatching {
+                withContext(Dispatchers.IO) { decodeUriBitmap(context, uri, maxSide = 960) }
+            }.onSuccess { thumb -> if (thumb != null) wmSourceThumb = thumb }
+        }
+    }
+    LaunchedEffect(lastScanImagePath) {
+        val imgFile = lastScanImageFile ?: return@LaunchedEffect
+        if (previewBitmap == null && imgFile.exists()) {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    BitmapFactory.decodeFile(imgFile.absolutePath)
+                }
+            }.onSuccess { bmp -> if (bmp != null) previewBitmap = bmp }
         }
     }
 
@@ -308,15 +344,25 @@ fun DocScanHubScreen(
                         if (!bmp.isRecycled) bmp.recycle()
                     }
                 }
-                lastOutputFile = res.first
+                lastOutputFilePath = res.first.absolutePath
+                lastScanImagePath = null
+                savedLocalInfo = null
+                savedLocalUriStr = null
                 previewBitmap = res.second
                 when {
                     saveDirectlyToGallery -> {
                         val saveRes = res.third
                         if (saveRes != null && saveRes.isSuccess) {
-                            statusText = "已直接保存到本地：${saveRes.getOrThrow().displayPath}（已清除定位信息）"
+                            val saved = saveRes.getOrThrow()
+                            savedLocalInfo = saved.displayPath
+                            savedLocalUriStr = saved.uri?.toString()
+                            savedLocalMime = LocalMediaSaver.inferMimeType(res.first.name)
+                            statusText = "已直接保存到本地：${saved.displayPath}（已清除定位信息）"
+                            Toast.makeText(context, "已保存到相册：${saved.displayPath}", Toast.LENGTH_LONG).show()
                         } else {
-                            statusText = "保存到相册失败：${saveRes?.exceptionOrNull()?.message ?: "请检查存储权限"}（已暂存结果，可点上方重试或分享）"
+                            val msg = "保存到相册失败：${saveRes?.exceptionOrNull()?.message ?: "请检查存储权限"}"
+                            statusText = "$msg（已暂存结果，可点上方重试或分享）"
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                         }
                     }
                     sendDirectlyToPc -> {
@@ -339,9 +385,14 @@ fun DocScanHubScreen(
     }
 
     fun processDocumentScanUri(uri: Uri, deleteSourceAfter: File? = null) {
-        if (isBusy) return
+        if (isBusy) {
+            deleteSourceAfter?.let { runCatching { it.delete() } }
+            return
+        }
         scope.launch {
             isBusy = true
+            savedLocalInfo = null
+            savedLocalUriStr = null
             statusText = "正在自动寻边、透视拉正与光照增强..."
             try {
                 val result = withContext(Dispatchers.IO) {
@@ -358,22 +409,32 @@ fun DocScanHubScreen(
                     val warped = HomographyPerspectiveWarp.warp(pixels, w, h, quad, dw, dh)
                     val enhanced = DocumentEnhancer.enhance(warped, dw, dh, activeMode)
                     val outBmp = Bitmap.createBitmap(enhanced, dw, dh, Bitmap.Config.ARGB_8888)
-                    val pdfOut = File(workDir, "扫描文档_${System.currentTimeMillis()}.pdf")
+                    val ts = System.currentTimeMillis()
+                    val pdfOut = File(workDir, "扫描文档_$ts.pdf")
+                    val jpgOut = File(workDir, "扫描图_$ts.jpg")
                     val previewBmp = try {
+                        // Also write a crisp HD JPG copy so user can save to Gallery OR save PDF to Downloads!
+                        jpgOut.outputStream().buffered().use { os ->
+                            outBmp.compress(Bitmap.CompressFormat.JPEG, 92, os)
+                        }
                         PdfEngine.imagesToPdf(listOf(outBmp), pdfOut)
                         scaleBitmapDown(outBmp, 1080)
                     } finally {
                         if (!outBmp.isRecycled) outBmp.recycle()
                     }
-                    pdfOut to previewBmp
+                    Triple(pdfOut, jpgOut, previewBmp)
                 }
-                lastOutputFile = result.first
-                previewBitmap = result.second
-                statusText = "文档扫描拉正完成：${result.first.name}（可保存到本地下载目录或传给电脑）"
+                lastOutputFilePath = result.first.absolutePath
+                lastScanImagePath = result.second.absolutePath
+                previewBitmap = result.third
+                statusText = "文档扫描拉正完成：${result.first.name}（可保存到本地下载/相册或传给电脑）"
+                Toast.makeText(context, "文档扫描完成，可在下方保存 PDF 或图片", Toast.LENGTH_SHORT).show()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                statusText = "扫描处理失败：${t.message ?: "请重新拍摄或选图"}"
+                val msg = "扫描处理失败：${t.message ?: "请重新拍摄或选图"}"
+                statusText = msg
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             } finally {
                 isBusy = false
                 deleteSourceAfter?.let { runCatching { it.delete() } }
@@ -381,21 +442,28 @@ fun DocScanHubScreen(
         }
     }
 
-    val takePictureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+    // Explicit ACTION_IMAGE_CAPTURE with ClipData + READ/WRITE URI grants fixes Xiaomi HyperOS / Android 16-17 camera write rejections
+    val takePictureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
         val path = pendingCameraPhotoPath
         pendingCameraPhotoPath = null
         val file = path?.let { File(it) }
-        if (success && file != null && file.exists()) {
+        if (file != null && file.exists() && file.length() > 0L) {
             runCatching {
                 val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
                 processDocumentScanUri(uri, deleteSourceAfter = file)
             }.onFailure { err ->
                 runCatching { file.delete() }
-                statusText = "读取拍摄照片失败：${err.message}"
+                val msg = "读取拍摄照片失败：${err.message}"
+                statusText = msg
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             }
         } else {
             file?.let { runCatching { it.delete() } }
-            if (success) statusText = "拍摄结果读取失败，请重试或改用相册选图"
+            if (res.resultCode == android.app.Activity.RESULT_OK) {
+                val msg = "未获取到拍摄照片（部分相机需重新授权），请重试或点「相册选图」"
+                statusText = msg
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -403,17 +471,30 @@ fun DocScanHubScreen(
         runCatching {
             workDir.mkdirs()
             val photo = File(workDir, "cam_scan_${System.currentTimeMillis()}.jpg")
+            if (!photo.exists()) photo.createNewFile()
             pendingCameraPhotoPath = photo.absolutePath
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photo)
-            takePictureLauncher.launch(uri)
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                clipData = ClipData.newRawUri("scan_photo", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            }
+            takePictureLauncher.launch(intent)
         }.onFailure { err ->
             pendingCameraPhotoPath = null
-            statusText = "无法打开相机：${err.message}"
+            val msg = "无法打开系统相机：${err.message ?: "请检查相机权限或改用相册选图"}"
+            statusText = msg
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
         }
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) launchCameraScan() else statusText = "未授予相机权限，可使用「相册选图」扫描文档"
+        if (granted) {
+            launchCameraScan()
+        } else {
+            statusText = "未授予相机权限，请在系统应用设置中开启相机权限，或使用「相册选图」扫描文档"
+            Toast.makeText(context, "未授予相机权限，可改用相册选图或在设置中开启", Toast.LENGTH_LONG).show()
+        }
     }
 
     val scanImageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -422,7 +503,7 @@ fun DocScanHubScreen(
 
     val watermarkImagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
-        wmSourceUri = uri
+        wmSourceUriStr = uri.toString()
         scope.launch {
             runCatching {
                 withContext(Dispatchers.IO) { decodeUriBitmap(context, uri, maxSide = 960) }
@@ -494,13 +575,19 @@ fun DocScanHubScreen(
                         intermediates.forEach { runCatching { it.delete() } }
                     }
                 }
-                lastOutputFile = out
+                lastOutputFilePath = out.absolutePath
+                lastScanImagePath = null
+                savedLocalInfo = null
+                savedLocalUriStr = null
                 previewBitmap = null
                 statusText = "文档处理完成：${out.name}（点击「保存到本地」可永久保存）"
+                Toast.makeText(context, "文档处理完成：${out.name}，请向上滑动到顶部结果卡片保存", Toast.LENGTH_LONG).show()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
-                statusText = "文档处理失败：${err.message ?: "请检查文档格式"}"
+                val msg = "文档处理失败：${err.message ?: "请检查文档格式"}"
+                statusText = msg
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             } finally {
                 isBusy = false
             }
@@ -528,13 +615,19 @@ fun DocScanHubScreen(
                         runCatching { tempSrc.delete() }
                     }
                 }
-                lastOutputFile = out
+                lastOutputFilePath = out.absolutePath
+                lastScanImagePath = null
+                savedLocalInfo = null
+                savedLocalUriStr = null
                 previewBitmap = null
                 statusText = "按页拆分完成：${out.name}（可保存到本地或传给电脑）"
+                Toast.makeText(context, "拆分完成：${out.name}，请向上滑动到顶部结果卡片保存", Toast.LENGTH_LONG).show()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
-                statusText = "拆分失败：${err.message ?: "请检查页码范围"}"
+                val msg = "拆分失败：${err.message ?: "请检查页码范围"}"
+                statusText = msg
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             } finally {
                 isBusy = false
             }
@@ -611,7 +704,7 @@ fun DocScanHubScreen(
                         Surface(
                             shape = CircleShape,
                             color = if (active) Color(0xFFFAF8F5) else Color.White.copy(alpha = 0.10f),
-                            onClick = { activeMode = mode }
+                            onClick = { activeModeName = mode.name }
                         ) {
                             Text(
                                 text = mode.label,
@@ -623,10 +716,21 @@ fun DocScanHubScreen(
                     }
                 }
 
+                if (isBusy) {
+                    LinearProgressIndicator(
+                        color = Color.White,
+                        trackColor = Color.White.copy(alpha = 0.22f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(CircleShape)
+                    )
+                }
+
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     LiuxiaPrimaryButton(
-                        text = "拍照扫描",
+                        text = if (isBusy) "处理中..." else "拍照扫描",
                         icon = Icons.Rounded.CameraAlt,
+                        enabled = !isBusy,
                         onDarkSurface = true,
                         onClick = {
                             if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -642,6 +746,7 @@ fun DocScanHubScreen(
                     LiuxiaOutlineButton(
                         text = "相册选图",
                         icon = Icons.Rounded.PhotoLibrary,
+                        enabled = !isBusy,
                         onDarkSurface = true,
                         onClick = { scanImageLauncher.launch("image/*") },
                         modifier = Modifier.weight(1f)
@@ -672,23 +777,106 @@ fun DocScanHubScreen(
                         )
                     }
 
-                    LiuxiaPrimaryButton(
-                        text = "不传输，直接保存到本地",
-                        icon = Icons.Rounded.SaveAlt,
-                        onClick = {
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    LocalMediaSaver.saveToPublicStorage(context, file)
+                    savedLocalInfo?.let { savedPath ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "已永久保存：$savedPath",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                savedLocalUriStr?.let { uriStr ->
+                                    LiuxiaOutlineButton(
+                                        text = "打开查看",
+                                        onClick = {
+                                            if (!openSavedUri(context, Uri.parse(uriStr), savedLocalMime ?: LocalMediaSaver.inferMimeType(file.name))) {
+                                                Toast.makeText(context, "未找到支持打开此格式的阅读器，可在系统「文件管理 / 下载 / 流匣」查看", Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    )
                                 }
-                                res.onSuccess { saved ->
-                                    statusText = "已永久保存到本地：${saved.displayPath}"
-                                }.onFailure { err ->
-                                    statusText = "保存本地失败：${err.message}"
+                            }
+                        }
+                    }
+
+                    LiuxiaPrimaryButton(
+                        text = if (isSavingLocal) "正在保存到本地..." else if (file.extension.equals("pdf", ignoreCase = true)) "保存 PDF 文档到本地下载目录" else "不传输，直接保存到本地",
+                        icon = Icons.Rounded.SaveAlt,
+                        enabled = !isSavingLocal,
+                        onClick = {
+                            if (!file.exists()) {
+                                lastOutputFilePath = null
+                                statusText = "临时文件已被清理，请重新生成"
+                                Toast.makeText(context, "临时文件已被清理，请重新生成", Toast.LENGTH_SHORT).show()
+                                return@LiuxiaPrimaryButton
+                            }
+                            isSavingLocal = true
+                            scope.launch {
+                                try {
+                                    val res = withContext(Dispatchers.IO) {
+                                        LocalMediaSaver.saveToPublicStorage(context, file)
+                                    }
+                                    res.onSuccess { saved ->
+                                        savedLocalInfo = saved.displayPath
+                                        savedLocalUriStr = saved.uri?.toString()
+                                            ?: saved.file?.let { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it).toString() }
+                                        savedLocalMime = LocalMediaSaver.inferMimeType(file.name)
+                                        statusText = "已永久保存到本地：${saved.displayPath}"
+                                        Toast.makeText(context, "已保存到：${saved.displayPath}", Toast.LENGTH_LONG).show()
+                                    }.onFailure { err ->
+                                        val msg = "保存本地失败：${err.message ?: "请检查存储权限"}"
+                                        statusText = msg
+                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    }
+                                } finally {
+                                    isSavingLocal = false
                                 }
                             }
                         },
                         modifier = Modifier.fillMaxWidth()
                     )
+
+                    lastScanImageFile?.takeIf { it.exists() && file.extension.equals("pdf", ignoreCase = true) }?.let { imgFile ->
+                        LiuxiaOutlineButton(
+                            text = if (isSavingLocal) "保存中..." else "同时保存高清扫描图片到手机相册",
+                            icon = Icons.Rounded.PhotoLibrary,
+                            enabled = !isSavingLocal,
+                            onClick = {
+                                isSavingLocal = true
+                                scope.launch {
+                                    try {
+                                        val res = withContext(Dispatchers.IO) {
+                                            LocalMediaSaver.saveToPublicStorage(context, imgFile, imgFile.name, "image/jpeg")
+                                        }
+                                        res.onSuccess { saved ->
+                                            savedLocalInfo = saved.displayPath
+                                            savedLocalUriStr = saved.uri?.toString()
+                                            savedLocalMime = "image/jpeg"
+                                            statusText = "扫描图片已保存到相册：${saved.displayPath}"
+                                            Toast.makeText(context, "已保存到相册：${saved.displayPath}", Toast.LENGTH_LONG).show()
+                                        }.onFailure { err ->
+                                            val msg = "保存图片失败：${err.message}"
+                                            statusText = msg
+                                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                        }
+                                    } finally {
+                                        isSavingLocal = false
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         LiuxiaOutlineButton(
@@ -696,7 +884,7 @@ fun DocScanHubScreen(
                             icon = Icons.AutoMirrored.Rounded.Send,
                             onClick = {
                                 if (!file.exists()) {
-                                    lastOutputFile = null
+                                    lastOutputFilePath = null
                                     statusText = "临时文件已被清理，请重新生成"
                                 } else {
                                     runCatching {
@@ -714,7 +902,7 @@ fun DocScanHubScreen(
                             icon = Icons.Rounded.Share,
                             onClick = {
                                 if (!file.exists()) {
-                                    lastOutputFile = null
+                                    lastOutputFilePath = null
                                     statusText = "临时文件已被清理，请重新生成"
                                 } else if (!shareOutputFile(context, file)) {
                                     statusText = "调用系统分享失败，请先保存到本地"
@@ -1009,6 +1197,7 @@ fun DocScanHubScreen(
                     LiuxiaOutlineButton(
                         text = "选择文档按页拆分",
                         icon = Icons.Rounded.ContentCut,
+                        enabled = !isBusy,
                         onClick = { pdfSplitLauncher.launch(arrayOf("application/pdf")) },
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -1056,7 +1245,16 @@ fun DocScanHubScreen(
                     )
                     LiuxiaPrimaryButton(
                         text = "离线识别图片",
-                        onClick = { ocrImageLauncher.launch("image/*") },
+                        enabled = !isBusy,
+                        onClick = {
+                            if (installedOcrLangs.isEmpty()) {
+                                val msg = "尚未下载离线识别语言包，请先点左侧「获取语言包」按需下载"
+                                statusText = msg
+                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            } else {
+                                ocrImageLauncher.launch("image/*")
+                            }
+                        },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -1165,8 +1363,12 @@ fun DocScanHubScreen(
                                                             runCatching { rawPdf.delete() }
                                                         }
                                                     }
-                                                    lastOutputFile = out
+                                                    lastOutputFilePath = out.absolutePath
+                                                    lastScanImagePath = null
+                                                    savedLocalInfo = null
+                                                    savedLocalUriStr = null
                                                     statusText = "双层可检索文档已生成：${out.name}（可点上方保存到本地）"
+                                                    Toast.makeText(context, "双层文档已生成，请向上滑动到顶部结果卡片保存", Toast.LENGTH_LONG).show()
                                                 } catch (ce: CancellationException) {
                                                     throw ce
                                                 } catch (err: Throwable) {
@@ -1263,6 +1465,15 @@ private fun scaleBitmapDown(source: Bitmap, maxSide: Int): Bitmap? {
         if (scaled === source) source.copy(Bitmap.Config.ARGB_8888, false) else scaled
     }.getOrNull()
 }
+
+private fun openSavedUri(context: Context, uri: Uri, mime: String): Boolean = runCatching {
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, mime)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    context.startActivity(Intent.createChooser(intent, "选择应用打开"))
+    true
+}.getOrDefault(false)
 
 private fun shareOutputFile(context: Context, file: File): Boolean = runCatching {
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)

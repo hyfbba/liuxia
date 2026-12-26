@@ -1,5 +1,11 @@
 package com.liuxia.feature.transfer.engine
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.PowerManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -17,10 +23,13 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
@@ -35,6 +44,7 @@ import kotlin.concurrent.thread
  *   stable per-file tokens, Wi-Fi interface preference, and strict truncation rollback.
  */
 class OfflineLanHttpServer(
+    private val context: Context? = null,
     private val uploadSinkFactory: ((fileName: String, contentLength: Long) -> Pair<OutputStream?, String>)? = null,
     private val onUploadCompleted: ((fileName: String, sizeBytes: Long, locationRef: String) -> Unit)? = null,
     private val onUploadFailed: ((locationRef: String) -> Unit)? = null,
@@ -61,6 +71,8 @@ class OfflineLanHttpServer(
 
     private var serverSocket: ServerSocket? = null
     private var workerPool: ExecutorService? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
     private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val failedAttempts = ConcurrentHashMap<String, MutableList<Long>>()
     private val sharedEntries = CopyOnWriteArrayList<SharedEntry>()
@@ -82,11 +94,12 @@ class OfflineLanHttpServer(
 
     fun sharedEntryCount(): Int = sharedEntries.count { it.isAvailable() }
 
-    fun addSharedFile(file: File) {
+    fun addSharedFile(file: File): String {
         sharedEntries.removeAll { it.dedupeKey == file.absolutePath || it.file?.absolutePath == file.absolutePath }
+        val id = "f${entrySeq.incrementAndGet()}"
         sharedEntries.add(
             SharedEntry(
-                id = "f${entrySeq.incrementAndGet()}",
+                id = id,
                 name = file.name,
                 sizeBytes = file.length(),
                 file = file,
@@ -94,16 +107,18 @@ class OfflineLanHttpServer(
             )
         )
         sharedFile = file
+        return id
     }
 
     /** Zero-copy stream share (e.g., ContentResolver URI or Split-APK `.apks` stream) without duplicating to cacheDir. */
-    fun addSharedStream(name: String, sizeBytes: Long, dedupeKey: String, openStream: () -> InputStream?) {
+    fun addSharedStream(name: String, sizeBytes: Long, dedupeKey: String, openStream: () -> InputStream?): String {
         if (dedupeKey.isNotBlank()) {
             sharedEntries.removeAll { it.dedupeKey == dedupeKey }
         }
+        val id = "s${entrySeq.incrementAndGet()}"
         sharedEntries.add(
             SharedEntry(
-                id = "s${entrySeq.incrementAndGet()}",
+                id = id,
                 name = name,
                 sizeBytes = sizeBytes,
                 file = null,
@@ -111,6 +126,7 @@ class OfflineLanHttpServer(
                 dedupeKey = dedupeKey
             )
         )
+        return id
     }
 
     fun updateSharedFile(file: File?) {
@@ -146,8 +162,16 @@ class OfflineLanHttpServer(
         runCatching { ss.receiveBufferSize = SOCKET_BUF_BYTES }
         ss.bind(null)
         serverSocket = ss
-        val pool = Executors.newFixedThreadPool(MAX_WORKERS)
+        // Elastic 4..32 worker pool prevents Chrome's speculative preconnect sockets from starving transfers
+        val pool = ThreadPoolExecutor(
+            4,
+            MAX_WORKERS,
+            30L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(64)
+        ).apply { allowCoreThreadTimeOut(true) }
         workerPool = pool
+        acquirePowerLocks()
         running = true
         val url = "http://$ip:${ss.localPort}/?pin=$pinCode"
 
@@ -177,20 +201,31 @@ class OfflineLanHttpServer(
     private fun handleClientSocket(client: Socket) {
         runCatching {
             runCatching {
-                client.soTimeout = CLIENT_TIMEOUT_MS
+                // Short initial timeout prevents Chrome's 0-byte speculative preconnect sockets from pinning workers for 120s!
+                client.soTimeout = HEADER_TIMEOUT_MS
                 client.tcpNoDelay = true
                 client.sendBufferSize = SOCKET_BUF_BYTES
                 client.receiveBufferSize = SOCKET_BUF_BYTES
             }
             val remoteIp = client.inetAddress?.hostAddress ?: "unknown"
-            val input = BufferedInputStream(client.getInputStream(), STREAM_BUF_BYTES)
+            // Allocate tiny 8 KB buffer for request headers; upgrade to large transfer buffers only for /download or /upload
+            val input = BufferedInputStream(client.getInputStream(), HEADER_BUF_BYTES)
             val requestLine = readHttpLine(input) ?: return@runCatching
             val headers = readHttpHeaders(input)
-            val out = BufferedOutputStream(client.getOutputStream(), STREAM_BUF_BYTES)
+            val rawOut = client.getOutputStream()
+            val out = BufferedOutputStream(rawOut, HEADER_BUF_BYTES)
 
             val parts = requestLine.split(" ")
             val method = parts.getOrNull(0).orEmpty().uppercase()
             val path = parts.getOrNull(1).orEmpty()
+            val cleanPath = path.substringBefore('?')
+
+            // Respond 204 immediately to browser automatic /favicon.ico requests before PIN check to avoid 403 -> 429 self-DoS
+            if (cleanPath == "/favicon.ico") {
+                out.write("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
+                out.flush()
+                return@runCatching
+            }
 
             if (isRateLimited(remoteIp)) {
                 writeSimpleResponse(out, "429 Too Many Requests", "text/plain; charset=utf-8", "尝试次数过多，请稍后再试")
@@ -203,15 +238,20 @@ class OfflineLanHttpServer(
                 return@runCatching
             }
 
-            val cleanPath = path.substringBefore('?')
             when {
                 (method == "GET" || method == "HEAD") && cleanPath == "/download" -> {
-                    handleDownload(path, headers, out, headOnly = method == "HEAD")
+                    runCatching { client.soTimeout = CLIENT_TIMEOUT_MS }
+                    handleDownload(path, headers, BufferedOutputStream(rawOut, STREAM_BUF_BYTES), headOnly = method == "HEAD")
                 }
                 method == "GET" && cleanPath == "/files" -> {
                     handleListFiles(out)
                 }
+                method == "GET" && cleanPath == "/speedtest" -> {
+                    runCatching { client.soTimeout = CLIENT_TIMEOUT_MS }
+                    handleSpeedTest(path, BufferedOutputStream(rawOut, STREAM_BUF_BYTES))
+                }
                 method == "POST" && cleanPath == "/upload" -> {
+                    runCatching { client.soTimeout = CLIENT_TIMEOUT_MS }
                     handleUpload(path, headers, input, out)
                 }
                 method == "GET" && cleanPath == "/messages" -> {
@@ -264,7 +304,11 @@ class OfflineLanHttpServer(
 
         val startOffset = parsedRange?.first ?: 0L
         val endOffset = parsedRange?.second ?: (totalLen - 1L).coerceAtLeast(0L)
-        val contentLength = if (totalLen > 0L) (endOffset - startOffset + 1L) else -1L
+        val contentLength = when {
+            totalLen == 0L -> 0L
+            totalLen > 0L -> (endOffset - startOffset + 1L)
+            else -> -1L
+        }
         val statusLine = if (parsedRange != null) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
 
         val header = buildString {
@@ -372,6 +416,22 @@ class OfflineLanHttpServer(
         writeSimpleResponse(out, "200 OK", "application/json; charset=utf-8", json)
     }
 
+    /** Pure-RAM LAN TCP bandwidth probe (0 disk I/O, 0 cloud traffic) to show real physical Wi-Fi/router throughput. */
+    private fun handleSpeedTest(path: String, out: OutputStream) {
+        val mb = (parseQueryParam(path, "mb")?.toIntOrNull() ?: 32).coerceIn(4, 128)
+        val totalBytes = mb.toLong() * 1024L * 1024L
+        val header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: $totalBytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        out.write(header.toByteArray(Charsets.UTF_8))
+        out.flush()
+        var remaining = totalBytes
+        while (remaining > 0L && running) {
+            val n = minOf(SPEEDTEST_BLOCK.size.toLong(), remaining).toInt()
+            out.write(SPEEDTEST_BLOCK, 0, n)
+            remaining -= n
+        }
+        out.flush()
+    }
+
     private fun handleListMessages(out: OutputStream) {
         val arr = JSONArray()
         clipboardMessages.forEach { m ->
@@ -441,8 +501,9 @@ class OfflineLanHttpServer(
         var written = 0L
         var committed = false
         try {
-            val buf = ByteArray(STREAM_BUF_BYTES)
-            BufferedOutputStream(sink, STREAM_BUF_BYTES).use { os ->
+            // Write 256 KB L2-cache-friendly blocks directly to sink (already BufferedOutputStream) without extra copy layers
+            val buf = ByteArray(UPLOAD_COPY_BUF_BYTES)
+            sink.use { os ->
                 while (remaining > 0L && running) {
                     val toRead = minOf(buf.size.toLong(), remaining).toInt()
                     val n = input.read(buf, 0, toRead)
@@ -507,7 +568,8 @@ body{margin:0;background:#fafafa;color:#0a0a0a;font-family:-apple-system,"PingFa
 .bar{height:6px;background:#f4f4f5;border-radius:999px;overflow:hidden}.fill{height:100%;background:#0a0a0a;width:0;transition:width .12s}
 .msg{padding:9px 12px;border-radius:8px;background:#fafafa;border:1px solid #e4e4e7;cursor:pointer;display:grid;gap:2px}
 </style></head><body><div class="wrap">
-<div class="hero"><span class="pill">千兆纯内网 TCP 直连 · 0 B 服务器流量</span><h2 style="margin:10px 0 4px">流匣纯内网满速互传</h2><div style="opacity:.68;font-size:13px">直连路由器内网满速 TCP 通道，支持大文件 HTTP 断点续传、零拷贝读取与纯内网双向文字同步。</div></div>
+<div class="hero"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px"><span class="pill">千兆纯内网 TCP 直连 · 0 B 服务器流量</span><button id="speedBtn" class="btn" type="button" style="background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.22)">实测局域网极限速度</button></div><h2 style="margin:10px 0 4px">流匣千兆纯内网满速工作台</h2><div id="speedOut" style="opacity:.75;font-size:13px">直连路由器原生内核 TCP 通道（绕过浏览器 WebRTC 限速），支持大文件 HTTP 断点续传、零拷贝读取与双向文字同步。</div></div>
+<div id="autoBox" class="card" style="display:none;border-color:#16a34a;background:#f0fdf4"><div style="font-weight:600;color:#166534" id="autoTitle">千兆原生直连下载已启动</div><div class="muted" id="autoSub">正在通过浏览器原生高速通道直存硬盘（0 内存占用 · 0 服务器流量）</div></div>
 <div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><h3 style="margin:0;font-size:16px">从电脑发送文件到手机</h3><button id="cancelUp" class="btn" type="button" style="display:none;background:#c92a2a">取消发送</button></div>
 <div id="drop" class="drop"><input id="fi" type="file" multiple hidden><div style="font-weight:600">拖拽文件到这里，或点击选择电脑文件</div><div class="muted">支持几百 MB / GB 级大视频、相册、文档、安装包原生千兆 TCP 满速直存手机流匣目录</div></div>
 <div class="bar"><div id="fill" class="fill"></div></div><div id="tip" class="muted">就绪</div></div>
@@ -516,7 +578,36 @@ body{margin:0;background:#fafafa;color:#0a0a0a;font-family:-apple-system,"PingFa
 <div style="display:flex;gap:8px"><input id="txt" class="inp" placeholder="输入链接或文字，直接发给手机（0 服务器流量）..."><button id="sendTxt" class="btn" type="button">发送</button></div>
 <div id="msgs" style="display:grid;gap:8px"></div></div>
 </div><script>
-const pin="$pinCode",drop=document.getElementById("drop"),fi=document.getElementById("fi"),tip=document.getElementById("tip"),fill=document.getElementById("fill"),cancelUp=document.getElementById("cancelUp"),fileList=document.getElementById("fileList"),filesTitle=document.getElementById("filesTitle"),txt=document.getElementById("txt"),sendTxt=document.getElementById("sendTxt"),msgs=document.getElementById("msgs");
+const pin="$pinCode",drop=document.getElementById("drop"),fi=document.getElementById("fi"),tip=document.getElementById("tip"),fill=document.getElementById("fill"),cancelUp=document.getElementById("cancelUp"),fileList=document.getElementById("fileList"),filesTitle=document.getElementById("filesTitle"),txt=document.getElementById("txt"),sendTxt=document.getElementById("sendTxt"),msgs=document.getElementById("msgs"),speedBtn=document.getElementById("speedBtn"),speedOut=document.getElementById("speedOut"),autoBox=document.getElementById("autoBox"),autoTitle=document.getElementById("autoTitle"),autoSub=document.getElementById("autoSub");
+speedBtn.onclick=async()=>{
+  speedBtn.disabled=true;speedOut.textContent="正在从手机纯内存满速测速（32 MB · 0 服务器流量）...";
+  try{
+    const t0=performance.now();
+    const r=await fetch("/speedtest?pin="+encodeURIComponent(pin)+"&mb=32",{cache:"no-store"});
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    const reader=r.body.getReader();let got=0;
+    while(true){const {done,value}=await reader.read();if(done)break;got+=value.byteLength;}
+    const sec=Math.max(0.01,(performance.now()-t0)/1000);
+    const mbs=(got/1048576/sec).toFixed(1),mbps=(got*8/1e6/sec).toFixed(0);
+    const hint=Number(mbs)<15?"（检测到速率偏低：请确认手机已连 5GHz Wi-Fi 而非 2.4GHz）":"（已跑通原生千兆局域网高速通道）";
+    speedOut.textContent="当前局域网原生 TCP 实测："+mbs+" MB/s（约 "+mbps+" Mbps）"+hint;
+  }catch(e){speedOut.textContent="测速失败："+(e&&e.message?e.message:"请确认与手机在同一 Wi-Fi");}
+  finally{speedBtn.disabled=false;}
+};
+(function triggerAutoDl(){
+  try{
+    const qs=new URLSearchParams(location.search);
+    const raw=qs.get("autodl")||"";
+    const ids=raw.split(",").map(s=>s.trim()).filter(Boolean);
+    if(!ids.length)return;
+    autoBox.style.display="grid";
+    autoTitle.textContent="手机发来 "+ids.length+" 个待满速保存文件（原生千兆 TCP 通道）";
+    autoSub.textContent="已为你自动触发保存；如浏览器弹窗拦截了非加密直连下载，请直接点下方列表里的「满速保存」按钮（单次点击即可跑满千兆）。";
+    const a=document.createElement("a");
+    a.href="/download?id="+encodeURIComponent(ids[0])+"&pin="+encodeURIComponent(pin);
+    a.style.display="none";document.body.appendChild(a);a.click();document.body.removeChild(a);
+  }catch(e){}
+})();
 let activeXhr=null,abortAll=false;
 cancelUp.onclick=()=>{abortAll=true;if(activeXhr)activeXhr.abort();};
 drop.onclick=()=>fi.click();
@@ -597,13 +688,18 @@ async function copyPlain(text){
     const ok=document.execCommand("copy");document.body.removeChild(ta);return !!ok;
   }catch(e){return false;}
 }
+let lastMsgsSig="";
 async function loadMsgs(){
   try{
     const r=await fetch("/messages?pin="+encodeURIComponent(pin));
     if(!r.ok)return;
     const d=await r.json();
+    const list=d.messages||[];
+    const sig=list.map(m=>m.id+":"+m.ts).join("|");
+    if(sig===lastMsgsSig)return;
+    lastMsgsSig=sig;
     msgs.innerHTML="";
-    (d.messages||[]).forEach(m=>{
+    list.forEach(m=>{
       const div=document.createElement("div");div.className="msg";
       const s=document.createElement("div");s.className="muted";s.textContent=m.sender+"（点击复制）";
       const t=document.createElement("div");t.textContent=m.text;
@@ -615,8 +711,10 @@ async function loadMsgs(){
 }
 async function doSendMsg(){
   const v=txt.value.trim();if(!v)return;
-  await fetch("/message?pin="+encodeURIComponent(pin),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:v})});
-  txt.value="";loadMsgs();
+  try{
+    const r=await fetch("/message?pin="+encodeURIComponent(pin),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:v})});
+    if(r.ok){txt.value="";lastMsgsSig="";loadMsgs();}
+  }catch(e){}
 }
 sendTxt.onclick=doSendMsg;
 txt.onkeydown=e=>{if(e.key==="Enter")doSendMsg()};
@@ -626,12 +724,54 @@ loadFiles();loadMsgs();setInterval(()=>{loadFiles();loadMsgs();},2500);
 
     fun stop() {
         running = false
+        releasePowerLocks()
         runCatching { serverSocket?.close() }
         serverSocket = null
         activeSockets.forEach { sock -> runCatching { sock.close() } }
         activeSockets.clear()
         runCatching { workerPool?.shutdownNow() }
         workerPool = null
+    }
+
+    fun isVpnActive(): Boolean {
+        val ctx = context ?: return false
+        return runCatching {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return@runCatching false
+            cm.allNetworks.any { net ->
+                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun acquirePowerLocks() {
+        val ctx = context?.applicationContext ?: return
+        runCatching {
+            val wm = ctx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm?.createWifiLock(mode, "liuxia:lan_http")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+        runCatching {
+            val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "liuxia:lan_http_wake")?.apply {
+                setReferenceCounted(false)
+                acquire(30 * 60 * 1000L)
+            }
+        }
+    }
+
+    private fun releasePowerLocks() {
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        wifiLock = null
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        wakeLock = null
     }
 
     private fun readHttpLine(input: InputStream): String? {
@@ -684,19 +824,56 @@ loadFiles();loadMsgs();setInterval(()=>{loadFiles();loadMsgs();},2500);
     }
 
     private fun resolveLanIpv4(): String? {
+        // 1. Prefer Android ConnectivityManager's active TRANSPORT_WIFI LinkProperties IPv4
+        // (avoids Xiaomi HyperOS Dual-Wi-Fi / hotspot / carrier iwlan mis-selection)
+        context?.let { ctx ->
+            val wifiIp = runCatching {
+                val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return@runCatching null
+                val nets = buildList {
+                    cm.activeNetwork?.let(::add)
+                    cm.allNetworks.forEach { if (it !in this) add(it) }
+                }
+                for (net in nets) {
+                    val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    ) continue
+                    val lp = cm.getLinkProperties(net) ?: continue
+                    for (la in lp.linkAddresses) {
+                        val addr = la.address
+                        if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                            val ip = addr.hostAddress ?: continue
+                            if (!ip.startsWith("198.18.") && !ip.startsWith("198.19.")) {
+                                return@runCatching ip
+                            }
+                        }
+                    }
+                }
+                null
+            }.getOrNull()
+            if (!wifiIp.isNullOrBlank()) return wifiIp
+        }
+
+        // 2. Fallback: enumerate NetworkInterfaces with strict virtual/tunnel/carrier/hotspot filtering
         return runCatching {
             val candidates = mutableListOf<Pair<Int, String>>()
             val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
             for (iface in ifaces) {
                 if (!runCatching { iface.isUp && !iface.isLoopback && !iface.isVirtual }.getOrDefault(false)) continue
-                val n = iface.name.lowercase()
-                // Exclude cellular/VPN/tunnel/dummy interfaces so LAN URL never advertises unreachable carrier/VPN IPs
+                val n = iface.name.lowercase(Locale.US)
                 if (n.startsWith("rmnet") || n.startsWith("ccmni") || n.startsWith("tun") ||
-                    n.startsWith("ppp") || n.startsWith("dummy") || n.startsWith("lo") || n.startsWith("wg")
+                    n.startsWith("utun") || n.startsWith("ppp") || n.startsWith("dummy") ||
+                    n.startsWith("lo") || n.startsWith("wg") || n.startsWith("iwlan") ||
+                    n.startsWith("epdg") || n.startsWith("p2p") || n.startsWith("tailscale") ||
+                    n.startsWith("zt") || n.startsWith("veth") || n.startsWith("docker") ||
+                    n.startsWith("rndis")
                 ) continue
                 val priority = when {
-                    n.startsWith("wlan") || n.startsWith("swlan") || n.startsWith("ap") -> 0
-                    n.startsWith("eth") || n.startsWith("en") -> 1
+                    n == "wlan0" -> 0
+                    n.startsWith("wlan") -> 1
+                    n.startsWith("eth") || n.startsWith("en") -> 2
+                    n.startsWith("swlan") || n.startsWith("ap") -> 3
                     else -> 4
                 }
                 for (addr in iface.inetAddresses.toList()) {
@@ -713,17 +890,21 @@ loadFiles();loadMsgs();setInterval(()=>{loadFiles();loadMsgs();},2500);
     }
 
     private fun formatBytes(size: Long): String = when {
-        size >= 1024L * 1024L * 1024L -> "%.2f GB".format(size / (1024.0 * 1024.0 * 1024.0))
-        size >= 1024L * 1024L -> "%.1f MB".format(size / (1024.0 * 1024.0))
-        size >= 1024L -> "%.1f KB".format(size / 1024.0)
+        size >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f GB", size / (1024.0 * 1024.0 * 1024.0))
+        size >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", size / (1024.0 * 1024.0))
+        size >= 1024L -> String.format(Locale.US, "%.1f KB", size / 1024.0)
         else -> "$size B"
     }
 
     companion object {
         private const val SOCKET_BUF_BYTES = 2 * 1024 * 1024
+        private const val HEADER_BUF_BYTES = 8 * 1024
         private const val STREAM_BUF_BYTES = 1024 * 1024
+        private const val UPLOAD_COPY_BUF_BYTES = 256 * 1024
+        private const val HEADER_TIMEOUT_MS = 8_000
         private const val CLIENT_TIMEOUT_MS = 120_000
-        private const val MAX_WORKERS = 8
+        private const val MAX_WORKERS = 32
+        private val SPEEDTEST_BLOCK = ByteArray(256 * 1024)
 
         /** Parses a single `Range: bytes=start-end` header into inclusive (start, end) offsets. */
         fun parseByteRange(rangeHeader: String, totalLength: Long): Pair<Long, Long>? {

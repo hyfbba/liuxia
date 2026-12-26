@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { InAppBrowserKind } from '../protocol/ua';
+import { copyTextReliable } from '../protocol/clipboard';
 import { IconCopy } from './Icons';
 
 interface WeChatGuideOverlayProps {
@@ -15,37 +16,16 @@ export function WeChatGuideOverlay({
   downloadUrl,
   onClose
 }: WeChatGuideOverlayProps) {
-  const [copied, setCopied] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'ok' | 'fail'>('idle');
 
   if (!visible) return null;
 
   const appName = browserKind === 'qq' ? 'QQ' : '微信';
 
   const handleCopy = async () => {
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(downloadUrl);
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 2000);
-        return;
-      }
-    } catch {
-      // fall through to execCommand fallback for restricted WeChat/QQ WebViews
-    }
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = downloadUrl;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand('copy');
-      document.body.removeChild(ta);
-      setCopied(ok);
-      if (ok) window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setCopied(false);
-    }
+    const ok = await copyTextReliable(downloadUrl);
+    setCopyStatus(ok ? 'ok' : 'fail');
+    if (ok) window.setTimeout(() => setCopyStatus('idle'), 2000);
   };
 
   return (
@@ -76,9 +56,15 @@ export function WeChatGuideOverlay({
             fontSize: 13
           }}
         />
-        <button type="button" className="btn btn-primary" onClick={handleCopy}>
+        <button type="button" className="btn btn-primary" onClick={() => void handleCopy()}>
           <IconCopy />
-          <span>{copied ? '已复制官方下载链接' : '复制下载链接'}</span>
+          <span>
+            {copyStatus === 'ok'
+              ? '已复制官方下载链接'
+              : copyStatus === 'fail'
+                ? '自动复制受限，请长按上方输入框手动复制'
+                : '复制下载链接'}
+          </span>
         </button>
         <button
           type="button"

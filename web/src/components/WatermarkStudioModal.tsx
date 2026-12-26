@@ -185,8 +185,8 @@ export function WatermarkStudioModal({
     let h = img.naturalHeight;
     if (maxSide && Math.max(w, h) > maxSide) {
       const ratio = maxSide / Math.max(w, h);
-      w = Math.round(w * ratio);
-      h = Math.round(h * ratio);
+      w = Math.max(1, Math.round(w * ratio));
+      h = Math.max(1, Math.round(h * ratio));
     }
     canvas.width = w;
     canvas.height = h;

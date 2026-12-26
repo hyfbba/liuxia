@@ -9,6 +9,7 @@ interface ConfirmSaveModalProps {
   canPickDirectory: boolean;
   onPickDirectory: () => void;
   onAccept: () => void;
+  onAcceptLanTurbo?: () => void;
   onReject: () => void;
 }
 
@@ -18,6 +19,7 @@ export function ConfirmSaveModal({
   canPickDirectory,
   onPickDirectory,
   onAccept,
+  onAcceptLanTurbo,
   onReject
 }: ConfirmSaveModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -79,7 +81,13 @@ export function ConfirmSaveModal({
               )}
             </div>
 
-            {offer.totalSize >= 150 * 1024 * 1024 && canPickDirectory && !saveLocationLabel.startsWith('自定义目录') && (
+            {offer.lanWorkbenchUrl && (
+              <div className="notice-banner notice-banner-success">
+                已自动就绪千兆原生内网直连通道：点击下方「极速千兆保存」将绕过浏览器加密分片限速，直接调用系统原生千兆通道高速落盘（50~100+ MB/s · 0 服务器流量）。
+              </div>
+            )}
+
+            {offer.totalSize >= 150 * 1024 * 1024 && !offer.lanWorkbenchUrl && canPickDirectory && !saveLocationLabel.startsWith('自定义目录') && (
               <div className="notice-banner notice-warning">
                 本次接收大文件（{formatBytes(offer.totalSize)}），强烈建议先点上方「更改位置」指定保存文件夹，开启硬盘流式直写（0 内存占用、彻底防截断）。
               </div>
@@ -91,13 +99,35 @@ export function ConfirmSaveModal({
             </div>
           </div>
 
-          <div className="modal-footer">
-            <button type="button" className="btn btn-secondary" autoFocus onClick={onReject}>
+          <div className="modal-footer" style={{ flexWrap: 'wrap' }}>
+            <button type="button" className="btn btn-secondary" autoFocus={!offer.lanWorkbenchUrl} onClick={onReject}>
               拒绝接收
             </button>
-            <button type="button" className="btn btn-primary" onClick={onAccept}>
-              确认保存
-            </button>
+            {offer.lanWorkbenchUrl ? (
+              <>
+                <button type="button" className="btn btn-secondary" onClick={onAccept}>
+                  普通网页接收
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  autoFocus
+                  onClick={() => {
+                    // Open synchronously inside user click BEFORE React unmounts the dialog (fixes React 19 anchor abort!)
+                    const win = window.open(offer.lanWorkbenchUrl, '_blank', 'noopener,noreferrer');
+                    if (win) {
+                      onAcceptLanTurbo?.();
+                    }
+                  }}
+                >
+                  极速千兆保存（推荐）
+                </button>
+              </>
+            ) : (
+              <button type="button" className="btn btn-primary" onClick={onAccept}>
+                确认保存
+              </button>
+            )}
           </div>
         </>
       )}

@@ -102,6 +102,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 @Composable
@@ -400,13 +401,15 @@ fun LiuxiaAppShell(
                                         workDir = processingWorkDir,
                                         apiClient = apiClient,
                                         onSendToComputer = sendToComputer,
-                                        contentPadding = subPadding
+                                        contentPadding = subPadding,
+                                        cacheRevision = cacheRevision
                                     )
                                 }
                             }
                         }
                         2 -> VaultAndToolsScreen(
                             workDir = processingWorkDir,
+                            cacheRevision = cacheRevision,
                             externalScannedQrText = scannedNonTransferQr,
                             onConsumeExternalScannedQr = { scannedNonTransferQr = null },
                             incomingEncryptUri = pendingEncryptUri,
@@ -720,12 +723,17 @@ fun LiuxiaAppShell(
                         enabled = startupUpdateProgress == null,
                         onClick = {
                             startupUpdateError = null
+                            val finished = AtomicBoolean(false)
                             val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
                             val initialThreads = LiuxiaApiClient.resolveAutoDownloadThreads(rel.fileSize, cores)
                             startupUpdateProgress = DownloadProgress(0.02f, 0L, rel.fileSize, 0L, initialThreads, cores)
                             scope.launch {
                                 try {
-                                    startupUpdater.downloadVerifyAndInstall(rel) { startupUpdateProgress = it }
+                                    startupUpdater.downloadVerifyAndInstall(rel) { p ->
+                                        scope.launch(Dispatchers.Main.immediate) {
+                                            if (!finished.get()) startupUpdateProgress = p
+                                        }
+                                    }
                                         .onSuccess {
                                             if (!rel.forceUpdate) {
                                                 startupUpdate = null
@@ -735,6 +743,7 @@ fun LiuxiaAppShell(
                                             startupUpdateError = err.message ?: "更新失败"
                                         }
                                 } finally {
+                                    finished.set(true)
                                     startupUpdateProgress = null
                                 }
                             }

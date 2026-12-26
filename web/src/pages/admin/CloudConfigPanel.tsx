@@ -100,7 +100,7 @@ export function CloudConfigPanel() {
         modelPattern: modelPattern.trim() || '*',
         minSdk,
         maxSdk,
-        priority,
+        priority: Math.max(1, Number(priority) || 1),
         configJson: configJson.trim(),
         enabled: true
       };
@@ -222,8 +222,15 @@ export function CloudConfigPanel() {
               <input id="cc-max" type="number" min={21} max={99} className="input" value={maxSdk} onChange={(e) => setMaxSdk(Number(e.target.value))} />
             </div>
             <div className="field">
-              <label htmlFor="cc-prio">优先级（越小越优先）</label>
-              <input id="cc-prio" type="number" className="input" value={priority} onChange={(e) => setPriority(Number(e.target.value))} />
+              <label htmlFor="cc-prio">优先级（越小越优先，≥ 1）</label>
+              <input
+                id="cc-prio"
+                type="number"
+                min={1}
+                className="input"
+                value={priority}
+                onChange={(e) => setPriority(Math.max(1, Number(e.target.value) || 1))}
+              />
             </div>
           </div>
 

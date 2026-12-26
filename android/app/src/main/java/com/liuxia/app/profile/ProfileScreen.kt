@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -110,6 +111,7 @@ import com.liuxia.core.ui.hslToColor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 private data class DiagnosticIssueCategory(val module: String, val label: String, val errorType: String)
 
@@ -204,8 +206,10 @@ fun ProfileScreen(
             if (ok) {
                 onUpdateSaveTreeUri(uri)
                 feedbackBanner = "默认接收目录已更新"
+                Toast.makeText(context, "默认接收目录已更新", Toast.LENGTH_SHORT).show()
             } else {
                 feedbackBanner = "该目录不支持长期写入授权，已保留原保存目录"
+                Toast.makeText(context, "该目录不支持长期写入授权", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -723,6 +727,7 @@ fun ProfileScreen(
                             endpointStore.setCustomDeviceName(customDeviceName)
                             onTransferServerSaved()
                             feedbackBanner = "设备显示名已更新并同步到局域网"
+                            Toast.makeText(context, "设备显示名已保存", Toast.LENGTH_SHORT).show()
                         }
                     )
                 }
@@ -877,6 +882,7 @@ fun ProfileScreen(
                                 withContext(Dispatchers.IO) { cacheGovernance.cleanTempCache() }
                                 refreshStorageAsync()
                                 feedbackBanner = "临时缓存已释放完成"
+                                Toast.makeText(context, "临时缓存已清理完成", Toast.LENGTH_SHORT).show()
                             }
                         },
                         modifier = Modifier.weight(1f)
@@ -889,6 +895,7 @@ fun ProfileScreen(
                                 withContext(Dispatchers.IO) { cacheGovernance.cleanAll() }
                                 refreshStorageAsync()
                                 feedbackBanner = "已完成全部缓存与语言包瘦身"
+                                Toast.makeText(context, "全部缓存与语言包已瘦身完成", Toast.LENGTH_SHORT).show()
                             }
                         },
                         modifier = Modifier.weight(1f)
@@ -972,14 +979,20 @@ fun ProfileScreen(
                             onClick = {
                                 val rel = updateInfo ?: return@LiuxiaPrimaryButton
                                 scope.launch {
+                                    val finished = AtomicBoolean(false)
                                     val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
                                     val initialThreads = LiuxiaApiClient.resolveAutoDownloadThreads(rel.fileSize, cores)
                                     updateProgress = DownloadProgress(0.02f, 0L, rel.fileSize, 0L, initialThreads, cores)
                                     try {
-                                        updater.downloadVerifyAndInstall(rel) { updateProgress = it }
+                                        updater.downloadVerifyAndInstall(rel) { p ->
+                                            scope.launch(Dispatchers.Main.immediate) {
+                                                if (!finished.get()) updateProgress = p
+                                            }
+                                        }
                                             .onSuccess { updateStatus = "校验通过并已调起安装，升级后安装包将自动清理" }
                                             .onFailure { updateStatus = it.message ?: "更新失败" }
                                     } finally {
+                                        finished.set(true)
                                         updateProgress = null
                                     }
                                 }
@@ -1097,6 +1110,7 @@ fun ProfileScreen(
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 cm.setPrimaryClip(ClipData.newPlainText("流匣诊断日志", scrubbed))
                                 feedbackBanner = "已复制脱敏后的运行诊断日志"
+                                Toast.makeText(context, "已复制脱敏后的运行诊断日志", Toast.LENGTH_SHORT).show()
                             }
                         },
                         modifier = Modifier.fillMaxWidth()

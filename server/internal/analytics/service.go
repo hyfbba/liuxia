@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -534,7 +535,7 @@ func (s *Service) queryVoreTop(ip string) (GeoInfo, bool) {
 			N string `json:"n"`
 		} `json:"adcode"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || payload.Code != 200 {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&payload); err != nil || payload.Code != 200 {
 		return GeoInfo{}, false
 	}
 	rawProv := strings.TrimSpace(payload.IPData.Info1)
@@ -571,7 +572,7 @@ func (s *Service) queryIPAPI(ip string) (GeoInfo, bool) {
 		City       string `json:"city"`
 		ISP        string `json:"isp"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || payload.Status != "success" {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&payload); err != nil || payload.Status != "success" {
 		return GeoInfo{}, false
 	}
 	prov := NormalizeProvince(payload.RegionName)

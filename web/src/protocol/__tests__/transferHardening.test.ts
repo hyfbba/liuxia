@@ -9,7 +9,7 @@ import {
   generateRelayKeyPair
 } from '../relayCrypto';
 import { encodeChunkFrame, hashTransferId, sha256Hex } from '../frame';
-import { TransferClient, type ReceivedFileRecord } from '../transferClient';
+import { isSafePrivateLanHttpUrl, TransferClient, type FileOffer, type ReceivedFileRecord, type TransferProgress } from '../transferClient';
 
 class FakeWritable {
   public chunks: Uint8Array[] = [];
@@ -533,5 +533,122 @@ describe('TransferClient receive safety: unique filename, serial queue, and corr
       url: 'http://192.168.1.88:55123/?pin=654321'
     });
     expect(turboEvents).toEqual([{ url: 'http://192.168.1.88:55123/?pin=654321', error: undefined }]);
+
+    // LAN_DIRECT_ACCEPTED control message when user chooses 1-click Gigabit TCP save
+    await client.acceptOfferViaLanTurbo('tx_gigabit_1');
+    expect(
+      sentControls.some((c) => c.type === 'LAN_DIRECT_ACCEPTED' && c.transferId === 'tx_gigabit_1')
+    ).toBe(true);
+  });
+
+  it('clears activeReceive once all files finish so subsequent offers never cancel completed transfer #1', async () => {
+    const received: ReceivedFileRecord[] = [];
+    const progresses: TransferProgress[] = [];
+    const sentControls: Array<Record<string, unknown>> = [];
+
+    const client = new TransferClient('连续接收测试', 'desktop', {
+      onFileReceived: (rec) => received.push(rec),
+      onProgress: (p) => progresses.push(p)
+    });
+    const internal = client as unknown as {
+      channelMode: string;
+      sendAppControl: (obj: Record<string, unknown>) => Promise<void>;
+      enqueueIncomingBinary: (raw: Uint8Array) => Promise<void>;
+      enqueueIncomingControl: (msg: Record<string, unknown>) => Promise<void>;
+    };
+    internal.channelMode = 'lan_webrtc';
+    internal.sendAppControl = async (obj) => {
+      sentControls.push(obj);
+    };
+
+    const p1 = new TextEncoder().encode('first-file-payload');
+    const sha1 = await sha256Hex(p1);
+    await client.acceptOffer(
+      {
+        transferId: 'tx_seq_1',
+        senderName: 'Redmi',
+        totalSize: p1.byteLength,
+        items: [{ fileId: 1, name: 'one.txt', size: p1.byteLength, mime: 'text/plain' }]
+      },
+      null
+    );
+    await internal.enqueueIncomingBinary(encodeChunkFrame(hashTransferId('tx_seq_1'), 1, 0, p1));
+    await internal.enqueueIncomingControl({
+      type: 'FILE_DONE',
+      transferId: 'tx_seq_1',
+      fileId: 1,
+      sha256: sha1,
+      totalChunks: 1
+    });
+    expect(received).toHaveLength(1);
+    expect(received[0].verified).toBe(true);
+
+    const p2 = new TextEncoder().encode('second-file-payload');
+    const sha2 = await sha256Hex(p2);
+    await client.acceptOffer(
+      {
+        transferId: 'tx_seq_2',
+        senderName: 'Redmi',
+        totalSize: p2.byteLength,
+        items: [{ fileId: 1, name: 'two.txt', size: p2.byteLength, mime: 'text/plain' }]
+      },
+      null
+    );
+    // Must NOT emit TRANSFER_CANCEL for completed tx_seq_1 or overwrite tx_seq_1 progress to cancelled
+    expect(sentControls.some((c) => c.type === 'TRANSFER_CANCEL' && c.transferId === 'tx_seq_1')).toBe(false);
+    expect(progresses.some((p) => p.transferId === 'tx_seq_1' && p.status === 'cancelled')).toBe(false);
+
+    await internal.enqueueIncomingBinary(encodeChunkFrame(hashTransferId('tx_seq_2'), 1, 0, p2));
+    await internal.enqueueIncomingControl({
+      type: 'FILE_DONE',
+      transferId: 'tx_seq_2',
+      fileId: 1,
+      sha256: sha2,
+      totalChunks: 1
+    });
+    expect(received).toHaveLength(2);
+    expect(received[1].verified).toBe(true);
+  });
+
+  it('validates RFC1918 private LAN HTTP URLs and blocks unsafe LAN_TURBO_INFO / FILE_OFFER URLs', async () => {
+    expect(isSafePrivateLanHttpUrl('http://192.168.31.232:38807/?pin=469324')).toBe(true);
+    expect(isSafePrivateLanHttpUrl('http://10.0.0.8:8080/?pin=123456')).toBe(true);
+    expect(isSafePrivateLanHttpUrl('http://172.16.2.4:12345/?pin=654321')).toBe(true);
+
+    expect(isSafePrivateLanHttpUrl('https://192.168.31.232:38807/?pin=469324')).toBe(false);
+    expect(isSafePrivateLanHttpUrl('http://198.18.0.1:38807/?pin=469324')).toBe(false);
+    expect(isSafePrivateLanHttpUrl('http://127.0.0.1:38807/?pin=469324')).toBe(false);
+    expect(isSafePrivateLanHttpUrl('http://8.8.8.8:38807/?pin=469324')).toBe(false);
+    expect(isSafePrivateLanHttpUrl('http://evil.example:38807/?pin=469324')).toBe(false);
+    expect(isSafePrivateLanHttpUrl('http://192.168.31.232:80/?pin=469324')).toBe(false);
+    expect(isSafePrivateLanHttpUrl('http://192.168.31.232:38807/')).toBe(false);
+    expect(isSafePrivateLanHttpUrl('javascript:alert(1)')).toBe(false);
+
+    const offers: FileOffer[] = [];
+    const turboEvents: Array<{ url: string; error?: string }> = [];
+    const client = new TransferClient('安全校验测试', 'desktop', {
+      onFileOffer: (o) => offers.push(o),
+      onLanTurboInfo: (i) => turboEvents.push(i)
+    });
+    const internal = client as unknown as {
+      enqueueIncomingControl: (msg: Record<string, unknown>) => Promise<void>;
+    };
+
+    await internal.enqueueIncomingControl({
+      type: 'FILE_OFFER',
+      transferId: 'tx_evil_1',
+      senderName: 'Test',
+      totalSize: 10,
+      items: [{ fileId: 1, name: 'a.txt', size: 10, mime: 'text/plain' }],
+      lanWorkbenchUrl: 'https://evil.example/?pin=123456'
+    });
+    expect(offers[0]?.lanWorkbenchUrl).toBeUndefined();
+
+    await internal.enqueueIncomingControl({
+      type: 'LAN_TURBO_INFO',
+      url: 'http://8.8.8.8:38807/?pin=469324'
+    });
+    expect(turboEvents[0]?.url).toBe('');
+    expect(turboEvents[0]?.error).toBeTruthy();
   });
 });

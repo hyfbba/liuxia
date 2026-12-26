@@ -14,6 +14,7 @@ import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
@@ -184,6 +185,9 @@ class MediaTransformerEngine(private val context: Context) {
                             .setEncoderFactory(encoderFactory)
                             .setVideoMimeType(plan.preferredVideoMimeType)
                             .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                    } else if (req.mode == MediaOperationMode.TRIM) {
+                        // Ensure WebM/MKV Opus/Vorbis audio transcodes cleanly to AAC for MP4 output
+                        builder.setAudioMimeType(MimeTypes.AUDIO_AAC)
                     }
 
                     val builtTransformer = builder
@@ -201,7 +205,15 @@ class MediaTransformerEngine(private val context: Context) {
                             ) {
                                 poller?.let(mainHandler::removeCallbacks)
                                 runCatching { req.outputFile.delete() }
-                                if (cont.isActive) cont.resumeWithException(exportException)
+                                val friendly = if (isAudioOnly &&
+                                    (exportException.message?.contains("audio", ignoreCase = true) == true ||
+                                        exportException.errorCode == ExportException.ERROR_CODE_MUXING_FAILED)
+                                ) {
+                                    IllegalStateException("该视频不含可提取的音轨或格式不支持", exportException)
+                                } else {
+                                    exportException
+                                }
+                                if (cont.isActive) cont.resumeWithException(friendly)
                             }
                         })
                         .build()
@@ -236,7 +248,15 @@ class MediaTransformerEngine(private val context: Context) {
                         return@post
                     }
 
-                    builtTransformer.start(editedItem, req.outputFile.absolutePath)
+                    // Tone-map 10-bit HDR / HLG / Dolby Vision to SDR via OpenGL when outputting H.264/SDR so modern flagship videos never throw ExportException
+                    if (!isAudioOnly) {
+                        val composition = Composition.Builder(
+                            EditedMediaItemSequence.Builder(editedItem).build()
+                        ).setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL).build()
+                        builtTransformer.start(composition, req.outputFile.absolutePath)
+                    } else {
+                        builtTransformer.start(editedItem, req.outputFile.absolutePath)
+                    }
                     mainHandler.postDelayed(poller!!, 200L)
                 } catch (t: Throwable) {
                     poller?.let(mainHandler::removeCallbacks)

@@ -33,6 +33,7 @@ export function HomeQuickToolsBand({
 
   const defaultOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://bbaai.top';
   const [qrText, setQrText] = useState(`${defaultOrigin}/transfer`);
+  const [qrError, setQrError] = useState('');
   const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -42,7 +43,9 @@ export function HomeQuickToolsBand({
       width: 188,
       margin: 2,
       color: { dark: '#0a0a0a', light: '#ffffff' }
-    }).catch(() => {});
+    })
+      .then(() => setQrError(''))
+      .catch(() => setQrError('文本内容超出二维码最大容量，请精简后再生成或保存'));
   }, [tab, qrText, defaultOrigin]);
 
   const computeSha256 = async (file: File | null) => {
@@ -248,7 +251,7 @@ export function HomeQuickToolsBand({
                     placeholder="输入任意网址或文本内容..."
                   />
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    <button type="button" className="btn btn-primary btn-sm" onClick={downloadQrPng}>
+                    <button type="button" className="btn btn-primary btn-sm" disabled={Boolean(qrError)} onClick={downloadQrPng}>
                       保存 PNG 二维码
                     </button>
                     <button
@@ -259,6 +262,9 @@ export function HomeQuickToolsBand({
                       填入网页互传地址
                     </button>
                   </div>
+                  {qrError && (
+                    <div style={{ fontSize: 12.5, color: 'var(--danger)' }}>{qrError}</div>
+                  )}
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
                   <div

@@ -47,8 +47,9 @@ type RelayStats struct {
 type activeRelayPipe struct {
 	sessionID string
 	startedAt time.Time
-	bytes     atomic.Int64
-	stop      func()
+	bytes          atomic.Int64
+	stop           func()
+	stopWithReason func(string)
 }
 
 type wsFrame struct {
@@ -128,9 +129,9 @@ func (b *Broker) ReloadSettings(s store.RelaySettings) {
 	if b.globalLimiter != nil && s.GlobalMaxBytesPerSec > 0 {
 		b.globalLimiter.setRate(s.GlobalMaxBytesPerSec)
 	}
-	// If operator turned off server relay master kill-switch, immediately sever active pipes!
+	// If operator turned off server relay master kill-switch, immediately sever active pipes with explicit reason!
 	if !s.RelayEnabled || s.MaxConcurrentSessions <= 0 {
-		b.DisconnectAll()
+		b.DisconnectAllWithReason("relay_disabled")
 	}
 }
 
@@ -141,11 +142,15 @@ func (b *Broker) DisconnectSession(sessionID string) bool {
 	if pipe == nil {
 		return false
 	}
-	pipe.stop()
+	pipe.stopWithReason("admin_disconnected")
 	return true
 }
 
 func (b *Broker) DisconnectAll() {
+	b.DisconnectAllWithReason("admin_disconnected")
+}
+
+func (b *Broker) DisconnectAllWithReason(reason string) {
 	b.mu.Lock()
 	pipes := make([]*activeRelayPipe, 0, len(b.activeByID))
 	for _, p := range b.activeByID {
@@ -158,11 +163,16 @@ func (b *Broker) DisconnectAll() {
 	}
 	b.mu.Unlock()
 	for _, p := range pipes {
-		p.stop()
+		p.stopWithReason(reason)
 	}
 	for _, w := range waiting {
+		_ = w.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, reason), time.Now().Add(500*time.Millisecond))
 		_ = w.conn.Close()
 	}
+}
+
+func (b *Broker) Settings() store.RelaySettings {
+	return b.getSettings()
 }
 
 func (b *Broker) getSettings() store.RelaySettings {
@@ -208,19 +218,28 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 	done := make(chan struct{})
 	var closeOnce sync.Once
 	var connBRef atomic.Pointer[websocket.Conn]
-	stop := func() {
+	stopWithReason := func(reason string) {
 		closeOnce.Do(func() {
 			close(done)
+			if reason != "" {
+				msg := websocket.FormatCloseMessage(websocket.ClosePolicyViolation, reason)
+				_ = conn.WriteControl(websocket.CloseMessage, msg, time.Now().Add(500*time.Millisecond))
+				if cb := connBRef.Load(); cb != nil {
+					_ = cb.WriteControl(websocket.CloseMessage, msg, time.Now().Add(500*time.Millisecond))
+				}
+			}
 			_ = conn.Close()
 			if cb := connBRef.Load(); cb != nil {
 				_ = cb.Close()
 			}
 		})
 	}
+	stop := func() { stopWithReason("") }
 	pipeRec := &activeRelayPipe{
-		sessionID: sessionID,
-		startedAt: time.Now(),
-		stop:      stop,
+		sessionID:      sessionID,
+		startedAt:      time.Now(),
+		stop:           stop,
+		stopWithReason: stopWithReason,
 	}
 
 	b.mu.Lock()

@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -69,6 +70,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import com.liuxia.core.common.LocalMediaSaver
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.network.AnnouncementDto
 import com.liuxia.core.ui.LiuxiaCardDefaults
@@ -148,6 +151,9 @@ fun TransferScreen(
         if (!permsRequestedOnce) {
             permsRequestedOnce = true
             val perms = buildList {
+                if (Build.VERSION.SDK_INT >= 37) {
+                    add("android.permission.ACCESS_LOCAL_NETWORK")
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     add(Manifest.permission.READ_MEDIA_IMAGES)
                     add(Manifest.permission.READ_MEDIA_VIDEO)
@@ -453,7 +459,7 @@ fun TransferScreen(
                         )
                         LiuxiaOutlineButton(
                             text = if (state.offlineLanUrl != null) "关闭纯内网" else "本机纯内网",
-                            icon = Icons.Rounded.QrCodeScanner,
+                            icon = Icons.Rounded.WifiTethering,
                             onClick = { coordinator.toggleOfflineLanServer() },
                             onDarkSurface = true,
                             modifier = Modifier.weight(0.95f)
@@ -515,6 +521,13 @@ fun TransferScreen(
                                     onClick = { offlineSharePicker.launch(arrayOf("*/*")) },
                                     onDarkSurface = true,
                                     modifier = Modifier.weight(1.15f)
+                                )
+                            }
+                            if (state.vpnActive) {
+                                Text(
+                                    text = "提醒：检测到本机正在运行代理/VPN。若电脑打开上方地址超时，请在代理软件中绕过「流匣」与局域网网段，并确认系统设置已授予「本地网络」权限。",
+                                    color = Color(0xFFFFD8A8),
+                                    style = MaterialTheme.typography.labelMedium
                                 )
                             }
                             if (state.offlineSharedName != null) {
@@ -802,6 +815,16 @@ fun TransferScreen(
                             )
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (rec.verified && (rec.localFilePath != null || rec.documentUri != null)) {
+                                TextButton(onClick = {
+                                    val opened = openTransferRecord(context, rec.localFilePath, rec.documentUri, rec.name)
+                                    if (!opened) {
+                                        Toast.makeText(context, "未找到支持打开此文件的应用，请在系统下载/流匣目录查看", Toast.LENGTH_SHORT).show()
+                                    }
+                                }) {
+                                    Text("打开", color = MaterialTheme.colorScheme.primary)
+                                }
+                            }
                             if (rec.localFilePath != null || rec.documentUri != null) {
                                 IconButton(onClick = { coordinator.removeRecord(rec, deleteLocalFile = true) }) {
                                     Icon(
@@ -853,6 +876,30 @@ fun TransferScreen(
         )
     }
 }
+
+private fun openTransferRecord(
+    context: Context,
+    localFilePath: String?,
+    documentUri: String?,
+    fileName: String
+): Boolean = runCatching {
+    val uri = when {
+        !documentUri.isNullOrBlank() -> Uri.parse(documentUri)
+        !localFilePath.isNullOrBlank() -> FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            java.io.File(localFilePath)
+        )
+        else -> return false
+    }
+    val mime = LocalMediaSaver.inferMimeType(fileName)
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, mime)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    context.startActivity(Intent.createChooser(intent, "打开文件"))
+    true
+}.getOrDefault(false)
 
 private fun copyToClipboard(context: Context, label: String, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager

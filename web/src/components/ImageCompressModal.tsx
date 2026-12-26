@@ -128,9 +128,13 @@ export function ImageCompressModal({
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void buildOutputFile().then((res) => {
-        if (!cancelled && res) {
+        if (cancelled) return;
+        if (res) {
           setPreviewSize(res.file.size);
           setOutDims({ w: res.w, h: res.h });
+        } else {
+          setPreviewSize(null);
+          setOutDims(null);
         }
       });
     }, 120);

@@ -39,6 +39,7 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
       el.close();
     }
     if (!open) {
+      setFile(null);
       setPassword('');
       setError('');
       setMessage('');
@@ -72,6 +73,7 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
               async (m) => {
                 chosenName = sanitizeFileName(m.fileName || '解密文件');
                 const handle = await window.showSaveFilePicker!({ suggestedName: chosenName });
+                chosenName = handle.name || chosenName;
                 const writable = await handle.createWritable();
                 return writable.getWriter() as unknown as WritableStreamDefaultWriter<Uint8Array>;
               },
@@ -168,6 +170,7 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
             disabled={busy}
             onClick={() => {
               setMode('decrypt');
+              setFile(null);
               setError('');
               setMessage('');
             }}
@@ -180,6 +183,7 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
             disabled={busy}
             onClick={() => {
               setMode('encrypt');
+              setFile(null);
               setError('');
               setMessage('');
             }}

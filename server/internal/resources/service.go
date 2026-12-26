@@ -109,11 +109,6 @@ func (s *Service) Upsert(ctx context.Context, in UpsertInput, fileReader io.Read
 		}
 		return Pack{}, errors.New("资源文件为空")
 	}
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return Pack{}, err
-	}
-
 	sumHex := hex.EncodeToString(hasher.Sum(nil))
 	now := time.Now().UTC().Format(time.RFC3339)
 	enabledInt := 0
@@ -121,7 +116,12 @@ func (s *Service) Upsert(ctx context.Context, in UpsertInput, fileReader io.Read
 		enabledInt = 1
 	}
 
-	_, err = s.db.SQL().ExecContext(
+	tx, err := s.db.SQL().BeginTx(ctx, nil)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return Pack{}, err
+	}
+	_, err = tx.ExecContext(
 		ctx,
 		`INSERT INTO resource_packs (pack_key, name, category, version, file_path, file_size, sha256, enabled, download_count, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
@@ -137,6 +137,16 @@ func (s *Service) Upsert(ctx context.Context, in UpsertInput, fileReader io.Read
 		key, strings.TrimSpace(in.Name), cat, ver, safeFile, written, sumHex, enabledInt, now,
 	)
 	if err != nil {
+		_ = tx.Rollback()
+		_ = os.Remove(tmpPath)
+		return Pack{}, err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		_ = tx.Rollback()
+		_ = os.Remove(tmpPath)
+		return Pack{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		if oldFilePath == "" || filepath.Base(oldFilePath) != safeFile {
 			_ = os.Remove(destPath)
 		}

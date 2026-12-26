@@ -92,13 +92,17 @@ func NewHandler(deps Deps) http.Handler {
 	// WebSocket endpoints
 	if deps.Signaling != nil {
 		mux.HandleFunc("GET /api/v1/ws/signal", func(w http.ResponseWriter, r *http.Request) {
-			recordUsage(r, "signal_connect", r.URL.Query().Get("deviceType"), "", "")
+			if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+				recordUsage(r, "signal_connect", r.URL.Query().Get("deviceType"), "", strings.TrimSpace(r.URL.Query().Get("clientId")))
+			}
 			deps.Signaling.ServeWS(w, r)
 		})
 	}
 	if deps.Relay != nil {
 		mux.HandleFunc("GET /api/v1/ws/relay/{sessionId}", func(w http.ResponseWriter, r *http.Request) {
-			recordUsage(r, "relay_connect", "", "", "")
+			if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") && deps.Relay.Settings().RelayEnabled {
+				recordUsage(r, "relay_connect", "", "", "")
+			}
 			deps.Relay.ServeWS(w, r)
 		})
 	}
@@ -125,12 +129,22 @@ func NewHandler(deps Deps) http.Handler {
 				writeError(w, http.StatusInternalServerError, "查询版本历史失败")
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"releases": list})
+			pub := make([]release.Release, 0, len(list))
+			for _, rel := range list {
+				if rel.Channel != "stable" || rel.RolloutPercent < 100 || len(rel.TargetModels) > 0 {
+					continue
+				}
+				rel.TargetModels = nil
+				pub = append(pub, rel)
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"releases": pub})
 		})
 
 		mux.HandleFunc("GET /dl/latest", func(w http.ResponseWriter, r *http.Request) {
-			ua := r.UserAgent()
-			if strings.Contains(ua, "MicroMessenger") || strings.Contains(ua, "QQ/") {
+			uaLower := strings.ToLower(r.UserAgent())
+			if strings.Contains(uaLower, "micromessenger") ||
+				strings.Contains(uaLower, "qq/") ||
+				(strings.Contains(uaLower, "mqqbrowser") && strings.Contains(uaLower, "qq")) {
 				abiParam := strings.TrimSpace(r.URL.Query().Get("abi"))
 				if abiParam == "" {
 					abiParam = "arm64-v8a"

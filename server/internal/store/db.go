@@ -149,6 +149,9 @@ func (d *DB) UpdateRelaySettings(s RelaySettings) (RelaySettings, error) {
 	if s.GlobalMaxBytesPerSec < 64*1024 {
 		s.GlobalMaxBytesPerSec = 64 * 1024
 	}
+	if s.GlobalMaxBytesPerSec < s.MaxBytesPerSec {
+		s.GlobalMaxBytesPerSec = s.MaxBytesPerSec
+	}
 	if s.GlobalMaxBytesPerSec > 512*1024*1024 {
 		s.GlobalMaxBytesPerSec = 512 * 1024 * 1024
 	}

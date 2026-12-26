@@ -8,6 +8,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
@@ -50,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,6 +87,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
@@ -93,29 +96,44 @@ fun MediaStudioScreen(
     apiClient: LiuxiaApiClient,
     onSendToComputer: (List<Uri>) -> Unit,
     contentPadding: PaddingValues,
+    cacheRevision: Int = 0,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val engine = remember(context) { MediaTransformerEngine(context) }
 
-    var selectedUri by remember { mutableStateOf<Uri?>(null) }
+    var selectedUriStr by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectedUri = remember(selectedUriStr) { selectedUriStr?.let(Uri::parse) }
     var videoCover by remember { mutableStateOf<Bitmap?>(null) }
-    var sourceSizeBytes by remember { mutableStateOf(0L) }
-    var durationMs by remember { mutableStateOf(0L) }
-    var mode by remember { mutableStateOf(MediaOperationMode.COMPRESS) }
-    var targetMbInput by remember { mutableStateOf("20") }
+    var sourceSizeBytes by rememberSaveable { mutableStateOf(0L) }
+    var durationMs by rememberSaveable { mutableStateOf(0L) }
+    var modeName by rememberSaveable { mutableStateOf(MediaOperationMode.COMPRESS.name) }
+    val mode = remember(modeName) {
+        MediaOperationMode.entries.firstOrNull { it.name == modeName } ?: MediaOperationMode.COMPRESS
+    }
+    var targetMbInput by rememberSaveable { mutableStateOf("20") }
     var trimRange by remember { mutableStateOf(0f..1f) }
     var progress by remember { mutableStateOf<Float?>(null) }
+    var isSavingLocal by remember { mutableStateOf(false) }
+    var savedLocalInfo by rememberSaveable { mutableStateOf<String?>(null) }
+    var savedLocalUriStr by rememberSaveable { mutableStateOf<String?>(null) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
-    var statusText by remember { mutableStateOf("直调系统硬件编解码器，高速按体积压缩、裁剪、提音频与转动态图") }
-    var outputFile by remember { mutableStateOf<File?>(null) }
+    var statusText by rememberSaveable { mutableStateOf("直调系统硬件编解码器，高速按体积压缩、裁剪、提音频与转动态图") }
+    var outputFilePath by rememberSaveable { mutableStateOf<String?>(null) }
+    val outputFile = remember(outputFilePath) { outputFilePath?.let(::File) }
     var cloudConfig by remember { mutableStateOf<CloudConfigDto?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
             activeJob?.cancel()
             // Do NOT manually recycle UI-bound videoCover here; HWUI RenderThread may still draw the exiting AnimatedContent frame.
+        }
+    }
+
+    LaunchedEffect(cacheRevision) {
+        if (outputFile?.exists() != true) {
+            outputFilePath = null
         }
     }
 
@@ -126,8 +144,10 @@ fun MediaStudioScreen(
 
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri ?: return@rememberLauncherForActivityResult
-        selectedUri = uri
-        outputFile = null
+        selectedUriStr = uri.toString()
+        outputFilePath = null
+        savedLocalInfo = null
+        savedLocalUriStr = null
         scope.launch {
             val info = withContext(Dispatchers.IO) {
                 val (dur, _) = engine.probeDurationAndHeight(uri)
@@ -240,7 +260,7 @@ fun MediaStudioScreen(
                         LiuxiaChoicePill(
                             label = if (m == MediaOperationMode.TO_GIF) "视频转动图" else m.label,
                             selected = mode == m,
-                            onClick = { mode = m }
+                            onClick = { modeName = m.name }
                         )
                     }
                 }
@@ -358,13 +378,18 @@ fun MediaStudioScreen(
                                             if (!finished.get()) progress = p
                                         }
                                     }
-                                    outputFile = resultFile
+                                    outputFilePath = resultFile.absolutePath
+                                    savedLocalInfo = null
+                                    savedLocalUriStr = null
                                     statusText = "处理完成：${resultFile.name}（${SafeFileNames.formatBytes(resultFile.length())}）"
+                                    Toast.makeText(context, "音视频处理完成，可在下方保存到相册/音乐", Toast.LENGTH_SHORT).show()
                                 } catch (ce: CancellationException) {
                                     statusText = "已取消当前音视频处理任务"
                                     throw ce
                                 } catch (err: Throwable) {
-                                    statusText = "处理失败：${err.message ?: "请更换视频或参数重试"}"
+                                    val msg = "处理失败：${err.message ?: "请更换视频或参数重试"}"
+                                    statusText = msg
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                 } finally {
                                     finished.set(true)
                                     progress = null
@@ -406,18 +431,73 @@ fun MediaStudioScreen(
                             valueColor = MaterialTheme.colorScheme.secondary
                         )
                     }
-                    LiuxiaPrimaryButton(
-                        text = "不传输，直接保存到本地相册/音乐",
-                        icon = Icons.Rounded.SaveAlt,
-                        onClick = {
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    LocalMediaSaver.saveToPublicStorage(context, file)
+                    savedLocalInfo?.let { savedPath ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "已永久保存：$savedPath",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                savedLocalUriStr?.let { uriStr ->
+                                    LiuxiaOutlineButton(
+                                        text = "打开查看",
+                                        onClick = {
+                                            val mime = LocalMediaSaver.inferMimeType(file.name)
+                                            val ok = runCatching {
+                                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                                    setDataAndType(Uri.parse(uriStr), mime)
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                }
+                                                context.startActivity(Intent.createChooser(intent, "选择应用打开"))
+                                                true
+                                            }.getOrDefault(false)
+                                            if (!ok) Toast.makeText(context, "未找到播放器，请在相册或音乐目录查看", Toast.LENGTH_SHORT).show()
+                                        }
+                                    )
                                 }
-                                res.onSuccess { saved ->
-                                    statusText = "已永久保存到本地：${saved.displayPath}"
-                                }.onFailure { err ->
-                                    statusText = "保存本地失败：${err.message}"
+                            }
+                        }
+                    }
+                    LiuxiaPrimaryButton(
+                        text = if (isSavingLocal) "正在保存到本地..." else "不传输，直接保存到本地相册/音乐",
+                        icon = Icons.Rounded.SaveAlt,
+                        enabled = !isSavingLocal,
+                        onClick = {
+                            if (!file.exists()) {
+                                outputFilePath = null
+                                statusText = "临时文件已被清理，请重新导出"
+                                Toast.makeText(context, "临时文件已被清理，请重新导出", Toast.LENGTH_SHORT).show()
+                                return@LiuxiaPrimaryButton
+                            }
+                            isSavingLocal = true
+                            scope.launch {
+                                try {
+                                    val res = withContext(Dispatchers.IO) {
+                                        LocalMediaSaver.saveToPublicStorage(context, file)
+                                    }
+                                    res.onSuccess { saved ->
+                                        savedLocalInfo = saved.displayPath
+                                        savedLocalUriStr = saved.uri?.toString()
+                                        statusText = "已永久保存到本地：${saved.displayPath}"
+                                        Toast.makeText(context, "已保存到：${saved.displayPath}", Toast.LENGTH_LONG).show()
+                                    }.onFailure { err ->
+                                        val msg = "保存本地失败：${err.message}"
+                                        statusText = msg
+                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    }
+                                } finally {
+                                    isSavingLocal = false
                                 }
                             }
                         },
@@ -429,7 +509,7 @@ fun MediaStudioScreen(
                             icon = Icons.AutoMirrored.Rounded.Send,
                             onClick = {
                                 if (!file.exists()) {
-                                    outputFile = null
+                                    outputFilePath = null
                                     statusText = "临时文件已被清理，请重新导出"
                                 } else {
                                     runCatching {
@@ -447,7 +527,7 @@ fun MediaStudioScreen(
                             icon = Icons.Rounded.Share,
                             onClick = {
                                 if (!file.exists()) {
-                                    outputFile = null
+                                    outputFilePath = null
                                     statusText = "临时文件已被清理，请重新导出"
                                 } else if (!shareMediaFile(context, file)) {
                                     statusText = "调用系统分享失败，请先保存到本地相册"
@@ -466,7 +546,7 @@ private fun formatDuration(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)
     val mins = totalSec / 60
     val secs = totalSec % 60
-    return "%02d:%02d".format(mins, secs)
+    return String.format(Locale.US, "%02d:%02d", mins, secs)
 }
 
 private fun queryUriSize(context: Context, uri: Uri): Long {

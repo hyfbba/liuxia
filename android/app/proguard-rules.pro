@@ -14,10 +14,13 @@
 -dontwarn androidx.camera.**
 -dontwarn androidx.media3.**
 
-# Offline OCR (Tesseract / Leptonica JNI) & PDFBox-Android
+# Offline OCR (Tesseract / Leptonica JNI) & PDFBox-Android (plus reflection-loaded FontBox / Harmony / BouncyCastle)
 -keep class com.googlecode.tesseract.** { *; }
 -keep class com.googlecode.leptonica.** { *; }
 -keep class com.tom_roush.pdfbox.** { *; }
+-keep class com.tom_roush.fontbox.** { *; }
+-keep class com.tom_roush.harmony.** { *; }
+-keep class org.bouncycastle.** { *; }
 -dontwarn com.gemalto.jp2.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.apache.commons.**

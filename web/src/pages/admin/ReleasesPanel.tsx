@@ -11,8 +11,8 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
 
 export function ReleasesPanel() {
   const [list, setList] = useState<ReleaseInfo[]>([]);
-  const [versionName, setVersionName] = useState('1.3.1');
-  const [versionCode, setVersionCode] = useState('109');
+  const [versionName, setVersionName] = useState('1.3.2');
+  const [versionCode, setVersionCode] = useState('110');
   const [abi, setAbi] = useState('arm64-v8a');
   const [channel, setChannel] = useState('stable');
   const [rolloutPercent, setRolloutPercent] = useState('100');

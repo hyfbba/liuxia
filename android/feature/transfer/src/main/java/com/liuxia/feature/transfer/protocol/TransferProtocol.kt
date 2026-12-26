@@ -18,7 +18,8 @@ object TransferProtocol {
             val transferId: String,
             val senderName: String,
             val items: List<OfferFileItem>,
-            val totalSize: Long
+            val totalSize: Long,
+            val lanWorkbenchUrl: String = ""
         ) : Control
 
         data class FileAccept(
@@ -26,6 +27,7 @@ object TransferProtocol {
             val acceptedFileIds: Set<Int>
         ) : Control
 
+        data class LanDirectAccepted(val transferId: String) : Control
         data class FileReject(val transferId: String, val reason: String) : Control
         data class TransferCancel(val transferId: String, val reason: String) : Control
         data class FileDone(val transferId: String, val fileId: Int, val sha256: String, val totalChunks: Int = 0) : Control
@@ -40,7 +42,8 @@ object TransferProtocol {
         transferId: String,
         senderName: String,
         items: List<OfferFileItem>,
-        totalSize: Long
+        totalSize: Long,
+        lanWorkbenchUrl: String = ""
     ): String {
         val arr = JSONArray()
         items.forEach { item ->
@@ -60,8 +63,15 @@ object TransferProtocol {
             put("senderName", senderName)
             put("items", arr)
             put("totalSize", totalSize)
+            if (lanWorkbenchUrl.isNotBlank()) put("lanWorkbenchUrl", lanWorkbenchUrl)
         }.toString()
     }
+
+    fun encodeLanDirectAccepted(transferId: String): String =
+        JSONObject().apply {
+            put("type", "LAN_DIRECT_ACCEPTED")
+            put("transferId", transferId)
+        }.toString()
 
     fun encodeFileAccept(transferId: String, acceptedFileIds: Collection<Int>): String {
         val arr = JSONArray()
@@ -147,7 +157,8 @@ object TransferProtocol {
                     transferId = obj.getString("transferId"),
                     senderName = obj.optString("senderName", "已配对设备"),
                     items = items,
-                    totalSize = obj.optLong("totalSize", items.sumOf { it.size })
+                    totalSize = obj.optLong("totalSize", items.sumOf { it.size }),
+                    lanWorkbenchUrl = obj.optString("lanWorkbenchUrl", "")
                 )
             }
             "FILE_ACCEPT" -> {
@@ -157,6 +168,7 @@ object TransferProtocol {
                 }
                 Control.FileAccept(obj.getString("transferId"), ids)
             }
+            "LAN_DIRECT_ACCEPTED" -> Control.LanDirectAccepted(obj.getString("transferId"))
             "FILE_REJECT" -> Control.FileReject(
                 obj.getString("transferId"),
                 obj.optString("reason", "对方拒绝接收")

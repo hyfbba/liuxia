@@ -322,14 +322,26 @@ object ImagePrivacyProcessor {
         }
         var bestBytes: ByteArray? = null
         try {
+            if (format == TargetImageFormat.PNG) {
+                // Keep lossless PNG crisp (never crush down to 690px); cap only extreme >2048px scans
+                val maxSide = max(working.width, working.height)
+                if (maxSide > 2048) {
+                    val ratio = 2048f / maxSide.toFloat()
+                    val scaled = Bitmap.createScaledBitmap(
+                        working,
+                        (working.width * ratio).toInt().coerceAtLeast(1),
+                        (working.height * ratio).toInt().coerceAtLeast(1),
+                        true
+                    )
+                    if (working !== source && working !== scaled) working.recycle()
+                    working = scaled
+                }
+                val baos = ByteArrayOutputStream()
+                working.compress(compressFmt, 100, baos)
+                return writeResult(baos.toByteArray(), output)
+            }
             for (attempt in 0 until 5) {
-                if (format == TargetImageFormat.PNG) {
-                    val baos = ByteArrayOutputStream()
-                    working.compress(compressFmt, 100, baos)
-                    val pngBytes = baos.toByteArray()
-                    bestBytes = pngBytes
-                    if (pngBytes.size <= targetBytes) return writeResult(pngBytes, output)
-                } else {
+                run {
                     var lo = 20
                     var hi = 95
                     while (lo <= hi) {

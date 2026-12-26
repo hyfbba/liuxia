@@ -29,6 +29,12 @@ class MainActivity : ComponentActivity() {
         }
         if (savedInstanceState == null) {
             handleIncomingShareIntent(intent)
+        } else {
+            val savedUris = savedInstanceState.getStringArrayList(KEY_SHARE_URIS)?.map(Uri::parse).orEmpty()
+            if (savedUris.isNotEmpty()) incomingShareUrisState.value = savedUris
+            savedInstanceState.getString(KEY_SHARE_TEXT)?.takeIf { it.isNotBlank() }?.let {
+                incomingShareTextState.value = it
+            }
         }
 
         val app = application as LiuxiaApplication
@@ -114,6 +120,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val uris = incomingShareUrisState.value
+        if (uris.isNotEmpty()) {
+            outState.putStringArrayList(KEY_SHARE_URIS, ArrayList(uris.map(Uri::toString)))
+        }
+        incomingShareTextState.value?.let { outState.putString(KEY_SHARE_TEXT, it) }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -162,5 +177,10 @@ class MainActivity : ComponentActivity() {
                 incomingShareTextState.value = sharedText
             }
         }
+    }
+
+    companion object {
+        private const val KEY_SHARE_URIS = "liuxia_pending_share_uris"
+        private const val KEY_SHARE_TEXT = "liuxia_pending_share_text"
     }
 }

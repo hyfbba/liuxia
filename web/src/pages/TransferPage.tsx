@@ -67,7 +67,7 @@ function isMobileUserAgent(): boolean {
   return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
 }
 
-export function TransferPage({ search = '' }: { search?: string } = {}) {
+export function TransferPage({ search = '', navTick = 0 }: { search?: string; navTick?: number } = {}) {
   const isMobile = isMobileUserAgent();
   const [deviceName] = useState(() => detectRealDeviceName(isMobile));
   const [pairCode, setPairCode] = useState('');
@@ -83,6 +83,7 @@ export function TransferPage({ search = '' }: { search?: string } = {}) {
   const [incomingPair, setIncomingPair] = useState<IncomingPairRequest | null>(null);
   const [connected, setConnected] = useState(false);
   const [remoteName, setRemoteName] = useState('');
+  const [remoteDeviceType, setRemoteDeviceType] = useState('');
   const [channelMode, setChannelMode] = useState<ChannelMode>('idle');
   const [serverRelayBytes, setServerRelayBytes] = useState(0);
   const [strictLanOnly, setStrictLanOnly] = useState(true);
@@ -92,6 +93,7 @@ export function TransferPage({ search = '' }: { search?: string } = {}) {
   const [messages, setMessages] = useState<ChatTextMessage[]>([]);
   const [draftText, setDraftText] = useState('');
   const [errorTip, setErrorTip] = useState('');
+  const [icePathSummary, setIcePathSummary] = useState('');
   const [lanTurboUrl, setLanTurboUrl] = useState('');
   const [lanTurboLoading, setLanTurboLoading] = useState(false);
   const [copiedLanTurbo, setCopiedLanTurbo] = useState(false);
@@ -131,7 +133,7 @@ export function TransferPage({ search = '' }: { search?: string } = {}) {
     if (tool === 'vault') setVaultOpen(true);
     else if (tool === 'watermark') setWatermarkOpen(true);
     else if (tool === 'compress') setCompressOpen(true);
-  }, [search]);
+  }, [search, navTick]);
 
   useEffect(() => {
     const client = new TransferClient(deviceName, isMobile ? 'mobile' : 'desktop', {
@@ -149,11 +151,20 @@ export function TransferPage({ search = '' }: { search?: string } = {}) {
       },
       onPeers: (list) => setPeers(list),
       onPairRequest: (req) => setIncomingPair(req),
-      onSessionState: ({ connected: ok, peerName, channelMode: mode, serverRelayBytes: relayBytes }) => {
+      onSessionState: ({
+        connected: ok,
+        peerName,
+        remoteDeviceType: devType,
+        channelMode: mode,
+        serverRelayBytes: relayBytes,
+        icePathSummary: icePath
+      }) => {
         setConnected(ok);
         setRemoteName(peerName);
+        setRemoteDeviceType(devType || '');
         setChannelMode(mode);
         setServerRelayBytes(relayBytes);
+        setIcePathSummary(icePath || '');
         if (ok) {
           setIncomingPair(null);
           setErrorTip('');
@@ -161,12 +172,14 @@ export function TransferPage({ search = '' }: { search?: string } = {}) {
           setPendingOffer(null);
           setLanTurboUrl('');
           setLanTurboLoading(false);
+          setIcePathSummary('');
+          setRemoteDeviceType('');
         }
       },
       onLanTurboInfo: (info) => {
         setLanTurboLoading(false);
+        setLanTurboUrl(info.url || '');
         if (info.url) {
-          setLanTurboUrl(info.url);
           setErrorTip('');
         } else if (info.error) {
           setErrorTip(info.error);
@@ -258,10 +271,12 @@ export function TransferPage({ search = '' }: { search?: string } = {}) {
       setPairRemainingSec(0);
       return;
     }
+    let refreshedThisExpiry = false;
     const tick = () => {
       const rem = Math.max(0, Math.ceil((pairExpiresAt - Date.now()) / 1000));
       setPairRemainingSec(rem);
-      if (rem === 0 && !connected) {
+      if (rem === 0 && !connected && !refreshedThisExpiry) {
+        refreshedThisExpiry = true;
         clientRef.current?.refreshPairCode();
       }
     };
@@ -318,6 +333,17 @@ export function TransferPage({ search = '' }: { search?: string } = {}) {
     }
   };
 
+  const handleAcceptOfferLanTurbo = async () => {
+    if (!pendingOffer) return;
+    const id = pendingOffer.transferId;
+    setPendingOffer(null);
+    try {
+      await clientRef.current?.acceptOfferViaLanTurbo(id);
+    } catch {
+      // ignore if transport already closed
+    }
+  };
+
   const handleRejectOffer = async () => {
     if (!pendingOffer) return;
     const id = pendingOffer.transferId;
@@ -361,7 +387,12 @@ export function TransferPage({ search = '' }: { search?: string } = {}) {
   const channelLabel = useMemo(() => {
     switch (channelMode) {
       case 'lan_webrtc':
-        return { text: '局域网直连（已耗服务器流量：0 B）', tone: 'badge-success' };
+        return {
+          text: icePathSummary
+            ? `局域网直连（0 B 服务器流量 · ${icePathSummary}）`
+            : '局域网直连（已耗服务器流量：0 B）',
+          tone: 'badge-success'
+        };
       case 'relay_encrypted':
         return {
           text: `跨网纯内存加密转发（服务器流量：${formatBytes(serverRelayBytes)} · 0 落盘）`,
@@ -374,7 +405,7 @@ export function TransferPage({ search = '' }: { search?: string } = {}) {
       default:
         return { text: '等待设备配对（默认 0 服务器流量）', tone: '' };
     }
-  }, [channelMode, serverRelayBytes]);
+  }, [channelMode, serverRelayBytes, icePathSummary]);
 
   const progressItems = Object.values(progressMap);
   const saveLocationLabel = targetDir
@@ -756,7 +787,7 @@ export function TransferPage({ search = '' }: { search?: string } = {}) {
                 )}
               </div>
 
-              {connected && (
+              {connected && channelMode === 'lan_webrtc' && (remoteDeviceType === 'android' || !remoteDeviceType || Boolean(lanTurboUrl)) && (
                 <div
                   className="switch-row"
                   style={{
@@ -772,14 +803,14 @@ export function TransferPage({ search = '' }: { search?: string } = {}) {
                       <IconWifi size={14} />
                       <span>
                         {lanTurboUrl
-                          ? '千兆原生纯内网直连通道已就绪（跑满千兆路由器 · 0 服务器流量）'
-                          : '传几百兆或数 GB 大文件？一键开启千兆原生直连通道'}
+                          ? '千兆原生纯内网直连通道已自动就绪（50~100+ MB/s · 0 服务器流量）'
+                          : '传几百兆或数 GB 大文件？点击右侧开启千兆原生直连通道'}
                       </span>
                     </div>
                     <div style={{ fontSize: 12, color: 'var(--ink-tertiary)', marginBlockStart: 2, wordBreak: 'break-all' }}>
                       {lanTurboUrl
-                        ? `手机直连地址：${lanTurboUrl}（绕过浏览器加密分片限制，适合超大视频与安装包满速互传）`
-                        : '当前已启用 4 通道无阻塞并发直连；与手机互传超大文件时，可一键拉起手机原生局域网满速页'}
+                        ? `手机直连地址：${lanTurboUrl}（若浏览器超时，请检查手机代理/VPN 是否绕过局域网及系统「本地网络」权限）`
+                        : '浏览器 WebRTC 加密通道通常受单核/路由回环限制在 5~15 MB/s；与安卓手机互传大文件请使用原生千兆内网通道'}
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -818,7 +849,17 @@ export function TransferPage({ search = '' }: { search?: string } = {}) {
                         disabled={lanTurboLoading}
                         onClick={() => {
                           setLanTurboLoading(true);
+                          const timeoutId = window.setTimeout(() => {
+                            setLanTurboLoading((still) => {
+                              if (still) {
+                                setErrorTip('等待手机响应千兆通道超时，请确认手机端流匣为最新版并处于前台');
+                              }
+                              return false;
+                            });
+                          }, 8000);
+                          revokeTimersRef.current.push(timeoutId);
                           void clientRef.current?.requestLanTurbo().catch((err) => {
+                            window.clearTimeout(timeoutId);
                             setLanTurboLoading(false);
                             setErrorTip(err instanceof Error ? err.message : '拉起千兆直连通道失败');
                           });
@@ -1076,6 +1117,7 @@ export function TransferPage({ search = '' }: { search?: string } = {}) {
         canPickDirectory={canPickDirectory}
         onPickDirectory={() => void handlePickDirectory()}
         onAccept={() => void handleAcceptOffer()}
+        onAcceptLanTurbo={() => void handleAcceptOfferLanTurbo()}
         onReject={() => void handleRejectOffer()}
       />
 

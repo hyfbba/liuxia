@@ -160,10 +160,23 @@ fun ShareAppDialog(
                             try {
                                 val copied = withContext(Dispatchers.IO) {
                                     cacheGovernance.tempWorkDir.mkdirs()
-                                    val apkFile = File(context.applicationInfo.sourceDir)
-                                    val dest = File(cacheGovernance.tempWorkDir, "流匣_分享安装包.apk")
-                                    apkFile.copyTo(dest, overwrite = true)
-                                    dest
+                                    val splits = context.applicationInfo.splitPublicSourceDirs
+                                        ?.map(::File)
+                                        ?.filter { it.exists() && it.isFile }
+                                        .orEmpty()
+                                    val baseApk = File(context.applicationInfo.sourceDir)
+                                    if (splits.isNotEmpty()) {
+                                        val plan = com.liuxia.feature.transfer.picker.SplitApkZipStreamer.buildPlan(listOf(baseApk) + splits)
+                                        val dest = File(cacheGovernance.tempWorkDir, "流匣_完整安装包.apks")
+                                        com.liuxia.feature.transfer.picker.SplitApkZipStreamer.openStream(plan).use { input ->
+                                            dest.outputStream().buffered().use { out -> input.copyTo(out, 64 * 1024) }
+                                        }
+                                        dest
+                                    } else {
+                                        val dest = File(cacheGovernance.tempWorkDir, "流匣_分享安装包.apk")
+                                        baseApk.copyTo(dest, overwrite = true)
+                                        dest
+                                    }
                                 }
                                 val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", copied)
                                 val apkIntent = Intent(Intent.ACTION_SEND).apply {

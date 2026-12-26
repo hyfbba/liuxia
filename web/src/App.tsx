@@ -17,9 +17,10 @@ function normalizeRoute(pathname: string): RoutePath {
 export function App() {
   const [route, setRoute] = useState<RoutePath>(() => normalizeRoute(window.location.pathname));
   const [search, setSearch] = useState<string>(() => window.location.search || '');
+  const [navTick, setNavTick] = useState(0);
   const [latestRelease, setLatestRelease] = useState<ReleaseInfo | null>(null);
   const [announcements, setAnnouncements] = useState<AnnouncementInfo[]>([]);
-  const [dismissedAnn, setDismissedAnn] = useState(false);
+  const [dismissedAnnIds, setDismissedAnnIds] = useState<number[]>([]);
   const [releaseChecked, setReleaseChecked] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
   const [wechatGuideUrl, setWechatGuideUrl] = useState<string | null>(null);
@@ -43,7 +44,11 @@ export function App() {
       .finally(() => setReleaseChecked(true));
     api
       .getActiveAnnouncements('web')
-      .then((res) => setAnnouncements(res.announcements || []))
+      .then((res) => {
+        const weight = (lvl: string) => (lvl === 'urgent' ? 0 : lvl === 'warning' ? 1 : 2);
+        const sorted = [...(res.announcements || [])].sort((a, b) => weight(a.level) - weight(b.level));
+        setAnnouncements(sorted);
+      })
       .catch(() => setAnnouncements([]));
   }, []);
 
@@ -66,6 +71,7 @@ export function App() {
   const navigate = (next: RoutePath, hash?: string, nextSearch?: string) => {
     const queryPart = nextSearch ? (nextSearch.startsWith('?') ? nextSearch : `?${nextSearch}`) : '';
     const targetUrl = `${next}${queryPart}${hash ? `#${hash}` : ''}`;
+    setNavTick((n) => n + 1);
     if (next !== route || window.location.search !== queryPart) {
       window.history.pushState({}, '', targetUrl);
       setRoute(next);
@@ -93,9 +99,29 @@ export function App() {
       setDownloadNotice('正在检测最新官方正式版，请稍候 1 秒后再次点击下载。');
       return;
     }
-    if (releaseChecked && !latestRelease && url.startsWith('/dl/latest')) {
-      setDownloadNotice('首版安卓安装包正在发布上架中，请稍候刷新重试，或先点击「打开网页互传」体验。');
-      return;
+    if (url.startsWith('/dl/latest')) {
+      const targetAbi = new URLSearchParams(url.split('?')[1] || '').get('abi') || 'arm64-v8a';
+      if (targetAbi === 'arm64-v8a' && releaseChecked && !latestRelease) {
+        setDownloadNotice('首版安卓安装包正在发布上架中，请稍候刷新重试，或先点击「打开网页互传」体验。');
+        return;
+      }
+      if (targetAbi !== 'arm64-v8a') {
+        void api
+          .getLatestRelease(targetAbi)
+          .then(() => {
+            setDownloadNotice(null);
+            const absUrl = `${window.location.origin}${url}`;
+            if (inAppKind !== 'none') {
+              setWechatGuideUrl(absUrl);
+              return;
+            }
+            window.location.href = url;
+          })
+          .catch(() => {
+            setDownloadNotice(`暂未发布 ${targetAbi} 架构安装包，建议下载主流 64 位版本（arm64-v8a）。`);
+          });
+        return;
+      }
     }
     setDownloadNotice(null);
     const absUrl = url.startsWith('http') ? url : `${window.location.origin}${url}`;
@@ -119,44 +145,48 @@ export function App() {
     <div style={{ minBlockSize: '100dvh', display: 'flex', flexDirection: 'column' }}>
       <Navbar currentPath={route} onNavigate={navigate} onDownload={() => triggerDownload()} />
 
-      {!dismissedAnn && announcements.length > 0 && route !== '/admin' && (
-        <div
-          role="status"
-          style={{
-            background:
-              announcements[0].level === 'urgent'
-                ? 'var(--danger-tint)'
-                : announcements[0].level === 'warning'
-                  ? 'var(--warning-tint)'
-                  : 'var(--accent-tint)',
-            color:
-              announcements[0].level === 'urgent'
-                ? 'var(--danger)'
-                : announcements[0].level === 'warning'
-                  ? 'var(--warning)'
-                  : 'var(--accent)',
-            padding: '9px 16px',
-            fontSize: 13,
-            display: 'flex',
-            justifyContent: 'center',
-            alignItems: 'center',
-            gap: 12,
-            flexWrap: 'wrap',
-            borderBlockEnd: '1px solid var(--border-hairline)'
-          }}
-        >
-          <strong>{announcements[0].title}</strong>
-          <span>{announcements[0].content}</span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            style={{ minBlockSize: 28, padding: '2px 10px' }}
-            onClick={() => setDismissedAnn(true)}
+      {(() => {
+        const visibleAnn = announcements.find((a) => !dismissedAnnIds.includes(a.id));
+        if (!visibleAnn || route === '/admin') return null;
+        return (
+          <div
+            role="status"
+            style={{
+              background:
+                visibleAnn.level === 'urgent'
+                  ? 'var(--danger-tint)'
+                  : visibleAnn.level === 'warning'
+                    ? 'var(--warning-tint)'
+                    : 'var(--accent-tint)',
+              color:
+                visibleAnn.level === 'urgent'
+                  ? 'var(--danger)'
+                  : visibleAnn.level === 'warning'
+                    ? 'var(--warning)'
+                    : 'var(--accent)',
+              padding: '9px 16px',
+              fontSize: 13,
+              display: 'flex',
+              justifyContent: 'center',
+              alignItems: 'center',
+              gap: 12,
+              flexWrap: 'wrap',
+              borderBlockEnd: '1px solid var(--border-hairline)'
+            }}
           >
-            收起
-          </button>
-        </div>
-      )}
+            <strong>{visibleAnn.title}</strong>
+            <span>{visibleAnn.content}</span>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              style={{ minBlockSize: 28, padding: '2px 10px' }}
+              onClick={() => setDismissedAnnIds((prev) => [...prev, visibleAnn.id])}
+            >
+              收起
+            </button>
+          </div>
+        );
+      })()}
 
       {downloadNotice && route !== '/admin' && (
         <div
@@ -201,7 +231,7 @@ export function App() {
             onTriggerDownload={() => triggerDownload()}
           />
         )}
-        {route === '/transfer' && <TransferPage search={search} />}
+        {route === '/transfer' && <TransferPage search={search} navTick={navTick} />}
         {route === '/admin' && <AdminLayout />}
       </div>
 

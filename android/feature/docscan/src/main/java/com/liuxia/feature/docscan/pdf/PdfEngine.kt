@@ -115,16 +115,33 @@ object PdfEngine {
             }
             val page = doc.getPage(resolvedIndex)
             val box = page.mediaBox
-            val drawW = box.width * widthRatio.coerceIn(0.1f, 0.6f)
+            val rotation = ((page.rotation % 360) + 360) % 360
+            val isSwapped = rotation == 90 || rotation == 270
+            val visualW = if (isSwapped) box.height else box.width
+            val visualH = if (isSwapped) box.width else box.height
+            val drawW = visualW * widthRatio.coerceIn(0.1f, 0.6f)
             val drawH = (drawW * (signatureBitmap.height.toFloat() / signatureBitmap.width.coerceAtLeast(1)))
-                .coerceAtMost(box.height * 0.45f)
-            val drawX = (box.lowerLeftX + box.width * normX.coerceIn(0f, 0.9f))
-                .coerceIn(box.lowerLeftX, (box.upperRightX - drawW).coerceAtLeast(box.lowerLeftX))
-            val drawY = (box.lowerLeftY + box.height * (1f - normY.coerceIn(0.1f, 1f)))
-                .coerceIn(box.lowerLeftY, (box.upperRightY - drawH).coerceAtLeast(box.lowerLeftY))
+                .coerceAtMost(visualH * 0.45f)
+            val drawX = (visualW * normX.coerceIn(0f, 0.9f))
+                .coerceIn(0f, (visualW - drawW).coerceAtLeast(0f))
+            val drawY = (visualH * (1f - normY.coerceIn(0.1f, 1f)))
+                .coerceIn(0f, (visualH - drawH).coerceAtLeast(0f))
             val img = LosslessFactory.createFromImage(doc, signatureBitmap)
             PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true, true).use { cs ->
-                cs.drawImage(img, drawX, drawY, drawW, drawH)
+                if (rotation != 0) {
+                    cs.saveGraphicsState()
+                    val m = when (rotation) {
+                        90 -> com.tom_roush.pdfbox.util.Matrix(0f, 1f, -1f, 0f, box.upperRightX, box.lowerLeftY)
+                        180 -> com.tom_roush.pdfbox.util.Matrix(-1f, 0f, 0f, -1f, box.upperRightX, box.upperRightY)
+                        270 -> com.tom_roush.pdfbox.util.Matrix(0f, -1f, 1f, 0f, box.lowerLeftX, box.upperRightY)
+                        else -> com.tom_roush.pdfbox.util.Matrix()
+                    }
+                    cs.transform(m)
+                    cs.drawImage(img, drawX, drawY, drawW, drawH)
+                    cs.restoreGraphicsState()
+                } else {
+                    cs.drawImage(img, box.lowerLeftX + drawX, box.lowerLeftY + drawY, drawW, drawH)
+                }
             }
             doc.save(output)
         }

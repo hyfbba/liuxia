@@ -190,6 +190,20 @@ class TransferProtocolTest {
             assertEquals(200, filesConn.responseCode)
             val filesJson = filesConn.inputStream.bufferedReader().use { it.readText() }
             assertTrue("live /files endpoint should list shared stream", filesJson.contains("stream.bin"))
+
+            val speedConn = (URL("$baseOrigin/speedtest?pin=$pin&mb=4").openConnection() as HttpURLConnection)
+            assertEquals(200, speedConn.responseCode)
+            val speedBytes = speedConn.inputStream.use { it.readBytes() }
+            assertEquals(4 * 1024 * 1024, speedBytes.size)
+
+            // Automatic /favicon.ico requests without PIN must return 204 and never trigger rate-limit 429
+            repeat(12) {
+                val favConn = (URL("$baseOrigin/favicon.ico").openConnection() as HttpURLConnection)
+                assertEquals(204, favConn.responseCode)
+                favConn.disconnect()
+            }
+            val afterFav = (URL("$baseOrigin/files?pin=$pin").openConnection() as HttpURLConnection)
+            assertEquals(200, afterFav.responseCode)
         } finally {
             server.stop()
         }
@@ -205,5 +219,18 @@ class TransferProtocolTest {
         val parsed = TransferProtocol.parseControl(infoRaw)
         assertTrue(parsed is TransferProtocol.Control.LanTurboInfo)
         assertEquals("http://192.168.1.50:54321/?pin=123456", (parsed as TransferProtocol.Control.LanTurboInfo).url)
+
+        val offerRaw = TransferProtocol.encodeFileOffer(
+            transferId = "tx_turbo",
+            senderName = "Redmi",
+            items = listOf(com.liuxia.feature.transfer.protocol.OfferFileItem(1, "big.apks", 138_000_000L, "application/octet-stream")),
+            totalSize = 138_000_000L,
+            lanWorkbenchUrl = "http://192.168.1.50:54321/?pin=123456&autodl=s1"
+        )
+        val parsedOffer = TransferProtocol.parseControl(offerRaw) as TransferProtocol.Control.FileOffer
+        assertEquals("http://192.168.1.50:54321/?pin=123456&autodl=s1", parsedOffer.lanWorkbenchUrl)
+
+        val directAcc = TransferProtocol.parseControl(TransferProtocol.encodeLanDirectAccepted("tx_turbo"))
+        assertEquals(TransferProtocol.Control.LanDirectAccepted("tx_turbo"), directAcc)
     }
 }

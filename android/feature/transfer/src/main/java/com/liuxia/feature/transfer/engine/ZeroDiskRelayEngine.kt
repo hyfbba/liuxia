@@ -64,7 +64,8 @@ class ZeroDiskRelayEngine(
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     if (webSocket !== socket) return
                     socket = null
-                    runCatching { listener.onDisconnected(t.message ?: "流式转发连接中断") }
+                    val codePrefix = response?.code?.let { "HTTP $it: " }.orEmpty()
+                    runCatching { listener.onDisconnected("$codePrefix${t.message ?: "流式转发连接中断"}") }
                 }
             }
         )

@@ -45,6 +45,7 @@ export interface FileOffer {
   senderName: string;
   items: FileOfferItem[];
   totalSize: number;
+  lanWorkbenchUrl?: string;
 }
 
 export interface TransferProgress {
@@ -89,9 +90,11 @@ export interface TransferClientCallbacks {
   onSessionState?: (state: {
     connected: boolean;
     peerName: string;
+    remoteDeviceType?: string;
     channelMode: ChannelMode;
     sessionId: string;
     serverRelayBytes: number;
+    icePathSummary?: string;
   }) => void;
   onFileOffer?: (offer: FileOffer) => void;
   onOfferCancelled?: (transferId: string) => void;
@@ -165,6 +168,26 @@ function isVirtualProxyIceCandidate(candidateStr: string | undefined): boolean {
   return /\b198\.(18|19)\.\d{1,3}\.\d{1,3}\b/.test(candidateStr);
 }
 
+export function isSafePrivateLanHttpUrl(raw: string): boolean {
+  if (!raw || raw.length > 512) return false;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:') return false;
+    const port = Number(u.port);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return false;
+    const pin = (u.searchParams.get('pin') || '').trim();
+    if (pin.length < 4) return false;
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(u.hostname);
+    if (!m) return false;
+    const octets = m.slice(1).map((n) => Number(n));
+    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    const [a, b] = octets;
+    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  } catch {
+    return false;
+  }
+}
+
 export class TransferClient {
   private ws: WebSocket | null = null;
   private relayWs: WebSocket | null = null;
@@ -185,9 +208,12 @@ export class TransferClient {
   private relayToken = '';
   private remotePeerId = '';
   private remotePeerName = '';
+  private remoteDeviceType = '';
   private channelMode: ChannelMode = 'idle';
   private strictLanOnly = true;
   private serverRelayBytes = 0;
+  private lastRelayUiEmitAt = 0;
+  private icePathSummary = '';
 
   private pendingRemoteOffer: { sessionId: string; offer: RTCSessionDescriptionInit } | null = null;
   private pendingRemoteIce: Array<{ sessionId: string; candidate: RTCIceCandidateInit }> = [];
@@ -260,7 +286,9 @@ export class TransferClient {
         this.relayToken = '';
         this.remotePeerId = '';
         this.remotePeerName = '';
+        this.remoteDeviceType = '';
         this.serverRelayBytes = 0;
+        this.icePathSummary = '';
         this.channelMode = 'idle';
         this.emitSessionState(false);
       }
@@ -485,6 +513,13 @@ export class TransferClient {
     });
   }
 
+  async acceptOfferViaLanTurbo(transferId: string): Promise<void> {
+    await this.sendAppControl({
+      type: 'LAN_DIRECT_ACCEPTED',
+      transferId
+    });
+  }
+
   async cancelTransfer(transferId: string): Promise<void> {
     const sending = this.pendingSendOffers.get(transferId);
     if (sending) {
@@ -560,7 +595,9 @@ export class TransferClient {
     this.relayToken = '';
     this.remotePeerId = '';
     this.remotePeerName = '';
+    this.remoteDeviceType = '';
     this.serverRelayBytes = 0;
+    this.icePathSummary = '';
     this.channelMode = 'idle';
     this.emitSessionState(false);
   }
@@ -605,12 +642,15 @@ export class TransferClient {
       }
     }
     this.dataLanes = [];
-    this.dc?.close();
-    this.pc?.close();
-    this.relayWs?.close();
+    const oldDc = this.dc;
+    const oldPc = this.pc;
+    const oldRelay = this.relayWs;
     this.dc = null;
     this.pc = null;
     this.relayWs = null;
+    oldDc?.close();
+    oldPc?.close();
+    oldRelay?.close();
     this.relayAesKey = null;
     this.ecdhKeyPair = null;
     this.relayOpen = false;
@@ -676,10 +716,59 @@ export class TransferClient {
     this.callbacks.onSessionState?.({
       connected,
       peerName: this.remotePeerName,
+      remoteDeviceType: this.remoteDeviceType || undefined,
       channelMode: this.channelMode,
       sessionId: this.sessionId,
-      serverRelayBytes: this.serverRelayBytes
+      serverRelayBytes: this.serverRelayBytes,
+      icePathSummary: this.icePathSummary || undefined
     });
+  }
+
+  private async inspectActiveIcePath(pc: RTCPeerConnection | null): Promise<void> {
+    if (!pc || typeof pc.getStats !== 'function') return;
+    try {
+      const report = await pc.getStats();
+      const locals = new Map<string, Record<string, unknown>>();
+      const remotes = new Map<string, Record<string, unknown>>();
+      const pairs = new Map<string, Record<string, unknown>>();
+      let transportSelectedPairId = '';
+      let fallbackPair: Record<string, unknown> | null = null;
+      report.forEach((stat: Record<string, unknown>) => {
+        if (stat.type === 'local-candidate') locals.set(String(stat.id), stat);
+        else if (stat.type === 'remote-candidate') remotes.set(String(stat.id), stat);
+        else if (stat.type === 'transport' && stat.selectedCandidatePairId) {
+          transportSelectedPairId = String(stat.selectedCandidatePairId);
+        } else if (stat.type === 'candidate-pair') {
+          pairs.set(String(stat.id), stat);
+          if (
+            (stat.nominated === true || stat.state === 'succeeded') &&
+            (!fallbackPair || stat.nominated === true)
+          ) {
+            fallbackPair = stat;
+          }
+        }
+      });
+      const selectedPair = (transportSelectedPairId ? pairs.get(transportSelectedPairId) : null) || fallbackPair;
+      if (!selectedPair) return;
+      const pair = selectedPair as Record<string, unknown>;
+      const loc = locals.get(String(pair.localCandidateId || ''));
+      const rem = remotes.get(String(pair.remoteCandidateId || ''));
+      const lType = String(loc?.candidateType || '');
+      const rType = String(rem?.candidateType || '');
+      const rIp = String(rem?.address || rem?.ip || '');
+      if (lType === 'srflx' || rType === 'srflx') {
+        this.icePathSummary = '路由器回环 srflx（建议用千兆原生直连提速）';
+      } else if (lType === 'host' && rType === 'host') {
+        this.icePathSummary = rIp ? `物理局域网 ${rIp}` : '物理局域网 host';
+      } else if (lType || rType) {
+        this.icePathSummary = `${lType || 'p2p'} ↔ ${rType || 'p2p'}`;
+      }
+      if (this.channelMode === 'lan_webrtc') {
+        this.emitSessionState(true);
+      }
+    } catch {
+      // ignore unsupported stats environments
+    }
   }
 
   private sendSignal(payload: Record<string, unknown>): void {
@@ -725,6 +814,7 @@ export class TransferClient {
           String(msg.relayToken || ''),
           String(msg.targetPeer || ''),
           String(msg.fromName || '已配对设备'),
+          String(msg.fromDeviceType || ''),
           Boolean(msg.initiator)
         );
         break;
@@ -768,6 +858,7 @@ export class TransferClient {
     relayToken: string,
     remotePeerId: string,
     remotePeerName: string,
+    remoteDeviceType: string,
     initiator: boolean
   ): Promise<void> {
     const preservedOffer =
@@ -781,7 +872,9 @@ export class TransferClient {
     this.relayToken = relayToken;
     this.remotePeerId = remotePeerId;
     this.remotePeerName = remotePeerName;
+    this.remoteDeviceType = remoteDeviceType;
     this.serverRelayBytes = 0;
+    this.icePathSummary = '';
     this.channelMode = 'connecting';
     this.emitSessionState(false);
 
@@ -1010,7 +1103,7 @@ export class TransferClient {
     dc.binaryType = 'arraybuffer';
     dc.bufferedAmountLowThreshold = LANE_LOW_WATER_BYTES;
 
-    dc.onopen = () => {
+    const handleOpen = () => {
       if (isPrimary) {
         if (this.iceTimer !== null) {
           window.clearTimeout(this.iceTimer);
@@ -1019,13 +1112,20 @@ export class TransferClient {
         this.channelMode = 'lan_webrtc';
         this.serverRelayBytes = 0;
         this.emitSessionState(true);
+        void this.inspectActiveIcePath(this.pc);
       }
     };
+    dc.onopen = handleOpen;
+    if (dc.readyState === 'open') {
+      handleOpen();
+    }
 
     dc.onclose = () => {
       this.dataLanes = this.dataLanes.filter((lane) => lane !== dc);
       if (this.dc === dc && this.channelMode === 'lan_webrtc') {
-        this.failActiveTransfersOnDisconnect('局域网直连通道已断开');
+        const msg = '局域网直连通道已断开，请重新配对';
+        this.failActiveTransfersOnDisconnect(msg);
+        this.callbacks.onError?.(msg);
         this.channelMode = 'idle';
         this.emitSessionState(false);
       }
@@ -1138,6 +1238,11 @@ export class TransferClient {
       } else if (ev.data instanceof ArrayBuffer) {
         const rawBuf = new Uint8Array(ev.data);
         this.serverRelayBytes += rawBuf.byteLength;
+        const now = performance.now();
+        if (now - this.lastRelayUiEmitAt >= 400 && this.channelMode === 'relay_encrypted') {
+          this.lastRelayUiEmitAt = now;
+          this.emitSessionState(true);
+        }
         this.rxQueue = this.rxQueue
           .then(async () => {
             if (!this.relayAesKey) throw new Error('加密密钥尚未就绪，拒绝明文分片');
@@ -1157,11 +1262,11 @@ export class TransferClient {
         const disconnectMsg =
           ev.reason === 'relay_disabled'
             ? '服务器已关闭跨网加密转发，当前仅支持局域网点对点直连'
-            : '跨网加密转发连接已断开';
+            : ev.reason === 'admin_disconnected'
+              ? '管理员已断开当前跨网转发连接，请改用局域网直连或重新配对'
+              : '跨网加密转发连接已断开，请重新配对';
         this.failActiveTransfersOnDisconnect(disconnectMsg);
-        if (ev.reason === 'relay_disabled') {
-          this.callbacks.onError?.(disconnectMsg);
-        }
+        this.callbacks.onError?.(disconnectMsg);
         this.channelMode = 'idle';
         this.emitSessionState(false);
       }
@@ -1310,6 +1415,11 @@ export class TransferClient {
       }
       const enc = await encryptRelayBinary(this.relayAesKey, frame, this.relayEncCounter++);
       this.serverRelayBytes += enc.byteLength;
+      const now = performance.now();
+      if (now - this.lastRelayUiEmitAt >= 400 && this.channelMode === 'relay_encrypted') {
+        this.lastRelayUiEmitAt = now;
+        this.emitSessionState(true);
+      }
       if (enc.byteOffset === 0 && enc.byteLength === enc.buffer.byteLength) {
         ws.send(enc.buffer as ArrayBuffer);
       } else {
@@ -1323,14 +1433,18 @@ export class TransferClient {
 
   private async handleAppControl(msg: Record<string, unknown>): Promise<void> {
     switch (msg.type) {
-      case 'FILE_OFFER':
+      case 'FILE_OFFER': {
+        const rawLanUrl = msg.lanWorkbenchUrl ? String(msg.lanWorkbenchUrl) : '';
+        const safeLanUrl = rawLanUrl && isSafePrivateLanHttpUrl(rawLanUrl) ? rawLanUrl : undefined;
         this.callbacks.onFileOffer?.({
           transferId: String(msg.transferId || ''),
           senderName: String(msg.senderName || this.remotePeerName),
           items: (msg.items as FileOfferItem[]) || [],
-          totalSize: Number(msg.totalSize || 0)
+          totalSize: Number(msg.totalSize || 0),
+          lanWorkbenchUrl: safeLanUrl
         });
         break;
+      }
 
       case 'FILE_ACCEPT': {
         const transferId = String(msg.transferId || '');
@@ -1463,11 +1577,27 @@ export class TransferClient {
         });
         break;
 
-      case 'LAN_TURBO_INFO':
+      case 'LAN_TURBO_INFO': {
+        const rawUrl = String(msg.url || '');
+        const safeUrl = rawUrl && isSafePrivateLanHttpUrl(rawUrl) ? rawUrl : '';
+        const errMsg = msg.error
+          ? String(msg.error)
+          : rawUrl && !safeUrl
+            ? '收到非私网局域网直连地址，已按安全策略拦截'
+            : undefined;
         this.callbacks.onLanTurboInfo?.({
-          url: String(msg.url || ''),
-          error: msg.error ? String(msg.error) : undefined
+          url: safeUrl,
+          error: errMsg
         });
+        break;
+      }
+
+      case 'REQUEST_LAN_TURBO':
+        void this.sendAppControl({
+          type: 'LAN_TURBO_INFO',
+          url: '',
+          error: '网页端无法启动本地 HTTP 端口，网页互传已默认走 4 通道 WebRTC 局域网直连'
+        }).catch(() => {});
         break;
     }
   }
@@ -1615,7 +1745,9 @@ export class TransferClient {
           sha256: sha,
           verified: false
         });
-        this.emitSessionState(true);
+        if (this.channelMode === 'lan_webrtc' || this.channelMode === 'relay_encrypted') {
+          this.emitSessionState(true);
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : '发送中断，请重新配对后再试';
         entry.cancelled = true;
@@ -1826,9 +1958,14 @@ export class TransferClient {
         const writer = await fh.createWritable();
         rx.writers.set(frame.fileId, writer);
         rx.writeBuffers.set(frame.fileId, { parts: [], bytes: 0 });
-      } catch {
+      } catch (dirErr) {
         rx.writers.set(frame.fileId, null);
         rx.chunks.set(frame.fileId, []);
+        this.callbacks.onError?.(
+          dirErr instanceof Error
+            ? `无法写入所选目录（${dirErr.message}），本次将改为浏览器默认下载`
+            : '所选目录写入权限已失效，本次将改为浏览器默认下载'
+        );
       }
     }
 
@@ -1931,6 +2068,9 @@ export class TransferClient {
     rx.deferredDone.delete(fileId);
     rx.hashers.delete(fileId);
     rx.items.delete(fileId);
+    if (rx.items.size === 0 && this.activeReceive === rx) {
+      this.activeReceive = null;
+    }
 
     this.callbacks.onProgress?.({
       transferId: rx.transferId,
@@ -2086,6 +2226,10 @@ export class TransferClient {
     rx.deferredDone.delete(fileId);
     rx.writers.delete(fileId);
     rx.hashers.delete(fileId);
+    rx.items.delete(fileId);
+    if (rx.items.size === 0 && this.activeReceive === rx) {
+      this.activeReceive = null;
+    }
 
     try {
       await this.sendAppControl({
@@ -2134,6 +2278,8 @@ export class TransferClient {
       blobUrl,
       receivedAt: Date.now()
     });
-    this.emitSessionState(true);
+    if (this.channelMode === 'lan_webrtc' || this.channelMode === 'relay_encrypted') {
+      this.emitSessionState(true);
+    }
   }
 }

@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -52,6 +53,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,6 +97,7 @@ fun VaultAndToolsScreen(
     onOpenLiveQrScanner: () -> Unit,
     onTransferQrScanned: (String) -> Unit,
     contentPadding: PaddingValues,
+    cacheRevision: Int = 0,
     modifier: Modifier = Modifier,
     externalScannedQrText: String? = null,
     onConsumeExternalScannedQr: () -> Unit = {},
@@ -104,34 +107,46 @@ fun VaultAndToolsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var vaultPassword by remember { mutableStateOf("") }
-    var vaultPasswordConfirm by remember { mutableStateOf("") }
+    var vaultPassword by rememberSaveable { mutableStateOf("") }
+    var vaultPasswordConfirm by rememberSaveable { mutableStateOf("") }
     var showVaultPassword by remember { mutableStateOf(false) }
-    var pendingEncryptUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingEncryptUriStr by rememberSaveable { mutableStateOf<String?>(null) }
+    val pendingEncryptUri = remember(pendingEncryptUriStr) { pendingEncryptUriStr?.let(Uri::parse) }
     var isBusy by remember { mutableStateOf(false) }
-    var statusText by remember { mutableStateOf("端到端离线加密封包与网页互传工作台完全互通") }
-    var lastOutput by remember { mutableStateOf<File?>(null) }
+    var isSavingLocal by remember { mutableStateOf(false) }
+    var savedLocalInfo by rememberSaveable { mutableStateOf<String?>(null) }
+    var statusText by rememberSaveable { mutableStateOf("端到端离线加密封包与网页互传工作台完全互通") }
+    var lastOutputPath by rememberSaveable { mutableStateOf<String?>(null) }
+    val lastOutput = remember(lastOutputPath) { lastOutputPath?.let(::File) }
     var batchOutputs by remember { mutableStateOf<List<File>>(emptyList()) }
-    var shaDigest by remember { mutableStateOf("") }
-    var md5Digest by remember { mutableStateOf("") }
-    var expectedHashInput by remember { mutableStateOf("") }
-    var qrModeWifi by remember { mutableStateOf(false) }
-    var wifiSsid by remember { mutableStateOf("") }
-    var wifiPassword by remember { mutableStateOf("") }
-    var qrInput by remember { mutableStateOf("") }
+    var shaDigest by rememberSaveable { mutableStateOf("") }
+    var md5Digest by rememberSaveable { mutableStateOf("") }
+    var expectedHashInput by rememberSaveable { mutableStateOf("") }
+    var qrModeWifi by rememberSaveable { mutableStateOf(false) }
+    var wifiSsid by rememberSaveable { mutableStateOf("") }
+    var wifiPassword by rememberSaveable { mutableStateOf("") }
+    var qrInput by rememberSaveable { mutableStateOf("") }
     var qrPreview by remember { mutableStateOf<Bitmap?>(null) }
+
+    LaunchedEffect(cacheRevision) {
+        if (lastOutput?.exists() != true) {
+            lastOutputPath = null
+        }
+        batchOutputs = batchOutputs.filter { it.exists() }
+    }
 
     LaunchedEffect(externalScannedQrText) {
         val incoming = externalScannedQrText ?: return@LaunchedEffect
         qrModeWifi = false
         qrInput = incoming
         statusText = "相机已识别二维码内容，可一键复制"
+        Toast.makeText(context, "已识别二维码内容：${incoming.take(40)}", Toast.LENGTH_LONG).show()
         onConsumeExternalScannedQr()
     }
 
     LaunchedEffect(incomingEncryptUri) {
         val uri = incomingEncryptUri ?: return@LaunchedEffect
-        pendingEncryptUri = uri
+        pendingEncryptUriStr = uri.toString()
         onConsumeIncomingEncryptUri()
         statusText = "已从系统分享载入待加密文件，请输入并确认保护口令后点「加密已选文件」"
     }
@@ -159,10 +174,10 @@ fun VaultAndToolsScreen(
                         val tempOut = File(workDir, "enc_${System.currentTimeMillis()}.tmp")
                         var stagedSrc: File? = null
                         try {
-                            val resolvedSize = if (rawSize >= 0L) {
+                            // Stage providers reporting size <= 0 so exact originalSize is recorded (prevents LxVaultCrypto abort!)
+                            val resolvedSize = if (rawSize > 0L) {
                                 rawSize
                             } else {
-                                // Stage unknown-size ContentProvider stream so exact non-negative originalSize is written (Web-compatible!)
                                 val stage = File(workDir, "enc_src_${System.currentTimeMillis()}.tmp")
                                 stagedSrc = stage
                                 context.contentResolver.openInputStream(uri)?.use { input ->
@@ -199,12 +214,16 @@ fun VaultAndToolsScreen(
                         }
                     }
                 }.onSuccess { out ->
-                    pendingEncryptUri = null
+                    pendingEncryptUriStr = null
                     batchOutputs = emptyList()
-                    lastOutput = out
+                    savedLocalInfo = null
+                    lastOutputPath = out.absolutePath
                     statusText = "已生成流匣加密包：${out.name}（${SafeFileNames.formatBytes(out.length())}）"
+                    Toast.makeText(context, "加密完成：${out.name}", Toast.LENGTH_SHORT).show()
                 }.onFailure { err ->
-                    statusText = "加密失败：${err.message ?: "请重试"}"
+                    val msg = "加密失败：${err.message ?: "请重试"}"
+                    statusText = msg
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 }
             } finally {
                 isBusy = false
@@ -254,10 +273,14 @@ fun VaultAndToolsScreen(
                     }
                 }.onSuccess { file ->
                     batchOutputs = emptyList()
-                    lastOutput = file
+                    savedLocalInfo = null
+                    lastOutputPath = file.absolutePath
                     statusText = "解密成功并校验通过：${file.name}"
+                    Toast.makeText(context, "解密成功：${file.name}", Toast.LENGTH_SHORT).show()
                 }.onFailure { err ->
-                    statusText = "解密失败（已自动清理残片）：${err.message ?: "口令错误或文件已损坏"}"
+                    val msg = "解密失败（已自动清理残片）：${err.message ?: "口令错误或文件已损坏"}"
+                    statusText = msg
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 }
             } finally {
                 isBusy = false
@@ -288,10 +311,14 @@ fun VaultAndToolsScreen(
                     }
                 }.onSuccess { files ->
                     batchOutputs = files
-                    lastOutput = files.firstOrNull()
+                    savedLocalInfo = null
+                    lastOutputPath = files.firstOrNull()?.absolutePath
                     statusText = "安全解压完成，共释放 ${files.size} 个文件"
+                    Toast.makeText(context, "安全解压完成（${files.size} 个文件），请向上滑动到结果卡片保存", Toast.LENGTH_LONG).show()
                 }.onFailure { err ->
-                    statusText = "安全拦截：${err.message ?: "压缩包格式不受支持"}"
+                    val msg = "安全拦截：${err.message ?: "压缩包格式不受支持"}"
+                    statusText = msg
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 }
             } finally {
                 isBusy = false
@@ -329,10 +356,14 @@ fun VaultAndToolsScreen(
                     }
                 }.onSuccess { zipOut ->
                     batchOutputs = emptyList()
-                    lastOutput = zipOut
+                    savedLocalInfo = null
+                    lastOutputPath = zipOut.absolutePath
                     statusText = "压缩打包完成：${zipOut.name}（${SafeFileNames.formatBytes(zipOut.length())}）"
+                    Toast.makeText(context, "打包完成：${zipOut.name}，请向上滑动到结果卡片保存", Toast.LENGTH_LONG).show()
                 }.onFailure { err ->
-                    statusText = "打包失败：${err.message ?: "无法读取所选文件"}"
+                    val msg = "打包失败：${err.message ?: "无法读取所选文件"}"
+                    statusText = msg
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 }
             } finally {
                 isBusy = false
@@ -527,29 +558,59 @@ fun VaultAndToolsScreen(
                         "${out.name} · ${SafeFileNames.formatBytes(out.length())}"
                     }
                 ) {
+                    savedLocalInfo?.let { savedPath ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer
+                        ) {
+                            Text(
+                                text = "已永久保存：$savedPath",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
                     LiuxiaPrimaryButton(
-                        text = if (multiFiles.size > 1) "不传输，保存全部 ${multiFiles.size} 个文件到本地" else "不传输，直接保存到本地目录",
+                        text = if (isSavingLocal) "正在保存到本地..." else if (multiFiles.size > 1) "不传输，保存全部 ${multiFiles.size} 个文件到本地" else "不传输，直接保存到本地目录",
                         icon = Icons.Rounded.SaveAlt,
+                        enabled = !isSavingLocal,
                         onClick = {
+                            isSavingLocal = true
                             scope.launch {
-                                val targets = if (multiFiles.size > 1) multiFiles else listOf(out)
-                                var okCount = 0
-                                var lastPath = ""
-                                var lastErr: String? = null
-                                withContext(Dispatchers.IO) {
-                                    targets.forEach { file ->
-                                        LocalMediaSaver.saveToPublicStorage(context, file)
-                                            .onSuccess { saved ->
-                                                okCount++
-                                                lastPath = saved.displayPath
-                                            }
-                                            .onFailure { err -> lastErr = err.message }
+                                try {
+                                    val targets = (if (multiFiles.size > 1) multiFiles else listOf(out)).filter { it.exists() }
+                                    if (targets.isEmpty()) {
+                                        lastOutputPath = null
+                                        statusText = "临时结果文件已被清理，请重新生成"
+                                        Toast.makeText(context, "临时结果文件已被清理，请重新生成", Toast.LENGTH_SHORT).show()
+                                        return@launch
                                     }
-                                }
-                                statusText = if (okCount == targets.size) {
-                                    if (okCount > 1) "已永久保存全部 $okCount 个文件到系统下载 / 流匣" else "已永久保存到本地：$lastPath"
-                                } else {
-                                    "已保存 $okCount/${targets.size} 个文件（${lastErr ?: "部分写入失败"}）"
+                                    var okCount = 0
+                                    var lastPath = ""
+                                    var lastErr: String? = null
+                                    withContext(Dispatchers.IO) {
+                                        targets.forEach { file ->
+                                            LocalMediaSaver.saveToPublicStorage(context, file)
+                                                .onSuccess { saved ->
+                                                    okCount++
+                                                    lastPath = saved.displayPath
+                                                }
+                                                .onFailure { err -> lastErr = err.message }
+                                        }
+                                    }
+                                    val msg = if (okCount == targets.size) {
+                                        if (okCount > 1) "已按文件类型保存全部 $okCount 个文件到系统相册/下载流匣目录" else "已永久保存到本地：$lastPath"
+                                    } else {
+                                        "已保存 $okCount/${targets.size} 个文件（${lastErr ?: "部分写入失败"}）"
+                                    }
+                                    if (okCount > 0) savedLocalInfo = if (okCount > 1) "共 $okCount 个文件（相册/下载流匣目录）" else lastPath
+                                    statusText = msg
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                } finally {
+                                    isSavingLocal = false
                                 }
                             }
                         },
@@ -562,7 +623,7 @@ fun VaultAndToolsScreen(
                             onClick = {
                                 val targets = (if (multiFiles.size > 1) multiFiles else listOf(out)).filter { it.exists() }
                                 if (targets.isEmpty()) {
-                                    lastOutput = null
+                                    lastOutputPath = null
                                     statusText = "临时结果文件已被清理，请重新生成"
                                 } else {
                                     val uris = targets.mapNotNull { f ->
@@ -579,7 +640,7 @@ fun VaultAndToolsScreen(
                             onClick = {
                                 val targets = (if (multiFiles.size > 1) multiFiles else listOf(out)).filter { it.exists() }
                                 if (targets.isEmpty()) {
-                                    lastOutput = null
+                                    lastOutputPath = null
                                     statusText = "临时结果文件已被清理，请重新生成"
                                 } else if (!shareVaultFiles(context, targets)) {
                                     statusText = "调用系统分享失败，请先保存到本地目录"

@@ -49,8 +49,10 @@ object SplitApkZipStreamer {
                 dup++
             }
             val size = file.length()
+            require(size <= 0xFFFFFFFFL) { "单个分包体积超过 4 GB 标准 ZIP 上限：${file.name}" }
             val crc = computeFileCrc32(file)
             val nameBytes = uniqueName.toByteArray(Charsets.UTF_8)
+            require(offset <= 0xFFFFFFFFL) { "安装包总体积超过 4 GB 标准 ZIP 上限" }
             entries.add(
                 ZipEntryPlan(
                     entryName = uniqueName,
