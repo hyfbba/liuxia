@@ -310,10 +310,19 @@ object ImagePrivacyProcessor {
             }
         }
 
-        var working = source
+        // Flatten transparent PNGs onto white before JPEG export to prevent black backgrounds
+        var working = if (format == TargetImageFormat.JPEG && source.hasAlpha()) {
+            Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888).also { flat ->
+                val c = Canvas(flat)
+                c.drawColor(Color.WHITE)
+                c.drawBitmap(source, 0f, 0f, null)
+            }
+        } else {
+            source
+        }
         var bestBytes: ByteArray? = null
         try {
-            repeat(4) {
+            for (attempt in 0 until 5) {
                 if (format == TargetImageFormat.PNG) {
                     val baos = ByteArrayOutputStream()
                     working.compress(compressFmt, 100, baos)
@@ -338,7 +347,7 @@ object ImagePrivacyProcessor {
                     bestBytes?.let { return writeResult(it, output) }
                 }
                 val maxSide = max(working.width, working.height)
-                if (maxSide <= 360) return@repeat
+                if (maxSide <= 360) break
                 val factor = 0.78f
                 val nextW = (working.width * factor).toInt().coerceAtLeast(1)
                 val nextH = (working.height * factor).toInt().coerceAtLeast(1)
@@ -350,7 +359,7 @@ object ImagePrivacyProcessor {
             }
 
             val fallback = ByteArrayOutputStream()
-            working.compress(compressFmt, 60, fallback)
+            working.compress(compressFmt, 20, fallback)
             return writeResult(fallback.toByteArray(), output)
         } finally {
             if (working !== source && !working.isRecycled) {

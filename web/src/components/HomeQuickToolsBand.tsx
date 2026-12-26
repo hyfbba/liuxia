@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
+import { StreamingSha256 } from '../protocol/sha256';
+import { formatBytes } from '../protocol/filename';
 import { FileDropInput } from './FileDropInput';
 import { IconCheck, IconLock, IconShield } from './Icons';
 
@@ -20,45 +22,75 @@ export function HomeQuickToolsBand({
 
   const [hashFile, setHashFile] = useState<File | null>(null);
   const [hashHex, setHashHex] = useState('');
+  const [hashError, setHashError] = useState('');
+  const [hashProgress, setHashProgress] = useState(0);
   const [hashElapsedMs, setHashElapsedMs] = useState<number | null>(null);
   const [hashing, setHashing] = useState(false);
   const [copiedHash, setCopiedHash] = useState(false);
+  const [expectedHash, setExpectedHash] = useState('');
+  const hashRunRef = useRef(0);
 
-  const [qrText, setQrText] = useState('https://bbaai.top/transfer');
+  const defaultOrigin = typeof window !== 'undefined' ? window.location.origin : 'https://bbaai.top';
+  const [qrText, setQrText] = useState(`${defaultOrigin}/transfer`);
   const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
     if (tab !== 'qr' || !qrCanvasRef.current) return;
-    const text = qrText.trim() || 'https://bbaai.top';
+    const text = qrText.trim() || defaultOrigin;
     QRCode.toCanvas(qrCanvasRef.current, text, {
       width: 188,
       margin: 2,
       color: { dark: '#0a0a0a', light: '#ffffff' }
     }).catch(() => {});
-  }, [tab, qrText]);
+  }, [tab, qrText, defaultOrigin]);
 
   const computeSha256 = async (file: File | null) => {
+    const runId = ++hashRunRef.current;
     setHashFile(file);
     setHashHex('');
+    setHashError('');
+    setHashProgress(0);
     setHashElapsedMs(null);
     setCopiedHash(false);
-    if (!file) return;
+    if (!file) {
+      setHashing(false);
+      return;
+    }
     setHashing(true);
     const t0 = performance.now();
     try {
-      const buf = await file.arrayBuffer();
-      const digest = await crypto.subtle.digest('SHA-256', buf);
-      const hex = Array.from(new Uint8Array(digest))
-        .map((b) => b.toString(16).padStart(2, '0'))
-        .join('');
-      setHashHex(hex);
+      const hasher = new StreamingSha256();
+      const CHUNK = 4 * 1024 * 1024;
+      let offset = 0;
+      while (offset < file.size) {
+        if (hashRunRef.current !== runId) return;
+        const end = Math.min(offset + CHUNK, file.size);
+        const buf = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+        hasher.update(buf);
+        offset = end;
+        setHashProgress(file.size > 0 ? offset / file.size : 1);
+      }
+      if (hashRunRef.current !== runId) return;
+      setHashHex(hasher.hex());
+      setHashProgress(1);
       setHashElapsedMs(Math.max(1, Math.round(performance.now() - t0)));
     } catch {
-      setHashHex('当前浏览器环境不支持本地 WebCrypto 摘要计算');
+      if (hashRunRef.current !== runId) return;
+      setHashError('读取本地文件失败，请重新选择文件');
     } finally {
-      setHashing(false);
+      if (hashRunRef.current === runId) {
+        setHashing(false);
+      }
     }
   };
+
+  const cleanExpected = expectedHash.trim().toLowerCase();
+  const hashCompareState =
+    !cleanExpected || !hashHex
+      ? 'idle'
+      : cleanExpected === hashHex.toLowerCase()
+        ? 'match'
+        : 'mismatch';
 
   const downloadQrPng = () => {
     const canvas = qrCanvasRef.current;
@@ -123,32 +155,55 @@ export function HomeQuickToolsBand({
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 22, alignItems: 'center' }}>
                 <FileDropInput
                   id="home-sha-file"
-                  label="选择或拖拽任意文件计算完整性指纹"
-                  hint="全程由浏览器本地 WebCrypto 计算，0 字节上传"
+                  label="选择或拖拽任意大文件流式计算完整性指纹"
+                  hint="4 MB 恒定内存流式计算，支持数 GB 大文件且 0 字节上传"
                   file={hashFile}
                   onChange={(f) => void computeSha256(f)}
                 />
                 <div style={{ display: 'grid', gap: 10 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <strong style={{ fontSize: 14 }}>SHA-256 摘要输出</strong>
-                    {hashElapsedMs !== null && (
-                      <span className="badge badge-success mono">耗时 {hashElapsedMs} ms</span>
-                    )}
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      {hashFile && <span className="badge mono">{formatBytes(hashFile.size)}</span>}
+                      {hashElapsedMs !== null && (
+                        <span className="badge badge-success mono">耗时 {hashElapsedMs} ms</span>
+                      )}
+                    </div>
                   </div>
+                  {hashing && (
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: `${Math.round(hashProgress * 100)}%` }} />
+                    </div>
+                  )}
                   <div
                     className="mono"
                     style={{
                       padding: '14px 16px',
                       borderRadius: 'var(--radius-sm)',
                       background: '#09090b',
-                      color: hashHex ? '#fafafa' : '#71717a',
+                      color: hashError ? '#f87171' : hashHex ? '#fafafa' : '#71717a',
                       border: '1px solid #27272a',
                       fontSize: 12.5,
                       minBlockSize: 64,
                       wordBreak: 'break-all'
                     }}
                   >
-                    {hashing ? '正在调用本地加密引擎计算...' : hashHex || '选择文件后立即显示 64 位 SHA-256 指纹'}
+                    {hashing
+                      ? `正在流式计算本地 SHA-256（${Math.round(hashProgress * 100)}%）...`
+                      : hashError || hashHex || '选择文件后立即显示 64 位 SHA-256 指纹'}
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <input
+                      type="text"
+                      className="input mono"
+                      style={{ flex: '1 1 200px', fontSize: 12.5 }}
+                      placeholder="粘贴官网或对方提供的预期 SHA-256 一键比对..."
+                      value={expectedHash}
+                      onChange={(e) => setExpectedHash(e.target.value)}
+                      aria-label="预期 SHA-256 校验值"
+                    />
+                    {hashCompareState === 'match' && <span className="badge badge-success">校验完全一致</span>}
+                    {hashCompareState === 'mismatch' && <span className="badge badge-danger">指纹不一致</span>}
                   </div>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <button

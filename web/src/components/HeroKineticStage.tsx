@@ -25,6 +25,7 @@ export function HeroKineticStage() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const shellRef = useRef<HTMLDivElement | null>(null);
   const pointerRef = useRef({ x: 0.5, y: 0.5, tx: 0.5, ty: 0.5 });
+  const phaseRef = useRef(0);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -43,7 +44,6 @@ export function HeroKineticStage() {
     let dpr = 1;
     let rafId = 0;
     let isInView = true;
-    let phase = 0;
 
     const resize = () => {
       const rect = shell.getBoundingClientRect();
@@ -104,11 +104,11 @@ export function HeroKineticStage() {
     };
 
     resize();
-    drawFrame(0);
+    drawFrame(phaseRef.current);
 
     const onResize = () => {
       resize();
-      drawFrame(phase);
+      drawFrame(phaseRef.current);
     };
     window.addEventListener('resize', onResize, { passive: true });
 
@@ -129,8 +129,8 @@ export function HeroKineticStage() {
         const dt = Math.min(0.05, (now - lastTs) / 1000);
         lastTs = now;
         if (isInView) {
-          phase += dt;
-          drawFrame(phase);
+          phaseRef.current += dt;
+          drawFrame(phaseRef.current);
         }
         rafId = window.requestAnimationFrame(tick);
       };

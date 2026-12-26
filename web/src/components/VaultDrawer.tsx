@@ -38,6 +38,12 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
     } else if (!open && el.open) {
       el.close();
     }
+    if (!open) {
+      setPassword('');
+      setError('');
+      setMessage('');
+      setProgress(0);
+    }
   }, [open]);
 
   const handleRun = async () => {
@@ -52,43 +58,65 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
     try {
       const canStreamSave = typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function';
       if (mode === 'decrypt') {
+        let usedStream = false;
         if (canStreamSave && window.showSaveFilePicker) {
-          let chosenName = '解密文件';
-          const meta = await decryptVaultStream(
-            file,
-            password,
-            async (m) => {
-              chosenName = sanitizeFileName(m.fileName || '解密文件');
-              const handle = await window.showSaveFilePicker!({ suggestedName: chosenName });
-              const writable = await handle.createWritable();
-              return writable.getWriter() as unknown as WritableStreamDefaultWriter<Uint8Array>;
-            },
-            setProgress
-          );
-          setMessage(`流式解密完成并校验通过：${chosenName}（${formatBytes(meta.originalSize)}）`);
-        } else {
+          try {
+            let chosenName = '解密文件';
+            const meta = await decryptVaultStream(
+              file,
+              password,
+              async (m) => {
+                chosenName = sanitizeFileName(m.fileName || '解密文件');
+                const handle = await window.showSaveFilePicker!({ suggestedName: chosenName });
+                const writable = await handle.createWritable();
+                return writable.getWriter() as unknown as WritableStreamDefaultWriter<Uint8Array>;
+              },
+              setProgress
+            );
+            usedStream = true;
+            setMessage(`流式解密完成并校验通过：${chosenName}（${formatBytes(meta.originalSize)}）`);
+          } catch (streamErr) {
+            if (streamErr instanceof DOMException && streamErr.name === 'AbortError') {
+              return;
+            }
+            if (!(streamErr instanceof DOMException && (streamErr.name === 'SecurityError' || streamErr.name === 'NotAllowedError'))) {
+              throw streamErr;
+            }
+          }
+        }
+        if (!usedStream) {
           const raw = new Uint8Array(await file.arrayBuffer());
           const res = await decryptVaultBytes(raw, password, setProgress);
           const safeName = sanitizeFileName(res.meta.fileName || '解密文件');
-          const copy = new Uint8Array(res.plaintext.byteLength);
-          copy.set(res.plaintext);
-          triggerDownload(new Blob([copy.buffer], { type: res.meta.mimeType }), safeName);
+          triggerDownload(new Blob([res.plaintext as BlobPart], { type: res.meta.mimeType }), safeName);
           setMessage(`解密完成并校验通过：${safeName}（${formatBytes(res.plaintext.byteLength)}）`);
         }
       } else {
         const safeName = sanitizeFileName(file.name);
+        let usedStream = false;
         if (canStreamSave && window.showSaveFilePicker) {
-          const handle = await window.showSaveFilePicker({ suggestedName: `${safeName}.lxvault` });
-          const writable = await handle.createWritable();
-          await encryptVaultStream(
-            file,
-            { fileName: safeName, mimeType: file.type || 'application/octet-stream', originalSize: file.size },
-            password,
-            writable.getWriter() as unknown as WritableStreamDefaultWriter<Uint8Array>,
-            { onProgress: setProgress }
-          );
-          setMessage(`已流式生成端到端加密包：${safeName}.lxvault（全程本地离线零落盘）`);
-        } else {
+          try {
+            const handle = await window.showSaveFilePicker({ suggestedName: `${safeName}.lxvault` });
+            const writable = await handle.createWritable();
+            await encryptVaultStream(
+              file,
+              { fileName: safeName, mimeType: file.type || 'application/octet-stream', originalSize: file.size },
+              password,
+              writable.getWriter() as unknown as WritableStreamDefaultWriter<Uint8Array>,
+              { onProgress: setProgress }
+            );
+            usedStream = true;
+            setMessage(`已流式生成端到端加密包：${safeName}.lxvault（全程本地离线零落盘）`);
+          } catch (streamErr) {
+            if (streamErr instanceof DOMException && streamErr.name === 'AbortError') {
+              return;
+            }
+            if (!(streamErr instanceof DOMException && (streamErr.name === 'SecurityError' || streamErr.name === 'NotAllowedError'))) {
+              throw streamErr;
+            }
+          }
+        }
+        if (!usedStream) {
           const raw = new Uint8Array(await file.arrayBuffer());
           const out = await encryptVaultBytes(
             raw,
@@ -96,9 +124,7 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
             password,
             { onProgress: setProgress }
           );
-          const copy = new Uint8Array(out.byteLength);
-          copy.set(out);
-          triggerDownload(new Blob([copy.buffer], { type: 'application/octet-stream' }), `${safeName}.lxvault`);
+          triggerDownload(new Blob([out as BlobPart], { type: 'application/octet-stream' }), `${safeName}.lxvault`);
           setMessage(`已生成端到端加密包：${safeName}.lxvault（全程本地离线完成）`);
         }
       }
@@ -115,7 +141,7 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
       aria-labelledby="vault-drawer-title"
       onCancel={(e) => {
         e.preventDefault();
-        onClose();
+        if (!busy) onClose();
       }}
     >
       <div className="modal-header">
@@ -185,12 +211,12 @@ export function VaultDrawer({ open, onClose }: VaultDrawerProps) {
             <div className="progress-fill" style={{ width: `${Math.round(progress * 100)}%` }} />
           </div>
         )}
-        {message && <div className="badge badge-success" style={{ padding: '8px 12px' }}>{message}</div>}
-        {error && <div className="badge badge-danger" style={{ padding: '8px 12px' }}>{error}</div>}
+        {message && <div className="notice-banner notice-success">{message}</div>}
+        {error && <div className="notice-banner notice-danger">{error}</div>}
       </div>
 
       <div className="modal-footer">
-        <button type="button" className="btn btn-secondary" onClick={onClose}>
+        <button type="button" className="btn btn-secondary" disabled={busy} onClick={onClose}>
           关闭
         </button>
         <button type="button" className="btn btn-primary" disabled={busy} onClick={handleRun}>
@@ -209,5 +235,5 @@ function triggerDownload(blob: Blob, filename: string) {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  window.setTimeout(() => URL.revokeObjectURL(url), 120_000);
 }

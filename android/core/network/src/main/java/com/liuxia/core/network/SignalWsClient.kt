@@ -8,6 +8,7 @@ import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 interface SignalListener {
     fun onMessage(json: JSONObject)
@@ -17,21 +18,31 @@ interface SignalListener {
 
 class SignalWsClient {
     private val client = sharedSignalClient
+    private val generation = AtomicLong(0L)
 
     @Volatile
     private var socket: WebSocket? = null
 
     fun connect(origin: String, deviceName: String, clientId: String = "", listener: SignalListener) {
         disconnect()
-        val wsOrigin = origin.replaceFirst(Regex("^http", RegexOption.IGNORE_CASE), "ws").trimEnd('/')
-        val cidPart = if (clientId.isNotBlank()) "&clientId=${URLEncoder.encode(clientId, "UTF-8")}" else ""
-        val url = "$wsOrigin/api/v1/ws/signal?name=${URLEncoder.encode(deviceName, "UTF-8")}&deviceType=android$cidPart"
-        val req = Request.Builder().url(url).build()
-        socket = client.newWebSocket(
+        val myGen = generation.incrementAndGet()
+        val req = runCatching {
+            val wsOrigin = origin.replaceFirst(Regex("^http", RegexOption.IGNORE_CASE), "ws").trimEnd('/')
+            val cidPart = if (clientId.isNotBlank()) "&clientId=${URLEncoder.encode(clientId, "UTF-8")}" else ""
+            val url = "$wsOrigin/api/v1/ws/signal?name=${URLEncoder.encode(deviceName, "UTF-8")}&deviceType=android$cidPart"
+            Request.Builder().url(url).build()
+        }.getOrElse { err ->
+            runCatching { listener.onFailure(err.message ?: "信令地址格式无效") }
+            return
+        }
+
+        val ws = client.newWebSocket(
             req,
             object : WebSocketListener() {
+                private fun isCurrent(): Boolean = generation.get() == myGen
+
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (webSocket !== socket) return
+                    if (!isCurrent()) return
                     runCatching {
                         val json = JSONObject(text)
                         listener.onMessage(json)
@@ -39,28 +50,34 @@ class SignalWsClient {
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    if (webSocket !== socket) return
+                    if (!isCurrent()) return
                     webSocket.close(code, reason)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    if (webSocket !== socket) return
+                    if (!isCurrent()) return
                     socket = null
                     runCatching { listener.onClosed(reason) }
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (webSocket !== socket) return
+                    if (!isCurrent()) return
                     socket = null
                     runCatching { listener.onFailure(t.message ?: "信令连接失败") }
                 }
             }
         )
+        if (generation.get() == myGen) {
+            socket = ws
+        } else {
+            ws.close(1000, "superseded")
+        }
     }
 
     fun send(json: JSONObject): Boolean = socket?.send(json.toString()) == true
 
     fun disconnect() {
+        generation.incrementAndGet()
         val old = socket
         socket = null
         old?.close(1000, "client_close")

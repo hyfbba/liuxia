@@ -55,9 +55,14 @@ func NewService(db *store.DB, baseDir string) *Service {
 }
 
 func (s *Service) Create(ctx context.Context, in CreateInput, fileReader io.Reader) (Release, error) {
-	if strings.TrimSpace(in.VersionName) == "" || in.VersionCode <= 0 {
+	versionName := strings.TrimSpace(in.VersionName)
+	if versionName == "" || in.VersionCode <= 0 {
 		return Release{}, errors.New("版本号与版本编码必填且大于 0")
 	}
+	if !safeTokenRegexp.MatchString(versionName) {
+		return Release{}, errors.New("版本号仅允许字母、数字、点、横线与下划线")
+	}
+	in.VersionName = versionName
 	abi := NormalizeABI(in.ABI)
 	channel := strings.TrimSpace(in.Channel)
 	if channel == "" {
@@ -118,7 +123,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput, fileReader io.Read
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	res, err := s.db.SQL().ExecContext(
+	_, err = s.db.SQL().ExecContext(
 		ctx,
 		`INSERT INTO app_releases (
 			version_name, version_code, abi, channel, file_path, file_size, sha256,
@@ -140,15 +145,16 @@ func (s *Service) Create(ctx context.Context, in CreateInput, fileReader io.Read
 		in.Changelog, in.MinOSSDK, boolToInt(in.ForceUpdate), in.RolloutPercent, string(modelsJSON), status, now,
 	)
 	if err != nil {
+		_ = os.Remove(destPath)
 		return Release{}, err
 	}
-	id, _ := res.LastInsertId()
-	if id == 0 {
-		_ = s.db.SQL().QueryRowContext(
-			ctx,
-			`SELECT id FROM app_releases WHERE version_code=? AND abi=? AND channel=?;`,
-			in.VersionCode, abi, channel,
-		).Scan(&id)
+	var id int64
+	if err := s.db.SQL().QueryRowContext(
+		ctx,
+		`SELECT id FROM app_releases WHERE version_code=? AND abi=? AND channel=?;`,
+		in.VersionCode, abi, channel,
+	).Scan(&id); err != nil {
+		return Release{}, err
 	}
 	return s.GetByID(ctx, id)
 }
@@ -207,23 +213,37 @@ func (s *Service) LatestPublic(ctx context.Context, abi string) (Release, error)
 		return Release{}, err
 	}
 	wantABI := NormalizeABI(abi)
-	for _, r := range all {
-		if r.Channel == "stable" && r.ABI == wantABI && r.RolloutPercent > 0 {
-			r.DownloadURL = "/dl/latest?abi=" + r.ABI
-			return r, nil
+	pickBest := func(minRollout int) (Release, bool) {
+		var best *Release
+		bestRank := -1
+		for i := range all {
+			r := all[i]
+			if r.Channel != "stable" || r.RolloutPercent < minRollout {
+				continue
+			}
+			rank := 0
+			if r.ABI == wantABI {
+				rank = 2
+			} else if r.ABI == "universal" {
+				rank = 1
+			}
+			if best == nil || r.VersionCode > best.VersionCode || (r.VersionCode == best.VersionCode && rank > bestRank) {
+				cp := r
+				best = &cp
+				bestRank = rank
+			}
 		}
+		if best == nil {
+			return Release{}, false
+		}
+		best.DownloadURL = "/dl/latest?abi=" + best.ABI
+		return *best, true
 	}
-	for _, r := range all {
-		if r.Channel == "stable" && r.ABI == "universal" && r.RolloutPercent > 0 {
-			r.DownloadURL = "/dl/latest?abi=universal"
-			return r, nil
-		}
+	if r, ok := pickBest(100); ok {
+		return r, nil
 	}
-	for _, r := range all {
-		if r.Channel == "stable" && r.RolloutPercent > 0 {
-			r.DownloadURL = "/dl/latest?abi=" + r.ABI
-			return r, nil
-		}
+	if r, ok := pickBest(1); ok {
+		return r, nil
 	}
 	return Release{}, ErrNotFound
 }

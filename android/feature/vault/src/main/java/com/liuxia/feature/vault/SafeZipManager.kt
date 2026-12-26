@@ -54,9 +54,14 @@ object SafeZipManager {
         val buffered = BufferedInputStream(zipInput, 64 * 1024)
         buffered.mark(4)
         val header = ByteArray(4)
-        val readHead = buffered.read(header)
+        var readHead = 0
+        while (readHead < 4) {
+            val n = buffered.read(header, readHead, 4 - readHead)
+            if (n <= 0) break
+            readHead += n
+        }
         require(
-            readHead >= 4 &&
+            readHead == 4 &&
                 header[0] == 0x50.toByte() &&
                 header[1] == 0x4B.toByte() &&
                 (header[2] == 0x03.toByte() || header[2] == 0x05.toByte() || header[2] == 0x07.toByte())
@@ -83,7 +88,11 @@ object SafeZipManager {
                     if (entryCount > maxEntries) {
                         throw SecurityException("压缩包条目数量超出安全上限")
                     }
-                    val dest = File(canonicalRoot, entry.name).canonicalFile
+                    val normalizedEntryName = entry.name.replace('\\', '/')
+                    if (normalizedEntryName.contains("..") && normalizedEntryName.split('/').any { it == ".." }) {
+                        throw SecurityException("检测到非法路径穿越条目（Zip Slip）：${entry.name}")
+                    }
+                    val dest = File(canonicalRoot, normalizedEntryName).canonicalFile
                     if (entry.isDirectory) {
                         if (dest.path != canonicalRoot.path && !dest.path.startsWith(canonicalPrefix)) {
                             throw SecurityException("检测到非法路径穿越条目（Zip Slip）：${entry.name}")

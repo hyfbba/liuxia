@@ -2,6 +2,8 @@ package relay
 
 import (
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,9 +14,10 @@ import (
 )
 
 const (
-	// Strictly <= 2 MB bounded memory buffer per direction: 28 * 68KB = 1.904 MB max.
+	// Strictly bounded memory buffer per direction: max 28 frames (~1.9 MB for 64 KB binary chunks),
+	// while allowing encrypted FILE_OFFER JSON control frames up to 512 KB.
 	channelFrameCapacity = 28
-	maxRelayFrameBytes   = 68 * 1024
+	maxRelayFrameBytes   = 512 * 1024
 	pairWaitTimeout      = 30 * time.Second
 )
 
@@ -22,14 +25,30 @@ type SessionValidator interface {
 	ValidateSession(sessionID, token string) bool
 }
 
+type ActiveRelaySnapshot struct {
+	SessionID      string `json:"sessionId"`
+	DurationSec    int64  `json:"durationSec"`
+	ForwardedBytes int64  `json:"forwardedBytes"`
+}
+
 type RelayStats struct {
-	ActiveSessions        int   `json:"activeSessions"`
-	TotalForwardedBytes   int64 `json:"totalForwardedBytes"`
-	CurrentBytesPerSec    int64 `json:"currentBytesPerSec"`
-	StoredUserBytes       int64 `json:"storedUserBytes"` // Structurally guaranteed 0
-	MaxConcurrentSessions int   `json:"maxConcurrentSessions"`
-	MaxBytesPerSec        int64 `json:"maxBytesPerSec"`
-	IdleTimeoutSec        int   `json:"idleTimeoutSec"`
+	RelayEnabled          bool                  `json:"relayEnabled"`
+	ActiveSessions        int                   `json:"activeSessions"`
+	TotalForwardedBytes   int64                 `json:"totalForwardedBytes"`
+	CurrentBytesPerSec    int64                 `json:"currentBytesPerSec"`
+	StoredUserBytes       int64                 `json:"storedUserBytes"` // Structurally guaranteed 0
+	MaxConcurrentSessions int                   `json:"maxConcurrentSessions"`
+	MaxBytesPerSec        int64                 `json:"maxBytesPerSec"`
+	GlobalMaxBytesPerSec  int64                 `json:"globalMaxBytesPerSec"`
+	IdleTimeoutSec        int                   `json:"idleTimeoutSec"`
+	Sessions              []ActiveRelaySnapshot `json:"sessions"`
+}
+
+type activeRelayPipe struct {
+	sessionID string
+	startedAt time.Time
+	bytes     atomic.Int64
+	stop      func()
 }
 
 type wsFrame struct {
@@ -49,21 +68,25 @@ type Broker struct {
 	settingsMu sync.RWMutex
 	settings   store.RelaySettings
 
-	mu      sync.Mutex
-	waiting map[string]*waitingSlot
+	mu            sync.Mutex
+	waiting       map[string]*waitingSlot
+	activeByID    map[string]*activeRelayPipe
+	globalLimiter *byteLimiter
 
-	activeSessions  atomic.Int64
-	totalBytes      atomic.Int64
-	windowMu        sync.Mutex
-	windowBytes     int64
-	windowStart     time.Time
-	lastRatePerSec  int64
+	activeSessions atomic.Int64
+	totalBytes     atomic.Int64
+	windowMu       sync.Mutex
+	windowBytes    int64
+	windowStart    time.Time
+	lastRatePerSec int64
 }
 
 func NewBroker(db *store.DB, validator SessionValidator) *Broker {
 	settings := store.RelaySettings{
+		RelayEnabled:          true,
 		MaxConcurrentSessions: 64,
 		MaxBytesPerSec:        8 * 1024 * 1024,
+		GlobalMaxBytesPerSec:  16 * 1024 * 1024,
 		IdleTimeoutSec:        60,
 	}
 	if db != nil {
@@ -77,12 +100,22 @@ func NewBroker(db *store.DB, validator SessionValidator) *Broker {
 			ReadBufferSize:  64 * 1024,
 			WriteBufferSize: 64 * 1024,
 			CheckOrigin: func(r *http.Request) bool {
-				return true
+				origin := strings.TrimSpace(r.Header.Get("Origin"))
+				if origin == "" {
+					return true
+				}
+				u, err := url.Parse(origin)
+				if err != nil || u.Host == "" {
+					return false
+				}
+				return strings.EqualFold(u.Host, r.Host)
 			},
 		},
-		settings:    settings,
-		waiting:     make(map[string]*waitingSlot),
-		windowStart: time.Now(),
+		settings:      settings,
+		waiting:       make(map[string]*waitingSlot),
+		activeByID:    make(map[string]*activeRelayPipe),
+		globalLimiter: newByteLimiter(settings.GlobalMaxBytesPerSec),
+		windowStart:   time.Now(),
 	}
 }
 
@@ -90,6 +123,44 @@ func (b *Broker) ReloadSettings(s store.RelaySettings) {
 	b.settingsMu.Lock()
 	b.settings = s
 	b.settingsMu.Unlock()
+	if b.globalLimiter != nil && s.GlobalMaxBytesPerSec > 0 {
+		b.globalLimiter.setRate(s.GlobalMaxBytesPerSec)
+	}
+	// If operator turned off server relay master kill-switch, immediately sever active pipes!
+	if !s.RelayEnabled || s.MaxConcurrentSessions <= 0 {
+		b.DisconnectAll()
+	}
+}
+
+func (b *Broker) DisconnectSession(sessionID string) bool {
+	b.mu.Lock()
+	pipe := b.activeByID[sessionID]
+	b.mu.Unlock()
+	if pipe == nil {
+		return false
+	}
+	pipe.stop()
+	return true
+}
+
+func (b *Broker) DisconnectAll() {
+	b.mu.Lock()
+	pipes := make([]*activeRelayPipe, 0, len(b.activeByID))
+	for _, p := range b.activeByID {
+		pipes = append(pipes, p)
+	}
+	waiting := make([]*waitingSlot, 0, len(b.waiting))
+	for id, w := range b.waiting {
+		waiting = append(waiting, w)
+		delete(b.waiting, id)
+	}
+	b.mu.Unlock()
+	for _, p := range pipes {
+		p.stop()
+	}
+	for _, w := range waiting {
+		_ = w.conn.Close()
+	}
 }
 
 func (b *Broker) getSettings() store.RelaySettings {
@@ -106,11 +177,20 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Atomically check capacity (active + waiting) before upgrading unless joining an existing waiting slot.
+	// Atomically check relay kill-switch, duplicate active pipe, and capacity before upgrading.
 	cfg := b.getSettings()
+	if !cfg.RelayEnabled || cfg.MaxConcurrentSessions <= 0 {
+		http.Error(w, `{"error":"服务器管理员已关闭跨网流量转发，当前仅支持局域网点对点直连"}`, http.StatusForbidden)
+		return
+	}
 	b.mu.Lock()
+	if _, alreadyActive := b.activeByID[sessionID]; alreadyActive {
+		b.mu.Unlock()
+		http.Error(w, `{"error":"该会话已有活跃的转发通道，禁止重复建立"}`, http.StatusConflict)
+		return
+	}
 	_, joiningExisting := b.waiting[sessionID]
-	if !joiningExisting && int(b.activeSessions.Load())+len(b.waiting) >= cfg.MaxConcurrentSessions {
+	if !joiningExisting && len(b.activeByID)+len(b.waiting) >= cfg.MaxConcurrentSessions {
 		b.mu.Unlock()
 		http.Error(w, `{"error":"当前流式转发并发已达上限，请稍后重试"}`, http.StatusServiceUnavailable)
 		return
@@ -124,6 +204,19 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(maxRelayFrameBytes)
 
 	b.mu.Lock()
+	cfg = b.getSettings()
+	if !cfg.RelayEnabled || cfg.MaxConcurrentSessions <= 0 {
+		b.mu.Unlock()
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "relay_disabled"), time.Now().Add(time.Second))
+		_ = conn.Close()
+		return
+	}
+	if _, alreadyActive := b.activeByID[sessionID]; alreadyActive {
+		b.mu.Unlock()
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "duplicate_session"), time.Now().Add(time.Second))
+		_ = conn.Close()
+		return
+	}
 	slot, exists := b.waiting[sessionID]
 	if exists {
 		delete(b.waiting, sessionID)
@@ -133,8 +226,7 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg = b.getSettings()
-	if int(b.activeSessions.Load())+len(b.waiting) >= cfg.MaxConcurrentSessions {
+	if len(b.activeByID)+len(b.waiting) >= cfg.MaxConcurrentSessions {
 		b.mu.Unlock()
 		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "busy"), time.Now().Add(time.Second))
 		_ = conn.Close()
@@ -217,7 +309,7 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 	connBRef.Store(peerB)
 	touch()
-	b.pipeFullDuplex(conn, peerB, chAB, aExited, done, stop, &lastActivity, readLoop)
+	b.pipeFullDuplex(sessionID, conn, peerB, chAB, aExited, done, stop, &lastActivity, readLoop)
 }
 
 func (b *Broker) cleanupWaiting(sessionID string, slot *waitingSlot, conn *websocket.Conn) {
@@ -235,6 +327,7 @@ func (b *Broker) cleanupWaiting(sessionID string, slot *waitingSlot, conn *webso
 }
 
 func (b *Broker) pipeFullDuplex(
+	sessionID string,
 	connA, connB *websocket.Conn,
 	chAB <-chan wsFrame,
 	aExited <-chan struct{},
@@ -243,11 +336,24 @@ func (b *Broker) pipeFullDuplex(
 	lastActivity *atomic.Int64,
 	readLoop func(src *websocket.Conn, dstCh chan<- wsFrame),
 ) {
-	b.activeSessions.Add(1)
+	pipeRec := &activeRelayPipe{
+		sessionID: sessionID,
+		startedAt: time.Now(),
+		stop:      stop,
+	}
+	b.mu.Lock()
+	b.activeByID[sessionID] = pipeRec
+	b.activeSessions.Store(int64(len(b.activeByID)))
+	b.mu.Unlock()
 	defer func() {
 		stop()
 		<-aExited
-		b.activeSessions.Add(-1)
+		b.mu.Lock()
+		if b.activeByID[sessionID] == pipeRec {
+			delete(b.activeByID, sessionID)
+		}
+		b.activeSessions.Store(int64(len(b.activeByID)))
+		b.mu.Unlock()
 	}()
 
 	cfg := b.getSettings()
@@ -262,9 +368,19 @@ func (b *Broker) pipeFullDuplex(
 	writeLoop := func(srcCh <-chan wsFrame, dst *websocket.Conn, lim *byteLimiter) {
 		for frame := range srcCh {
 			curCfg := b.getSettings()
+			if !curCfg.RelayEnabled || curCfg.MaxConcurrentSessions <= 0 {
+				stop()
+				return
+			}
 			lim.setRate(curCfg.MaxBytesPerSec)
 			if !lim.wait(len(frame.data), done) {
 				return
+			}
+			if b.globalLimiter != nil && curCfg.GlobalMaxBytesPerSec > 0 {
+				b.globalLimiter.setRate(curCfg.GlobalMaxBytesPerSec)
+				if !b.globalLimiter.wait(len(frame.data), done) {
+					return
+				}
 			}
 			writeTimeout := time.Duration(curCfg.IdleTimeoutSec) * time.Second
 			if writeTimeout < 5*time.Second {
@@ -276,7 +392,9 @@ func (b *Broker) pipeFullDuplex(
 				return
 			}
 			touch()
-			b.recordBytes(int64(len(frame.data)))
+			n := int64(len(frame.data))
+			pipeRec.bytes.Add(n)
+			b.recordBytes(n)
 		}
 		_ = dst.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(2*time.Second))
 		stop()
@@ -331,6 +449,7 @@ func (b *Broker) Stats() RelayStats {
 	rate := b.lastRatePerSec
 	if time.Since(b.windowStart) > 3*time.Second {
 		rate = 0
+		b.windowBytes = 0
 	} else if b.windowBytes > 0 && rate == 0 {
 		elapsed := time.Since(b.windowStart).Seconds()
 		if elapsed > 0.05 {
@@ -339,13 +458,32 @@ func (b *Broker) Stats() RelayStats {
 	}
 	b.windowMu.Unlock()
 
+	b.mu.Lock()
+	now := time.Now()
+	sessions := make([]ActiveRelaySnapshot, 0, len(b.activeByID))
+	for _, p := range b.activeByID {
+		dur := int64(now.Sub(p.startedAt).Seconds())
+		if dur < 0 {
+			dur = 0
+		}
+		sessions = append(sessions, ActiveRelaySnapshot{
+			SessionID:      p.sessionID,
+			DurationSec:    dur,
+			ForwardedBytes: p.bytes.Load(),
+		})
+	}
+	b.mu.Unlock()
+
 	return RelayStats{
-		ActiveSessions:        int(b.activeSessions.Load()),
+		RelayEnabled:          cfg.RelayEnabled,
+		ActiveSessions:        len(sessions),
 		TotalForwardedBytes:   b.totalBytes.Load(),
 		CurrentBytesPerSec:    rate,
 		StoredUserBytes:       0,
 		MaxConcurrentSessions: cfg.MaxConcurrentSessions,
 		MaxBytesPerSec:        cfg.MaxBytesPerSec,
+		GlobalMaxBytesPerSec:  cfg.GlobalMaxBytesPerSec,
 		IdleTimeoutSec:        cfg.IdleTimeoutSec,
+		Sessions:              sessions,
 	}
 }

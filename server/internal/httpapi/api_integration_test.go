@@ -374,4 +374,58 @@ func TestSecurityAndRolloutEdgeCases(t *testing.T) {
 	if matched.Config["extraFlag"] != true {
 		t.Fatalf("expected non-conflicting fallback key to still merge, got %+v", matched.Config)
 	}
+
+	// 4. Re-uploading an existing release (ON CONFLICT DO UPDATE) must return the exact updated release ID & SHA256
+	firstRel, err := relSvc.Create(ctx, release.CreateInput{
+		VersionName:    "1.2.5",
+		VersionCode:    107,
+		ABI:            "arm64-v8a",
+		Channel:        "stable",
+		RolloutPercent: 100,
+		Status:         "published",
+	}, bytes.NewReader([]byte("apk-v1")))
+	if err != nil {
+		t.Fatalf("first create: %v", err)
+	}
+	updatedRel, err := relSvc.Create(ctx, release.CreateInput{
+		VersionName:    "1.2.5",
+		VersionCode:    107,
+		ABI:            "arm64-v8a",
+		Channel:        "stable",
+		RolloutPercent: 100,
+		Status:         "published",
+	}, bytes.NewReader([]byte("apk-v2-updated")))
+	if err != nil || updatedRel.ID != firstRel.ID || updatedRel.SHA256 == firstRel.SHA256 {
+		t.Fatalf("expected overwrite to preserve ID %d and update SHA, got %+v err=%v", firstRel.ID, updatedRel, err)
+	}
+
+	// 5. Updating a resource pack to a new version must delete the old orphan file on disk
+	p1, err := resSvc.Upsert(ctx, resources.UpsertInput{
+		PackKey: "ocr-en", Name: "English OCR", Category: "ocr", Version: "1.0.0", Enabled: true,
+	}, bytes.NewReader([]byte("old-pack")), "eng.traineddata")
+	if err != nil {
+		t.Fatalf("upsert p1: %v", err)
+	}
+	oldPath := resSvc.FileAbsPath(p1)
+	p2, err := resSvc.Upsert(ctx, resources.UpsertInput{
+		PackKey: "ocr-en", Name: "English OCR", Category: "ocr", Version: "2.0.0", Enabled: true,
+	}, bytes.NewReader([]byte("new-pack")), "eng.traineddata")
+	if err != nil {
+		t.Fatalf("upsert p2: %v", err)
+	}
+	if oldPath == resSvc.FileAbsPath(p2) {
+		t.Fatalf("expected different path for v2")
+	}
+	if _, err := filepath.Glob(oldPath); err == nil {
+		matches, _ := filepath.Glob(oldPath)
+		if len(matches) != 0 {
+			t.Fatalf("expected old resource file %s to be deleted on version upgrade", oldPath)
+		}
+	}
+
+	// 6. Telemetry parser must NOT misclassify "room"/"zoom" as OOM
+	roomDiag := telemetry.AnalyzeDiagnostic("db", "SQLiteException", "at androidx.room.RoomDatabase.query(RoomDatabase.kt:42)", "zoom ui")
+	if roomDiag.Category == "内存溢出 OOM" {
+		t.Fatalf("false-positive OOM classification on androidx.room/zoom: %+v", roomDiag)
+	}
 }

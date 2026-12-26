@@ -160,6 +160,7 @@ fun ProfileScreen(
 
     var showShareDialog by remember { mutableStateOf(false) }
     var showUploadDialog by remember { mutableStateOf(false) }
+    var confirmDeleteSourceDialog by remember { mutableStateOf(false) }
     var expandedGuideId by remember { mutableStateOf<String?>("guide_transfer") }
     var feedbackBanner by remember { mutableStateOf<String?>(null) }
 
@@ -334,10 +335,12 @@ fun ProfileScreen(
                         icon = Icons.Rounded.CloudUpload,
                         onDarkSurface = true,
                         onClick = {
-                            lastCrashLog = CrashLogStore.readLastCrash(context)
                             uploadResult = null
                             uploadError = null
                             showUploadDialog = true
+                            scope.launch {
+                                lastCrashLog = withContext(Dispatchers.IO) { CrashLogStore.readLastCrash(context) }
+                            }
                         },
                         modifier = Modifier.weight(1f)
                     )
@@ -575,10 +578,12 @@ fun ProfileScreen(
                     text = "一键上传诊断日志并智能解析",
                     icon = Icons.Rounded.CloudUpload,
                     onClick = {
-                        lastCrashLog = CrashLogStore.readLastCrash(context)
                         uploadResult = null
                         uploadError = null
                         showUploadDialog = true
+                        scope.launch {
+                            lastCrashLog = withContext(Dispatchers.IO) { CrashLogStore.readLastCrash(context) }
+                        }
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -752,7 +757,10 @@ fun ProfileScreen(
                     title = "发送后删除本地原文件",
                     subtitle = "默认关闭，仅对方完整性校验通过后才删除",
                     checked = deleteSourceAfterSend,
-                    onCheckedChange = onToggleDeleteSourceAfterSend
+                    onCheckedChange = { want ->
+                        if (want) confirmDeleteSourceDialog = true
+                        else onToggleDeleteSourceAfterSend(false)
+                    }
                 )
 
                 LiuxiaTextField(
@@ -766,13 +774,20 @@ fun ProfileScreen(
                     icon = Icons.Rounded.CloudSync,
                     onClick = {
                         runCatching {
-                            if (customTransferServer.isNotBlank()) {
+                            val normalized = if (customTransferServer.isNotBlank()) {
                                 endpointStore.trustBoundary.resolveTransferOrigin(customTransferServer)
+                            } else {
+                                ""
                             }
-                            endpointStore.setCustomTransferOrigin(customTransferServer)
+                            endpointStore.setCustomTransferOrigin(normalized.ifBlank { null })
+                            customTransferServer = normalized
                             onTransferServerSaved()
                             serverTipIsError = false
-                            serverTip = "传输服务器已更新并重新连接（官方更新源保持独立锁定）"
+                            serverTip = if (normalized.isNotBlank()) {
+                                "已保存传输服务器 $normalized 并重新连接（官方更新源保持独立锁定）"
+                            } else {
+                                "已恢复官方默认传输服务器并重新连接"
+                            }
                         }.onFailure { err ->
                             serverTipIsError = true
                             serverTip = err.message ?: "地址格式无效"
@@ -999,6 +1014,28 @@ fun ProfileScreen(
             offlineLanUrl = offlineLanUrl,
             cacheGovernance = cacheGovernance,
             onDismiss = { showShareDialog = false }
+        )
+    }
+
+    if (confirmDeleteSourceDialog) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteSourceDialog = false },
+            shape = LiuxiaCardDefaults.CardShape,
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = { Text("确认开启发送后删除原文件？") },
+            text = { Text("开启后，每当文件发送完成并通过对方完整性校验，系统将请求删除手机本地原文件（已装应用安装包除外）。") },
+            dismissButton = {
+                LiuxiaOutlineButton(text = "保持关闭", onClick = { confirmDeleteSourceDialog = false })
+            },
+            confirmButton = {
+                LiuxiaPrimaryButton(
+                    text = "确认开启",
+                    onClick = {
+                        confirmDeleteSourceDialog = false
+                        onToggleDeleteSourceAfterSend(true)
+                    }
+                )
+            }
         )
     }
 

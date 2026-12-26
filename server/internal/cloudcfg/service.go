@@ -29,6 +29,8 @@ type MatchResult struct {
 	Config       map[string]any `json:"config"`
 }
 
+var ErrNotFound = errors.New("云控规则不存在")
+
 type Service struct {
 	db *store.DB
 }
@@ -37,15 +39,20 @@ func NewService(db *store.DB) *Service {
 	return &Service{db: db}
 }
 
-func (s *Service) Create(ctx context.Context, r Rule) (Rule, error) {
+func validateAndNormalizeRule(r *Rule) error {
 	if strings.TrimSpace(r.RuleName) == "" {
-		return Rule{}, errors.New("规则名称不能为空")
+		return errors.New("规则名称不能为空")
 	}
+	r.RuleName = strings.TrimSpace(r.RuleName)
 	if strings.TrimSpace(r.BrandPattern) == "" {
 		r.BrandPattern = "*"
+	} else {
+		r.BrandPattern = strings.TrimSpace(r.BrandPattern)
 	}
 	if strings.TrimSpace(r.ModelPattern) == "" {
 		r.ModelPattern = "*"
+	} else {
+		r.ModelPattern = strings.TrimSpace(r.ModelPattern)
 	}
 	if r.MinSDK <= 0 {
 		r.MinSDK = 21
@@ -53,15 +60,25 @@ func (s *Service) Create(ctx context.Context, r Rule) (Rule, error) {
 	if r.MaxSDK <= 0 {
 		r.MaxSDK = 99
 	}
+	if r.MinSDK > r.MaxSDK {
+		return errors.New("最小系统版本（minSdk）不能大于最大系统版本（maxSdk）")
+	}
 	if strings.TrimSpace(r.ConfigJSON) == "" {
 		r.ConfigJSON = "{}"
 	}
 	var check map[string]any
 	if err := json.Unmarshal([]byte(r.ConfigJSON), &check); err != nil {
-		return Rule{}, errors.New("配置 JSON 格式无效")
+		return errors.New("配置 JSON 格式无效")
 	}
 	if r.Priority <= 0 {
 		r.Priority = 100
+	}
+	return nil
+}
+
+func (s *Service) Create(ctx context.Context, r Rule) (Rule, error) {
+	if err := validateAndNormalizeRule(&r); err != nil {
+		return Rule{}, err
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	en := 0
@@ -72,7 +89,7 @@ func (s *Service) Create(ctx context.Context, r Rule) (Rule, error) {
 		ctx,
 		`INSERT INTO cloud_configs (rule_name, brand_pattern, model_pattern, min_sdk, max_sdk, config_json, priority, enabled, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`,
-		strings.TrimSpace(r.RuleName), strings.TrimSpace(r.BrandPattern), strings.TrimSpace(r.ModelPattern),
+		r.RuleName, r.BrandPattern, r.ModelPattern,
 		r.MinSDK, r.MaxSDK, r.ConfigJSON, r.Priority, en, now,
 	)
 	if err != nil {
@@ -111,25 +128,27 @@ func (s *Service) List(ctx context.Context) ([]Rule, error) {
 }
 
 func (s *Service) Update(ctx context.Context, id int64, r Rule) (Rule, error) {
-	var check map[string]any
-	if err := json.Unmarshal([]byte(r.ConfigJSON), &check); err != nil {
-		return Rule{}, errors.New("配置 JSON 格式无效")
+	if err := validateAndNormalizeRule(&r); err != nil {
+		return Rule{}, err
 	}
 	en := 0
 	if r.Enabled {
 		en = 1
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := s.db.SQL().ExecContext(
+	res, err := s.db.SQL().ExecContext(
 		ctx,
 		`UPDATE cloud_configs
 		 SET rule_name=?, brand_pattern=?, model_pattern=?, min_sdk=?, max_sdk=?, config_json=?, priority=?, enabled=?, updated_at=?
 		 WHERE id=?;`,
-		strings.TrimSpace(r.RuleName), strings.TrimSpace(r.BrandPattern), strings.TrimSpace(r.ModelPattern),
+		r.RuleName, r.BrandPattern, r.ModelPattern,
 		r.MinSDK, r.MaxSDK, r.ConfigJSON, r.Priority, en, now, id,
 	)
 	if err != nil {
 		return Rule{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Rule{}, ErrNotFound
 	}
 	r.ID = id
 	r.UpdatedAt = now
@@ -137,8 +156,14 @@ func (s *Service) Update(ctx context.Context, id int64, r Rule) (Rule, error) {
 }
 
 func (s *Service) Delete(ctx context.Context, id int64) error {
-	_, err := s.db.SQL().ExecContext(ctx, `DELETE FROM cloud_configs WHERE id = ?;`, id)
-	return err
+	res, err := s.db.SQL().ExecContext(ctx, `DELETE FROM cloud_configs WHERE id = ?;`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Service) Match(ctx context.Context, brand, model string, sdk int) (MatchResult, error) {
@@ -184,7 +209,9 @@ func wildcardMatch(pattern, value string) bool {
 	if pattern == "" || pattern == "*" {
 		return true
 	}
-	ok, err := path.Match(pattern, value)
+	normPat := strings.ReplaceAll(pattern, "/", "_")
+	normVal := strings.ReplaceAll(value, "/", "_")
+	ok, err := path.Match(normPat, normVal)
 	if err != nil {
 		return strings.Contains(value, strings.Trim(pattern, "*"))
 	}

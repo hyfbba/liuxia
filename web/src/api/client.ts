@@ -123,10 +123,18 @@ export interface AuditLogInfo {
 }
 
 export interface RelaySettingsInfo {
+  relayEnabled: boolean;
   maxConcurrentSessions: number;
   maxBytesPerSec: number;
+  globalMaxBytesPerSec?: number;
   idleTimeoutSec: number;
   updatedAt?: string;
+}
+
+export interface ActiveRelaySessionInfo {
+  sessionId: string;
+  durationSec: number;
+  forwardedBytes: number;
 }
 
 export interface LivePeerInfo {
@@ -209,13 +217,16 @@ export interface DashboardData {
   };
   livePeers: LivePeerInfo[];
   relay: {
+    relayEnabled?: boolean;
     activeSessions: number;
     totalForwardedBytes: number;
     currentBytesPerSec: number;
     storedUserBytes: number;
     maxConcurrentSessions: number;
     maxBytesPerSec: number;
+    globalMaxBytesPerSec?: number;
     idleTimeoutSec: number;
+    sessions?: ActiveRelaySessionInfo[];
   };
   totalDownloads: number;
   crashCount: number;
@@ -234,11 +245,34 @@ export interface DashboardData {
   serverTime: string;
 }
 
+type UnauthorizedHandler = () => void;
+const unauthorizedListeners = new Set<UnauthorizedHandler>();
+
+export function onAdminUnauthorized(fn: UnauthorizedHandler): () => void {
+  unauthorizedListeners.add(fn);
+  return () => {
+    unauthorizedListeners.delete(fn);
+  };
+}
+
+export function formatLocalTime(iso: string | undefined | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    return iso.replace('T', ' ').slice(0, 19);
+  }
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'include',
     ...init
   });
+  if (res.status === 401 && url.startsWith('/api/v1/admin/') && !url.endsWith('/login') && !url.endsWith('/me')) {
+    unauthorizedListeners.forEach((fn) => fn());
+  }
   if (!res.ok) {
     let msg = `请求失败（${res.status}）`;
     try {
@@ -252,6 +286,55 @@ async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export function uploadFormWithProgress<T>(
+  url: string,
+  form: FormData,
+  onProgress?: (info: { loaded: number; total: number; ratio: number; bytesPerSec: number }) => void
+): { promise: Promise<T>; abort: () => void } {
+  const xhr = new XMLHttpRequest();
+  const promise = new Promise<T>((resolve, reject) => {
+    const startMs = performance.now();
+    xhr.open('POST', url);
+    xhr.withCredentials = true;
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        const elapsedSec = Math.max(0.05, (performance.now() - startMs) / 1000);
+        onProgress({
+          loaded: ev.loaded,
+          total: ev.total,
+          ratio: ev.total > 0 ? Math.min(1, ev.loaded / ev.total) : 0,
+          bytesPerSec: Math.round(ev.loaded / elapsedSec)
+        });
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status === 401 && url.startsWith('/api/v1/admin/')) {
+        unauthorizedListeners.forEach((fn) => fn());
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as T);
+        } catch {
+          reject(new Error('服务器返回格式异常'));
+        }
+        return;
+      }
+      let msg = `上传失败（${xhr.status}）`;
+      try {
+        const body = JSON.parse(xhr.responseText);
+        if (body?.error) msg = body.error;
+      } catch {
+        // ignore
+      }
+      reject(new Error(msg));
+    };
+    xhr.onerror = () => reject(new Error('网络中断，上传失败'));
+    xhr.onabort = () => reject(new Error('已取消上传'));
+    xhr.send(form);
+  });
+  return { promise, abort: () => xhr.abort() };
+}
+
 export const api = {
   pingVisit: (path: string) =>
     fetch('/api/v1/public/ping', {
@@ -263,7 +346,14 @@ export const api = {
   getLatestRelease: (abi = 'arm64-v8a') =>
     requestJSON<ReleaseInfo>(`/api/v1/public/latest?abi=${encodeURIComponent(abi)}`),
   getPublicReleases: () => requestJSON<{ releases: ReleaseInfo[] }>('/api/v1/public/releases'),
-  getActiveAnnouncements: () => requestJSON<{ announcements: AnnouncementInfo[] }>('/api/v1/client/announcements'),
+  getActiveAnnouncements: (platform: 'web' | 'all' = 'web') =>
+    requestJSON<{ announcements: AnnouncementInfo[] }>(
+      `/api/v1/client/announcements${platform === 'web' ? '?platform=web' : ''}`
+    ),
+  testCloudConfig: (brand: string, model: string, sdk: number) =>
+    requestJSON<{ matchedRules: string[]; config: Record<string, unknown> }>(
+      `/api/v1/client/cloud-config?brand=${encodeURIComponent(brand)}&model=${encodeURIComponent(model)}&sdk=${sdk}`
+    ),
 
   adminMe: () => requestJSON<{ username: string }>('/api/v1/admin/me'),
   adminLogin: (username: string, password: string) =>
@@ -284,7 +374,14 @@ export const api = {
       body: JSON.stringify(body)
     }),
   adminDashboard: () => requestJSON<DashboardData>('/api/v1/admin/dashboard'),
-  adminAnalytics: (days = 14) => requestJSON<AnalyticsOverview>(`/api/v1/admin/analytics?days=${days}`),
+  adminAnalytics: (days = 14, province = '') =>
+    requestJSON<AnalyticsOverview>(
+      `/api/v1/admin/analytics?days=${days}${province ? `&province=${encodeURIComponent(province)}` : ''}`
+    ),
+  adminDisconnectRelaySession: (sessionId: string) =>
+    requestJSON<{ status: string }>(`/api/v1/admin/relay/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE'
+    }),
   adminDeleteVisit: (id: number) =>
     requestJSON<{ status: string }>(`/api/v1/admin/analytics/visits/${id}`, { method: 'DELETE' }),
   adminClearAnalytics: (body: {
@@ -335,6 +432,12 @@ export const api = {
   adminCreateCloudConfig: (rule: Omit<CloudConfigRule, 'id' | 'updatedAt'>) =>
     requestJSON<CloudConfigRule>('/api/v1/admin/cloud-configs', {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(rule)
+    }),
+  adminUpdateCloudConfig: (id: number, rule: Omit<CloudConfigRule, 'id' | 'updatedAt'>) =>
+    requestJSON<CloudConfigRule>(`/api/v1/admin/cloud-configs/${id}`, {
+      method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(rule)
     }),

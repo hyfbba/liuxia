@@ -79,9 +79,15 @@ export function ConfirmSaveModal({
               )}
             </div>
 
+            {offer.totalSize >= 150 * 1024 * 1024 && canPickDirectory && !saveLocationLabel.startsWith('自定义目录') && (
+              <div className="notice-banner notice-warning">
+                本次接收大文件（{formatBytes(offer.totalSize)}），强烈建议先点上方「更改位置」指定保存文件夹，开启硬盘流式直写（0 内存占用、彻底防截断）。
+              </div>
+            )}
+
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--ink-tertiary)' }}>
               <IconShield size={15} />
-              <span>接收完成后自动校验 SHA-256 完整性，且文件全程不落盘服务器</span>
+              <span>接收完成后自动校验体积与 SHA-256 完整性，且文件全程不落盘服务器</span>
             </div>
           </div>
 

@@ -2,6 +2,7 @@ package com.liuxia.app
 
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -67,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.liuxia.app.profile.AppUpdater
 import com.liuxia.app.profile.ProfileScreen
 import com.liuxia.core.common.CacheGovernance
@@ -110,6 +112,8 @@ fun LiuxiaAppShell(
     apiClient: LiuxiaApiClient,
     processingWorkDir: File,
     ocrRootDir: File,
+    externalIncomingUris: List<Uri> = emptyList(),
+    onConsumeExternalIncomingUris: () -> Unit = {},
     themeMode: String = "system",
     themePreset: String = "obsidian",
     customAccentArgb: Int = 0xFF1A5D47.toInt(),
@@ -126,18 +130,19 @@ fun LiuxiaAppShell(
     val scope = rememberCoroutineScope()
     val backdrop = rememberLiuxiaBackdrop()
     val transferState by coordinator.uiState.collectAsState()
+    val cacheRevision by cacheGovernance.cacheRevision.collectAsState()
 
     var startupUpdate by remember { mutableStateOf<ReleaseDto?>(null) }
     var startupUpdateProgress by remember { mutableStateOf<DownloadProgress?>(null) }
     var startupUpdateError by remember { mutableStateOf<String?>(null) }
     val startupUpdater = remember(context, cacheGovernance) { AppUpdater(context, apiClient, cacheGovernance) }
 
-    // Global live announcements pushed from Admin Console (auto-synced on startup, ON_RESUME, and foreground poll)
+    // Global live announcements pushed from Admin Console (auto-synced only while app is in foreground STARTED)
     var activeAnnouncements by remember { mutableStateOf<List<AnnouncementDto>>(emptyList()) }
     var popupAnnouncement by remember { mutableStateOf<AnnouncementDto?>(null) }
 
     suspend fun refreshAnnouncements() {
-        apiClient.fetchActiveAnnouncements().onSuccess { list ->
+        apiClient.fetchActiveAnnouncements(BuildConfig.VERSION_NAME).onSuccess { list ->
             val matched = list.filter { ann ->
                 ann.targetVersion.isBlank() ||
                     ann.targetVersion.equals(BuildConfig.VERSION_NAME, ignoreCase = true) ||
@@ -151,9 +156,10 @@ fun LiuxiaAppShell(
         }
     }
 
+    var lowPowerGlass by remember { mutableStateOf(endpointStore.isLowPowerGlassEnabled()) }
+
     LaunchedEffect(Unit) {
         coordinator.connectSignalingIfNeeded()
-        launch { refreshAnnouncements() }
         if (endpointStore.isAutoCheckUpdateEnabled()) {
             val primaryAbi = android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
             apiClient.checkUpdate(
@@ -167,21 +173,23 @@ fun LiuxiaAppShell(
                     startupUpdate = rel
                 }
             }
-        }
-        while (isActive) {
-            delay(45_000L)
-            refreshAnnouncements()
+            apiClient.fetchCloudConfig(android.os.Build.BRAND, android.os.Build.MODEL, android.os.Build.VERSION.SDK_INT)
+                .onSuccess { cfg ->
+                    if (cfg.lowPowerGlass && !lowPowerGlass) {
+                        lowPowerGlass = true
+                    }
+                }
         }
     }
 
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                scope.launch { refreshAnnouncements() }
+    // Lifecycle-aware foreground announcement polling (zero battery/network drain while backgrounded)
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                refreshAnnouncements()
+                delay(45_000L)
             }
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val tabs = remember {
@@ -200,7 +208,8 @@ fun LiuxiaAppShell(
     var pagerScrollJob by remember { mutableStateOf<Job?>(null) }
     var processingSubTab by rememberSaveable { mutableIntStateOf(0) } // 0 = 文档与水印, 1 = 视频工坊
     var pendingShareUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
-    var lowPowerGlass by remember { mutableStateOf(endpointStore.isLowPowerGlassEnabled()) }
+    var pendingWatermarkUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingEncryptUri by remember { mutableStateOf<Uri?>(null) }
     var showLiveQrScanner by remember { mutableStateOf(false) }
     var scannedNonTransferQr by remember { mutableStateOf<String?>(null) }
 
@@ -240,6 +249,8 @@ fun LiuxiaAppShell(
                         pagerState.animateScrollToPage(2, animationSpec = spring(dampingRatio = 1f, stiffness = 480f))
                     }
                 }
+            } else {
+                Toast.makeText(context, "未在选中图片中识别到有效二维码", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -331,7 +342,8 @@ fun LiuxiaAppShell(
                             onConsumePendingShares = { pendingShareUris = emptyList() },
                             onOpenQrScanner = { showLiveQrScanner = true },
                             contentPadding = contentPadding,
-                            announcements = activeAnnouncements
+                            announcements = activeAnnouncements,
+                            isActiveTab = pagerState.settledPage == 0
                         )
                         1 -> Column(modifier = Modifier.fillMaxSize()) {
                             Column(
@@ -375,7 +387,10 @@ fun LiuxiaAppShell(
                                         ocrRootDir = ocrRootDir,
                                         apiClient = apiClient,
                                         onSendToComputer = sendToComputer,
-                                        contentPadding = subPadding
+                                        contentPadding = subPadding,
+                                        cacheRevision = cacheRevision,
+                                        incomingWatermarkUri = pendingWatermarkUri,
+                                        onConsumeIncomingWatermarkUri = { pendingWatermarkUri = null }
                                     )
                                 } else {
                                     MediaStudioScreen(
@@ -391,6 +406,8 @@ fun LiuxiaAppShell(
                             workDir = processingWorkDir,
                             externalScannedQrText = scannedNonTransferQr,
                             onConsumeExternalScannedQr = { scannedNonTransferQr = null },
+                            incomingEncryptUri = pendingEncryptUri,
+                            onConsumeIncomingEncryptUri = { pendingEncryptUri = null },
                             onSendToComputer = sendToComputer,
                             onOpenLiveQrScanner = { showLiveQrScanner = true },
                             onTransferQrScanned = { rawQr ->
@@ -481,6 +498,63 @@ fun LiuxiaAppShell(
                     galleryQrLauncher.launch("image/*")
                 },
                 onDismiss = { showLiveQrScanner = false }
+            )
+        }
+
+        // System Share Sheet Quick Router Dialog (when user shares files from WeChat/QQ/Gallery into LiuXia)
+        if (externalIncomingUris.isNotEmpty()) {
+            val firstUri = externalIncomingUris.first()
+            val isSingleImage = externalIncomingUris.size == 1 &&
+                (context.contentResolver.getType(firstUri)?.startsWith("image/") == true)
+            AlertDialog(
+                onDismissRequest = onConsumeExternalIncomingUris,
+                shape = LiuxiaCardDefaults.CardShape,
+                containerColor = MaterialTheme.colorScheme.surface,
+                title = { Text("已收到系统分享（${externalIncomingUris.size} 项）") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "请选择要在流匣中执行的操作（全程本机处理，0 服务器落盘）：",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        LiuxiaPrimaryButton(
+                            text = "直接局域网传给电脑",
+                            onClick = {
+                                val uris = externalIncomingUris
+                                onConsumeExternalIncomingUris()
+                                sendToComputer(uris)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (isSingleImage) {
+                            com.liuxia.core.ui.LiuxiaOutlineButton(
+                                text = "加证件水印 / 去拍摄定位",
+                                onClick = {
+                                    pendingWatermarkUri = firstUri
+                                    onConsumeExternalIncomingUris()
+                                    processingSubTab = 0
+                                    switchToTab(1)
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        if (externalIncomingUris.size == 1) {
+                            com.liuxia.core.ui.LiuxiaOutlineButton(
+                                text = "离线加密成 .lxvault 加密包",
+                                onClick = {
+                                    pendingEncryptUri = firstUri
+                                    onConsumeExternalIncomingUris()
+                                    switchToTab(2)
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = onConsumeExternalIncomingUris) { Text("取消") }
+                }
             )
         }
 

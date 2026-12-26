@@ -73,6 +73,7 @@ object LxVaultCrypto {
         // Read-ahead 1 chunk so we know accurately whether current chunk is final (for AAD anti-truncation binding)
         var current = readChunk(input, chunkSize)
         var chunkIndex = 0
+        var totalEncryptedBytes = 0L
         if (current.isEmpty()) {
             val enc = aesGcmEncrypt(key, deriveChunkNonce(baseNonce, 1), makeChunkAad(0, true), ByteArray(0))
             dos.writeInt(enc.size)
@@ -81,6 +82,7 @@ object LxVaultCrypto {
             while (current.isNotEmpty()) {
                 val next = readChunk(input, chunkSize)
                 val isFinal = next.isEmpty()
+                totalEncryptedBytes += current.size
                 val enc = aesGcmEncrypt(
                     key,
                     deriveChunkNonce(baseNonce, chunkIndex + 1),
@@ -92,6 +94,9 @@ object LxVaultCrypto {
                 chunkIndex++
                 current = next
             }
+        }
+        if (meta.originalSize >= 0L && totalEncryptedBytes != meta.originalSize) {
+            throw IllegalStateException("读取源文件字节数（$totalEncryptedBytes）与预期大小（${meta.originalSize}）不一致，加密已中止")
         }
         // Explicit 4-byte end-of-stream marker
         dos.writeInt(0)

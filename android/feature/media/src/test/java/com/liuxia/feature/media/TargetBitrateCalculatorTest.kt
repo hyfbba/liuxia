@@ -74,4 +74,19 @@ class TargetBitrateCalculatorTest {
             compressed.size < pixels.size / 4
         )
     }
+
+    @Test
+    fun preventsInflatingAlreadySmallVideoWhenTargetExceedsSourceBytes() {
+        val sourceBytes = 5L * 1024L * 1024L
+        val planSmallTarget = TargetBitrateCalculator.compute(
+            durationMs = 30_000L,
+            targetBytes = 20L * 1024L * 1024L,
+            sourceBytes = sourceBytes
+        ).getOrThrow()
+        // Effective target is 90% of 5 MB = 4.5 MB over 30s ~= 1.13 Mbps (well below 20 MB's ~5 Mbps)
+        assertTrue(
+            "expected bitrate <= 1.3 Mbps to avoid inflating 5 MB source, got ${planSmallTarget.videoBitrateBps}",
+            planSmallTarget.videoBitrateBps <= 1_300_000
+        )
+    }
 }

@@ -56,13 +56,16 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -307,6 +310,7 @@ fun LiquidGlassBottomBar(
     val isDark = darkThemeOverride ?: LocalLiuxiaDarkTheme.current
     val palette = LocalLiuxiaPalette.current
     val density = LocalDensity.current
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val view = LocalView.current
     val touchSlop = LocalViewConfiguration.current.touchSlop
     val scope = rememberCoroutineScope()
@@ -370,6 +374,8 @@ fun LiquidGlassBottomBar(
             val target = selectedIndex.toFloat().coerceIn(0f, maxIdx)
             if (abs(physics.targetValue - target) > 0.002f) {
                 physics.animateToTab(target)
+            } else {
+                physics.release()
             }
         }
     }
@@ -448,11 +454,12 @@ fun LiquidGlassBottomBar(
                     .height(64.dp)
                     .fillMaxWidth()
                     .padding(4.dp)
-                    .pointerInput(tabCount, tabWidthPx, touchSlop) {
+                    .pointerInput(tabCount, tabWidthPx, touchSlop, isRtl) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             val downX = down.position.x
-                            val tappedIdx = (downX / tabWidthPx).toInt().coerceIn(0, tabCount - 1)
+                            val visualDownX = if (isRtl) (totalWidthPx - padPx * 2f) - downX else downX
+                            val tappedIdx = (visualDownX / tabWidthPx).toInt().coerceIn(0, tabCount - 1)
                             val grabbedActiveTab = tappedIdx == currentSelectedIndex
                             val dragStartVal = physics.value
                             var draggingNow = false
@@ -493,10 +500,12 @@ fun LiquidGlassBottomBar(
                                         lastTime = change.uptimeMillis
                                         accumDx = (accumDx + dx).coerceIn(-totalWidthPx, totalWidthPx)
 
+                                        val deltaVisual = if (isRtl) -(curX - dragOriginX) else (curX - dragOriginX)
+                                        val curVisualX = if (isRtl) (totalWidthPx - padPx * 2f) - curX else curX
                                         val continuous = if (grabbedActiveTab) {
-                                            (dragStartVal + (curX - dragOriginX) / tabWidthPx).fastCoerceIn(0f, maxIdx)
+                                            (dragStartVal + deltaVisual / tabWidthPx).fastCoerceIn(0f, maxIdx)
                                         } else {
-                                            val rawTarget = ((curX / tabWidthPx) - 0.5f).fastCoerceIn(0f, maxIdx)
+                                            val rawTarget = ((curVisualX / tabWidthPx) - 0.5f).fastCoerceIn(0f, maxIdx)
                                             lerp(physics.value, rawTarget, 0.45f)
                                         }
                                         // Direct synchronous UI-thread update (zero coroutine cancellation starvation at 240Hz+)
@@ -542,6 +551,13 @@ fun LiquidGlassBottomBar(
                         tab = tab,
                         tint = baseTabInk,
                         isSelected = idx == selectedIndex,
+                        onAccessibilityClick = {
+                            if (idx != currentSelectedIndex) {
+                                LiuxiaHaptics.tabTick(view, currentHapticsEnabled)
+                                physics.animateToTab(idx.toFloat())
+                                currentOnSelect(idx)
+                            }
+                        },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -596,7 +612,8 @@ fun LiquidGlassBottomBar(
                 modifier = Modifier
                     .padding(horizontal = 4.dp)
                     .graphicsLayer {
-                        translationX = physics.value * tabWidthPx + panelOffset
+                        val visualPos = if (isRtl) (maxIdx - physics.value) else physics.value
+                        translationX = visualPos * tabWidthPx + panelOffset
                     }
                     .drawBackdrop(
                         backdrop = combinedBackdrop,
@@ -646,6 +663,7 @@ private fun LiquidTabItem(
     tab: LiquidNavTab,
     tint: Color,
     isSelected: Boolean,
+    onAccessibilityClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val scaleProvider = LocalTabScale.current
@@ -660,6 +678,12 @@ private fun LiquidTabItem(
             .semantics {
                 role = Role.Tab
                 selected = isSelected
+                if (onAccessibilityClick != null) {
+                    onClick(label = tab.label) {
+                        onAccessibilityClick()
+                        true
+                    }
+                }
             },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
@@ -695,6 +719,7 @@ private fun CrispFallbackBottomBar(
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val view = LocalView.current
     val tabCount = tabs.size.coerceAtLeast(1)
     val maxIdx = (tabCount - 1).toFloat()

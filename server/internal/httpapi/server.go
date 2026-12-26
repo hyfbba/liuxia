@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/liuxia/server/internal/analytics"
@@ -65,8 +67,15 @@ func NewHandler(deps Deps) http.Handler {
 		})
 	})
 
+	pingLimiter := newSimpleIPRateLimiter(60, time.Minute)
+
 	// Lightweight visitor usage beacon (web/mobile)
 	mux.HandleFunc("POST /api/v1/public/ping", func(w http.ResponseWriter, r *http.Request) {
+		ip := extractClientIP(r, deps.Config.TrustProxy)
+		if !pingLimiter.allow(ip) {
+			writeError(w, http.StatusTooManyRequests, "请求过于频繁")
+			return
+		}
 		var body struct {
 			Path       string `json:"path"`
 			ClientType string `json:"clientType"`
@@ -74,7 +83,6 @@ func NewHandler(deps Deps) http.Handler {
 		}
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&body)
 		if deps.Analytics != nil {
-			ip := extractClientIP(r, deps.Config.TrustProxy)
 			deps.Analytics.RecordEvent(ip, r.UserAgent(), "web_visit", body.ClientType, body.AppVersion, body.Path, "")
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -88,7 +96,10 @@ func NewHandler(deps Deps) http.Handler {
 		})
 	}
 	if deps.Relay != nil {
-		mux.HandleFunc("GET /api/v1/ws/relay/{sessionId}", deps.Relay.ServeWS)
+		mux.HandleFunc("GET /api/v1/ws/relay/{sessionId}", func(w http.ResponseWriter, r *http.Request) {
+			recordUsage(r, "relay_connect", "", "", "")
+			deps.Relay.ServeWS(w, r)
+		})
 	}
 
 	// Public & Download endpoints
@@ -126,7 +137,9 @@ func NewHandler(deps Deps) http.Handler {
 				writeError(w, http.StatusInternalServerError, "读取安装包失败")
 				return
 			}
-			recordUsage(r, "apk_download", "", rel.VersionName, "")
+			if isInitialDownloadRequest(r) {
+				recordUsage(r, "apk_download", "", rel.VersionName, "")
+			}
 			serveReleaseAPK(w, r, deps.Releases, rel)
 		})
 
@@ -145,7 +158,9 @@ func NewHandler(deps Deps) http.Handler {
 				writeError(w, http.StatusInternalServerError, "读取安装包失败")
 				return
 			}
-			recordUsage(r, "apk_download", "", rel.VersionName, "")
+			if isInitialDownloadRequest(r) {
+				recordUsage(r, "apk_download", "", rel.VersionName, "")
+			}
 			serveReleaseAPK(w, r, deps.Releases, rel)
 		})
 
@@ -209,7 +224,9 @@ func NewHandler(deps Deps) http.Handler {
 				writeError(w, http.StatusInternalServerError, "读取资源状态失败")
 				return
 			}
-			deps.Resources.IncrementDownload(r.Context(), pack.PackKey)
+			if isInitialDownloadRequest(r) {
+				deps.Resources.IncrementDownload(r.Context(), pack.PackKey)
+			}
 			w.Header().Set("X-Checksum-SHA256", pack.SHA256)
 			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(pack.FilePath)))
 			http.ServeContent(w, r, filepath.Base(pack.FilePath), info.ModTime(), f)
@@ -221,7 +238,6 @@ func NewHandler(deps Deps) http.Handler {
 		mux.HandleFunc("GET /api/v1/client/cloud-config", func(w http.ResponseWriter, r *http.Request) {
 			q := r.URL.Query()
 			sdk, _ := strconv.Atoi(q.Get("sdk"))
-			recordUsage(r, "app_launch", "android", "", "")
 			res, err := deps.CloudCfg.Match(r.Context(), q.Get("brand"), q.Get("model"), sdk)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, "读取云控规则失败")
@@ -239,6 +255,22 @@ func NewHandler(deps Deps) http.Handler {
 				writeError(w, http.StatusInternalServerError, "读取公告失败")
 				return
 			}
+			ver := strings.TrimSpace(r.URL.Query().Get("version"))
+			platform := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("platform")))
+			if ver != "" || platform == "web" {
+				filtered := make([]announcements.Announcement, 0, len(list))
+				for _, ann := range list {
+					tv := strings.TrimSpace(ann.TargetVersion)
+					if tv == "" {
+						filtered = append(filtered, ann)
+						continue
+					}
+					if ver != "" && (strings.EqualFold(tv, ver) || strings.EqualFold(tv, "v"+ver) || strings.EqualFold("v"+tv, ver)) {
+						filtered = append(filtered, ann)
+					}
+				}
+				list = filtered
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"announcements": list})
 		})
 	}
@@ -253,8 +285,12 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			ip := extractClientIP(r, deps.Config.TrustProxy)
 			saved, err := deps.Telemetry.Ingest(r.Context(), rep, ip)
-			if err != nil {
+			if errors.Is(err, telemetry.ErrRateLimited) {
 				writeError(w, http.StatusTooManyRequests, err.Error())
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "保存诊断日志失败")
 				return
 			}
 			recordUsage(r, "diagnostic_upload", "android", rep.AppVersion, "")
@@ -295,7 +331,7 @@ func NewHandler(deps Deps) http.Handler {
 			return
 		}
 
-		secureCookie := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		secureCookie := r.TLS != nil || (deps.Config.TrustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
 		http.SetCookie(w, &http.Cookie{
 			Name:     auth.SessionCookieName,
 			Value:    token,
@@ -316,11 +352,13 @@ func NewHandler(deps Deps) http.Handler {
 		}
 		user := auth.AdminUserFromContext(r.Context())
 		_ = deps.Auth.RecordAudit(r.Context(), user, "admin.logout", user, map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+		secureCookie := r.TLS != nil || (deps.Config.TrustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
 		http.SetCookie(w, &http.Cookie{
 			Name:     auth.SessionCookieName,
 			Value:    "",
 			Path:     "/",
 			HttpOnly: true,
+			Secure:   secureCookie,
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   -1,
 		})
@@ -368,7 +406,7 @@ func NewHandler(deps Deps) http.Handler {
 			return
 		}
 
-		secureCookie := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		secureCookie := r.TLS != nil || (deps.Config.TrustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
 		http.SetCookie(w, &http.Cookie{
 			Name:     auth.SessionCookieName,
 			Value:    freshToken,
@@ -420,7 +458,9 @@ func NewHandler(deps Deps) http.Handler {
 		dataDir := deps.Config.DataDir
 		diskReleases := dirSizeBytes(filepath.Join(dataDir, "releases"))
 		diskResources := dirSizeBytes(filepath.Join(dataDir, "resources"))
-		diskDb := fileSizeBytes(filepath.Join(dataDir, "liuxia.db"))
+		diskDb := fileSizeBytes(filepath.Join(dataDir, "liuxia.db")) +
+			fileSizeBytes(filepath.Join(dataDir, "liuxia.db-wal")) +
+			fileSizeBytes(filepath.Join(dataDir, "liuxia.db-shm"))
 
 		writeJSON(w, http.StatusOK, map[string]any{
 			"signaling":           sigStats,
@@ -448,7 +488,8 @@ func NewHandler(deps Deps) http.Handler {
 	if deps.Analytics != nil {
 		mux.Handle("GET /api/v1/admin/analytics", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			days, _ := strconv.Atoi(r.URL.Query().Get("days"))
-			ov, err := deps.Analytics.GetOverview(r.Context(), days)
+			province := strings.TrimSpace(r.URL.Query().Get("province"))
+			ov, err := deps.Analytics.GetOverviewWithFilter(r.Context(), days, province)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, "查询用户与地域统计失败")
 				return
@@ -592,10 +633,28 @@ func NewHandler(deps Deps) http.Handler {
 	})))
 
 	mux.Handle("PUT /api/v1/admin/relay-settings", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var in store.RelaySettings
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&in); err != nil {
+		var raw struct {
+			RelayEnabled          *bool  `json:"relayEnabled"`
+			MaxConcurrentSessions int    `json:"maxConcurrentSessions"`
+			MaxBytesPerSec        int64  `json:"maxBytesPerSec"`
+			GlobalMaxBytesPerSec  int64  `json:"globalMaxBytesPerSec"`
+			IdleTimeoutSec        int    `json:"idleTimeoutSec"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&raw); err != nil {
 			writeError(w, http.StatusBadRequest, "转发配置格式无效")
 			return
+		}
+		cur, _ := deps.DB.GetRelaySettings()
+		relayEnabled := cur.RelayEnabled
+		if raw.RelayEnabled != nil {
+			relayEnabled = *raw.RelayEnabled
+		}
+		in := store.RelaySettings{
+			RelayEnabled:          relayEnabled,
+			MaxConcurrentSessions: raw.MaxConcurrentSessions,
+			MaxBytesPerSec:        raw.MaxBytesPerSec,
+			GlobalMaxBytesPerSec:  raw.GlobalMaxBytesPerSec,
+			IdleTimeoutSec:        raw.IdleTimeoutSec,
 		}
 		updated, err := deps.DB.UpdateRelaySettings(in)
 		if err != nil {
@@ -609,6 +668,19 @@ func NewHandler(deps Deps) http.Handler {
 		_ = deps.Auth.RecordAudit(r.Context(), user, "relay.settings.update", "relay_settings", updated, extractClientIP(r, deps.Config.TrustProxy))
 		writeJSON(w, http.StatusOK, updated)
 	})))
+
+	if deps.Relay != nil {
+		mux.Handle("DELETE /api/v1/admin/relay/sessions/{id}", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sid := strings.TrimSpace(r.PathValue("id"))
+			if sid == "" || !deps.Relay.DisconnectSession(sid) {
+				writeError(w, http.StatusNotFound, "转发会话不存在或已结束")
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "relay.session.disconnect", sid, map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+			writeJSON(w, http.StatusOK, map[string]string{"status": "disconnected"})
+		})))
+	}
 
 	// Admin Releases CRUD
 	if deps.Releases != nil {
@@ -847,6 +919,10 @@ func NewHandler(deps Deps) http.Handler {
 				return
 			}
 			updated, err := deps.CloudCfg.Update(r.Context(), id, rule)
+			if errors.Is(err, cloudcfg.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "规则不存在")
+				return
+			}
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
@@ -863,6 +939,10 @@ func NewHandler(deps Deps) http.Handler {
 				return
 			}
 			if err := deps.CloudCfg.Delete(r.Context(), id); err != nil {
+				if errors.Is(err, cloudcfg.ErrNotFound) {
+					writeError(w, http.StatusNotFound, "规则不存在")
+					return
+				}
 				writeError(w, http.StatusInternalServerError, "删除规则失败")
 				return
 			}
@@ -978,6 +1058,8 @@ func NewHandler(deps Deps) http.Handler {
 				writeError(w, http.StatusInternalServerError, "删除诊断记录失败")
 				return
 			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "crash.delete", fmt.Sprintf("%d", id), map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
 			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 		})))
 
@@ -1010,6 +1092,14 @@ func NewHandler(deps Deps) http.Handler {
 	return securityHeaders(mux)
 }
 
+func isInitialDownloadRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	rng := strings.TrimSpace(r.Header.Get("Range"))
+	return rng == "" || strings.HasPrefix(strings.ToLower(rng), "bytes=0-")
+}
+
 func serveReleaseAPK(w http.ResponseWriter, r *http.Request, svc *release.Service, rel release.Release) {
 	f, err := os.Open(svc.FileAbsPath(rel))
 	if err != nil {
@@ -1022,7 +1112,9 @@ func serveReleaseAPK(w http.ResponseWriter, r *http.Request, svc *release.Servic
 		writeError(w, http.StatusInternalServerError, "读取安装包信息失败")
 		return
 	}
-	svc.IncrementDownload(r.Context(), rel.ID)
+	if isInitialDownloadRequest(r) {
+		svc.IncrementDownload(r.Context(), rel.ID)
+	}
 	dlName := fmt.Sprintf("liuxia-v%s-%s.apk", rel.VersionName, rel.ABI)
 	w.Header().Set("Content-Type", "application/vnd.android.package-archive")
 	w.Header().Set("X-Checksum-SHA256", rel.SHA256)
@@ -1038,19 +1130,71 @@ func spaFileServer(webDir string) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		rel := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), "/")
-		candidate := filepath.Join(cleanDir, rel)
+		cleanURLPath := path.Clean("/" + r.URL.Path)
+		rel := strings.TrimPrefix(cleanURLPath, "/")
+		candidate := filepath.Join(cleanDir, filepath.FromSlash(rel))
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			if strings.HasPrefix(cleanURLPath, "/assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			}
 			fs.ServeHTTP(w, r)
 			return
 		}
 		indexPath := filepath.Join(cleanDir, "index.html")
 		if _, err := os.Stat(indexPath); err == nil {
+			w.Header().Set("Cache-Control", "no-cache")
 			http.ServeFile(w, r, indexPath)
 			return
 		}
 		http.NotFound(w, r)
 	})
+}
+
+type simpleIPRateLimiter struct {
+	limit  int
+	window time.Duration
+	mu     sync.Mutex
+	counts map[string]struct {
+		n       int
+		resetAt time.Time
+	}
+}
+
+func newSimpleIPRateLimiter(limit int, window time.Duration) *simpleIPRateLimiter {
+	return &simpleIPRateLimiter{
+		limit:  limit,
+		window: window,
+		counts: make(map[string]struct {
+			n       int
+			resetAt time.Time
+		}),
+	}
+}
+
+func (l *simpleIPRateLimiter) allow(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	if len(l.counts) > 1024 {
+		for k, v := range l.counts {
+			if now.After(v.resetAt) {
+				delete(l.counts, k)
+			}
+		}
+	}
+	entry := l.counts[ip]
+	if now.After(entry.resetAt) {
+		entry.n = 1
+		entry.resetAt = now.Add(l.window)
+		l.counts[ip] = entry
+		return true
+	}
+	if entry.n >= l.limit {
+		return false
+	}
+	entry.n++
+	l.counts[ip] = entry
+	return true
 }
 
 func dirSizeBytes(root string) int64 {

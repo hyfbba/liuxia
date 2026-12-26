@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { api, type DashboardData } from '../../api/client';
 import { formatBytes } from '../../protocol/filename';
 
@@ -14,22 +14,32 @@ function formatUptime(sec: number): string {
 
 export function DashboardPanel() {
   const [data, setData] = useState<DashboardData | null>(null);
+  const [relayEnabled, setRelayEnabled] = useState(true);
   const [maxSessions, setMaxSessions] = useState(64);
   const [maxRateMB, setMaxRateMB] = useState(8);
+  const [globalMaxRateMB, setGlobalMaxRateMB] = useState(16);
   const [idleSec, setIdleSec] = useState(60);
+  const [saving, setSaving] = useState(false);
+  const [disconnectingId, setDisconnectingId] = useState<string | null>(null);
   const [savedTip, setSavedTip] = useState('');
   const [error, setError] = useState('');
   const formInitializedRef = useRef(false);
+  const relaySwitchId = useId();
 
   const load = (syncForm = false) => {
     api
       .adminDashboard()
       .then((d) => {
         setData(d);
+        setError('');
         if (syncForm || !formInitializedRef.current) {
           formInitializedRef.current = true;
+          setRelayEnabled(d.relay.relayEnabled !== false);
           setMaxSessions(d.relay.maxConcurrentSessions);
           setMaxRateMB(Math.max(1, Math.round(d.relay.maxBytesPerSec / (1024 * 1024))));
+          setGlobalMaxRateMB(
+            Math.max(1, Math.round((d.relay.globalMaxBytesPerSec ?? 16 * 1024 * 1024) / (1024 * 1024)))
+          );
           setIdleSec(d.relay.idleTimeoutSec);
         }
       })
@@ -46,16 +56,41 @@ export function DashboardPanel() {
     e.preventDefault();
     setSavedTip('');
     setError('');
+    setSaving(true);
     try {
       await api.adminUpdateRelaySettings({
-        maxConcurrentSessions: maxSessions,
-        maxBytesPerSec: maxRateMB * 1024 * 1024,
-        idleTimeoutSec: idleSec
+        relayEnabled,
+        maxConcurrentSessions: Math.max(0, maxSessions),
+        maxBytesPerSec: Math.max(1, maxRateMB) * 1024 * 1024,
+        globalMaxBytesPerSec: Math.max(1, globalMaxRateMB) * 1024 * 1024,
+        idleTimeoutSec: Math.max(10, idleSec)
       });
-      setSavedTip('流控配置已热更新并立即生效');
+      setSavedTip(
+        relayEnabled
+          ? '流控配置已热更新并立即生效'
+          : '已全服关闭跨网中继总闸：服务端现已 100% 拒绝中继并断开现有中继管道，0 流量消耗'
+      );
       load(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDisconnectRelay = async (sessionId: string) => {
+    if (!window.confirm(`确认立即强制断开中继会话 ${sessionId.slice(0, 12)}... 吗？`)) return;
+    setDisconnectingId(sessionId);
+    setError('');
+    setSavedTip('');
+    try {
+      await api.adminDisconnectRelaySession(sessionId);
+      setSavedTip(`已断开中继会话 ${sessionId.slice(0, 12)}...`);
+      load(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '断开会话失败');
+    } finally {
+      setDisconnectingId(null);
     }
   };
 
@@ -63,8 +98,11 @@ export function DashboardPanel() {
   const relBytes = sys?.diskReleasesBytes ?? 0;
   const resBytes = sys?.diskResourcesBytes ?? 0;
   const dbBytes = sys?.diskDbBytes ?? 0;
-  const totalDisk = Math.max(1, relBytes + resBytes + dbBytes);
+  const actualTotalDisk = relBytes + resBytes + dbBytes;
+  const diskDenom = Math.max(1, actualTotalDisk);
   const openDiag = data?.diagnostics?.openCount ?? data?.crashCount ?? 0;
+  const relaySessions = data?.relay.sessions || [];
+  const serverRelayEnabled = data?.relay.relayEnabled !== false;
 
   return (
     <div style={{ display: 'grid', gap: 22 }}>
@@ -75,13 +113,19 @@ export function DashboardPanel() {
             每 5 秒自动同步信令在线设备、用户规模、内存与存储构成及零落盘转发速率
           </p>
         </div>
-        <div className="badge" style={{ padding: '5px 11px', background: '#ffffff' }}>
-          <span className="status-dot status-dot-live" />
-          <span className="tabular">用户文件落盘：{data?.relay.storedUserBytes ?? 0} B</span>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <div className={`badge ${serverRelayEnabled ? '' : 'badge-success'}`} style={{ padding: '5px 11px', background: '#ffffff' }}>
+            <span className={`status-dot ${serverRelayEnabled ? 'status-dot-live' : ''}`} />
+            <span>{serverRelayEnabled ? '跨网中继总闸：允许按需' : '跨网中继总闸：已关闭（绝对零流量）'}</span>
+          </div>
+          <div className="badge" style={{ padding: '5px 11px', background: '#ffffff' }}>
+            <span className="status-dot status-dot-live" />
+            <span className="tabular">用户文件落盘：{data?.relay.storedUserBytes ?? 0} B</span>
+          </div>
         </div>
       </div>
 
-      {/* Balanced 4x2 Architectural Hairline Metric Strip (Zero Empty Grid Cells) */}
+      {/* Balanced 4x2 Architectural Hairline Metric Strip */}
       <div className="metric-strip" role="region" aria-label="核心运行指标">
         <div className="metric-cell">
           <div className="metric-cell-head">
@@ -123,7 +167,9 @@ export function DashboardPanel() {
             <span>活跃流式转发会话</span>
           </div>
           <div className="metric-cell-value">{data?.relay.activeSessions ?? 0}</div>
-          <div className="metric-cell-sub">上限 {data?.relay.maxConcurrentSessions ?? 64} 路并发</div>
+          <div className="metric-cell-sub">
+            累计中继 {formatBytes(data?.relay.totalForwardedBytes ?? 0)} · 上限 {data?.relay.maxConcurrentSessions ?? 64} 路
+          </div>
         </div>
 
         <div className="metric-cell">
@@ -131,7 +177,9 @@ export function DashboardPanel() {
             <span>实时转发速率</span>
           </div>
           <div className="metric-cell-value">{formatBytes(data?.relay.currentBytesPerSec ?? 0)}/s</div>
-          <div className="metric-cell-sub">纯内存有界流控</div>
+          <div className="metric-cell-sub">
+            全局上限 {formatBytes(data?.relay.globalMaxBytesPerSec ?? 16 * 1024 * 1024)}/s
+          </div>
         </div>
 
         <div className="metric-cell">
@@ -198,13 +246,66 @@ export function DashboardPanel() {
                 <span>元数据库 {formatBytes(dbBytes)}</span>
               </span>
             </div>
-            <span className="mono">总计 {formatBytes(totalDisk)}（用户文件 0 B）</span>
+            <span className="mono">总计 {formatBytes(actualTotalDisk)}（用户文件 0 B）</span>
           </div>
           <div style={{ display: 'flex', blockSize: 6, borderRadius: 999, overflow: 'hidden', background: 'var(--surface-subtle)' }}>
-            <div style={{ width: `${(relBytes / totalDisk) * 100}%`, background: '#18181b' }} />
-            <div style={{ width: `${(resBytes / totalDisk) * 100}%`, background: '#71717a' }} />
-            <div style={{ width: `${(dbBytes / totalDisk) * 100}%`, background: '#d4d4d8' }} />
+            <div style={{ width: `${(relBytes / diskDenom) * 100}%`, background: '#18181b' }} />
+            <div style={{ width: `${(resBytes / diskDenom) * 100}%`, background: '#71717a' }} />
+            <div style={{ width: `${(dbBytes / diskDenom) * 100}%`, background: '#d4d4d8' }} />
           </div>
+        </div>
+      </section>
+
+      {/* Active Server Relay Pipes with 1-click Disconnect */}
+      <section className="panel" style={{ display: 'grid', gap: 14 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+          <div>
+            <h2 style={{ fontSize: 15.5 }}>当前活跃跨网中继会话（{relaySessions.length}）</h2>
+            <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
+              仅当双端手动开启「临时跨网转发」时才会出现；同 Wi-Fi 局域网直连不会占用此处任何带宽
+            </p>
+          </div>
+          <span className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+            本进程累计中继：{formatBytes(data?.relay.totalForwardedBytes ?? 0)}
+          </span>
+        </div>
+        <div tabIndex={0} role="region" aria-label="活跃中继会话表" className="table-wrapper">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>会话标识</th>
+                <th>已持续时长</th>
+                <th>已转发字节</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {relaySessions.map((sess) => (
+                <tr key={sess.sessionId}>
+                  <th className="mono" style={{ fontSize: 12 }}>{sess.sessionId}</th>
+                  <td data-label="已持续时长">{formatUptime(sess.durationSec)}</td>
+                  <td data-label="已转发字节" className="mono">{formatBytes(sess.forwardedBytes)}</td>
+                  <td data-label="操作">
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      disabled={disconnectingId === sess.sessionId}
+                      onClick={() => void handleDisconnectRelay(sess.sessionId)}
+                    >
+                      {disconnectingId === sess.sessionId ? '断开中...' : '强制断开'}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {relaySessions.length === 0 && (
+                <tr>
+                  <td colSpan={4} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 20 }}>
+                    当前无活跃服务器中继会话（服务器流量消耗 0 B/s）
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
         </div>
       </section>
 
@@ -258,64 +359,98 @@ export function DashboardPanel() {
         </div>
       </section>
 
-      {/* Pure-Memory Relay Policy */}
-      <section className="panel">
-        <h2 style={{ fontSize: 15.5, marginBlockEnd: 14 }}>纯内存流式转发保护策略（热生效）</h2>
-        <form
-          onSubmit={handleSaveSettings}
-          style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 14, alignItems: 'end' }}
-        >
-          <div className="field">
-            <label htmlFor="cfg-max-sess">最大并发会话数</label>
+      {/* Pure-Memory Relay Policy + Master Kill-Switch */}
+      <section className="panel" style={{ display: 'grid', gap: 14 }}>
+        <div>
+          <h2 style={{ fontSize: 15.5 }}>纯内存流式转发总闸与带宽保护策略（热生效）</h2>
+          <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--ink-tertiary)' }}>
+            关闭总闸后服务端将直接拒绝所有跨网转发请求并断开现有中继管道，确保服务器不产生任何文件转发流量
+          </p>
+        </div>
+
+        <form onSubmit={handleSaveSettings} style={{ display: 'grid', gap: 14 }}>
+          <div className="switch-row">
+            <label htmlFor={relaySwitchId} style={{ cursor: 'pointer', display: 'grid', gap: 2 }}>
+              <span style={{ fontWeight: 600 }}>允许跨网加密中继（服务端总闸）</span>
+              <span style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+                {relayEnabled
+                  ? '已开启：仅当客户端明确授权临时跨网时才转发密文流，零落盘'
+                  : '已关闭：全局硬阻断一切中继请求，彻底保护云服务器流量包'}
+              </span>
+            </label>
             <input
-              id="cfg-max-sess"
-              type="number"
-              min={1}
-              max={2048}
-              className="input"
-              value={maxSessions}
-              onChange={(e) => setMaxSessions(Number(e.target.value))}
+              id={relaySwitchId}
+              type="checkbox"
+              {...({ switch: '' } as Record<string, string>)}
+              checked={relayEnabled}
+              onChange={(e) => setRelayEnabled(e.target.checked)}
             />
           </div>
-          <div className="field">
-            <label htmlFor="cfg-max-rate">单会话速率上限（MB/s）</label>
-            <input
-              id="cfg-max-rate"
-              type="number"
-              min={1}
-              max={500}
-              className="input"
-              value={maxRateMB}
-              onChange={(e) => setMaxRateMB(Number(e.target.value))}
-            />
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
+              gap: 14,
+              alignItems: 'end'
+            }}
+          >
+            <div className="field">
+              <label htmlFor="cfg-max-sess">最大并发会话数（0~2048）</label>
+              <input
+                id="cfg-max-sess"
+                type="number"
+                min={0}
+                max={2048}
+                className="input"
+                value={maxSessions}
+                onChange={(e) => setMaxSessions(Number(e.target.value))}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="cfg-max-rate">单会话速率上限（MB/s）</label>
+              <input
+                id="cfg-max-rate"
+                type="number"
+                min={1}
+                max={500}
+                className="input"
+                value={maxRateMB}
+                onChange={(e) => setMaxRateMB(Number(e.target.value))}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="cfg-global-rate">全局总带宽上限（MB/s）</label>
+              <input
+                id="cfg-global-rate"
+                type="number"
+                min={1}
+                max={2000}
+                className="input"
+                value={globalMaxRateMB}
+                onChange={(e) => setGlobalMaxRateMB(Number(e.target.value))}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="cfg-idle">空闲断连超时（秒）</label>
+              <input
+                id="cfg-idle"
+                type="number"
+                min={10}
+                max={600}
+                className="input"
+                value={idleSec}
+                onChange={(e) => setIdleSec(Number(e.target.value))}
+              />
+            </div>
+            <button type="submit" className="btn btn-primary" disabled={saving}>
+              {saving ? '保存中...' : '保存并热更新'}
+            </button>
           </div>
-          <div className="field">
-            <label htmlFor="cfg-idle">空闲断连超时（秒）</label>
-            <input
-              id="cfg-idle"
-              type="number"
-              min={10}
-              max={600}
-              className="input"
-              value={idleSec}
-              onChange={(e) => setIdleSec(Number(e.target.value))}
-            />
-          </div>
-          <button type="submit" className="btn btn-primary">
-            保存并热更新
-          </button>
         </form>
 
-        {savedTip && (
-          <div className="badge badge-success" style={{ marginBlockStart: 12, padding: '6px 12px' }}>
-            {savedTip}
-          </div>
-        )}
-        {error && (
-          <div className="badge badge-danger" style={{ marginBlockStart: 12, padding: '6px 12px' }}>
-            {error}
-          </div>
-        )}
+        {savedTip && <div className="notice-banner notice-banner-success">{savedTip}</div>}
+        {error && <div className="notice-banner notice-banner-danger">{error}</div>}
       </section>
     </div>
   );

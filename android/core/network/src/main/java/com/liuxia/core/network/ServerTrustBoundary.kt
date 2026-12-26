@@ -14,6 +14,7 @@ data class TransferQrTarget(
 /**
  * Runtime OkHttp transport guard enforcing HTTPS/WSS for all public internet hosts while
  * permitting cleartext HTTP/WS exclusively for loopback and RFC1918 private LAN addresses.
+ * Also blocks public-host redirects pointing into private/loopback networks (SSRF protection).
  */
 class LanSafeCleartextInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -22,7 +23,18 @@ class LanSafeCleartextInterceptor : Interceptor {
         if (!url.isHttps && !ServerTrustBoundary.isCleartextHostAllowed(url.host)) {
             throw IOException("安全拦截：公网地址仅允许 HTTPS/WSS 加密连接（${url.host}）")
         }
-        return chain.proceed(req)
+        val resp = chain.proceed(req)
+        if (resp.isRedirect && !ServerTrustBoundary.isCleartextHostAllowed(url.host)) {
+            val loc = resp.header("Location")
+            if (!loc.isNullOrBlank()) {
+                val target = url.resolve(loc)
+                if (target != null && ServerTrustBoundary.isCleartextHostAllowed(target.host)) {
+                    resp.close()
+                    throw IOException("安全拦截：禁止公网地址重定向到内网目标（${target.host}）")
+                }
+            }
+        }
+        return resp
     }
 }
 

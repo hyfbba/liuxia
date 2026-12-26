@@ -79,6 +79,24 @@ class DocumentVisionEngineTest {
         assertEquals(90.0, fallback.bottomRight.x, 0.5)
     }
 
+    @Test
+    fun sauvolaBinarizeHandlesHighResScanViaDownsampledIntegral() {
+        val w = 640
+        val h = 640
+        val img = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            val isInk = (y in 200..220 && x in 100..540)
+            val v = if (isInk) 32 else 230
+            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        val out = DocumentEnhancer.enhance(img, w, h, EnhanceMode.CRISP_BW)
+        assertEquals(w * h, out.size)
+        assertTrue(out.all { p -> val r = (p shr 16) and 0xFF; r == 0 || r == 255 })
+        assertEquals(0, (out[210 * w + 300] shr 16) and 0xFF)
+        assertEquals(255, (out[50 * w + 50] shr 16) and 0xFF)
+    }
+
     private fun rowVariance(pixels: IntArray, w: Int, y: Int): Double {
         val vals = (10 until w - 10).map { x -> ((pixels[y * w + x] shr 16) and 0xFF).toDouble() }
         val mean = vals.average()

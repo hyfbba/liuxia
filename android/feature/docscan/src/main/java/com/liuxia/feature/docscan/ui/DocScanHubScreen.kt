@@ -54,9 +54,11 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -113,6 +115,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+private data class OcrSession(val bitmap: Bitmap, val text: String)
+
+private enum class SignaturePageTarget(val label: String) {
+    FIRST("首页"),
+    LAST("末页"),
+    CUSTOM("指定页")
+}
+
 @Composable
 fun DocScanHubScreen(
     workDir: File,
@@ -120,6 +130,9 @@ fun DocScanHubScreen(
     apiClient: LiuxiaApiClient,
     onSendToComputer: (List<Uri>) -> Unit,
     contentPadding: PaddingValues,
+    cacheRevision: Int = 0,
+    incomingWatermarkUri: Uri? = null,
+    onConsumeIncomingWatermarkUri: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -129,11 +142,13 @@ fun DocScanHubScreen(
 
     // Scanner state
     var activeMode by remember { mutableStateOf(EnhanceMode.SHADOW_REMOVE) }
+    var isBusy by remember { mutableStateOf(false) }
 
-    // Watermark Studio state (templates + full custom + live preview + local save)
+    // Watermark Studio state (templates + full custom + live preview + format + spacing + local save)
     var wmTemplate by remember { mutableStateOf(WatermarkTemplatePreset.ID_CARD) }
     var wmStyle by remember { mutableStateOf(WatermarkTemplatePreset.ID_CARD.style) }
     var wmColor by remember { mutableStateOf(WatermarkTemplatePreset.ID_CARD.colorPreset) }
+    var wmFormat by remember { mutableStateOf(TargetImageFormat.JPEG) }
     var wmText by remember { mutableStateOf(WatermarkTemplatePreset.ID_CARD.resolvedText()) }
     var wmAlpha by remember { mutableFloatStateOf(WatermarkTemplatePreset.ID_CARD.alpha.toFloat()) }
     var wmTextSize by remember { mutableFloatStateOf(WatermarkTemplatePreset.ID_CARD.textSizeSp) }
@@ -147,13 +162,14 @@ fun DocScanHubScreen(
 
     // PDF & OCR state
     var pdfPassword by remember { mutableStateOf("") }
+    var sigPageTarget by remember { mutableStateOf(SignaturePageTarget.FIRST) }
+    var sigCustomPageInput by remember { mutableStateOf("1") }
     var splitStartPage by remember { mutableStateOf("1") }
     var splitEndPage by remember { mutableStateOf("1") }
     var statusText by remember { mutableStateOf("文档扫描、模板加水印、脱敏与签章全部本机离线完成，可直接保存本地或传给电脑") }
     var lastOutputFile by remember { mutableStateOf<File?>(null) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var lastOcrSourceBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var ocrResult by remember { mutableStateOf("") }
+    var ocrSession by remember { mutableStateOf<OcrSession?>(null) }
     var remotePacks by remember { mutableStateOf<List<ResourcePackDto>>(emptyList()) }
     var installedOcrLangs by remember { mutableStateOf<List<String>>(emptyList()) }
     var activeOcrLang by remember { mutableStateOf("chi_sim") }
@@ -163,11 +179,41 @@ fun DocScanHubScreen(
     var sigStrokes by remember { mutableStateOf<List<List<Offset>>>(emptyList()) }
     var sigCanvasSize by remember { mutableStateOf(IntSize(600, 240)) }
 
-    LaunchedEffect(packManager) {
+    DisposableEffect(Unit) {
+        onDispose {
+            wmLivePreview?.let { if (!it.isRecycled) it.recycle() }
+            wmSourceThumb?.let { if (!it.isRecycled) it.recycle() }
+            previewBitmap?.let { if (!it.isRecycled) it.recycle() }
+            ocrSession?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+        }
+    }
+
+    LaunchedEffect(packManager, cacheRevision) {
         val langs = withContext(Dispatchers.IO) { packManager.listInstalledLanguages() }
         installedOcrLangs = langs
         if (langs.isNotEmpty() && activeOcrLang !in langs) {
             activeOcrLang = langs.first()
+        }
+        if (lastOutputFile?.exists() != true) {
+            lastOutputFile = null
+        }
+    }
+
+    LaunchedEffect(incomingWatermarkUri) {
+        val uri = incomingWatermarkUri ?: return@LaunchedEffect
+        wmSourceUri = uri
+        onConsumeIncomingWatermarkUri()
+        runCatching {
+            withContext(Dispatchers.IO) { decodeUriBitmap(context, uri, maxSide = 960) }
+        }.onSuccess { thumb ->
+            val prev = wmSourceThumb
+            wmSourceThumb = thumb
+            if (prev != null && prev !== thumb && !prev.isRecycled) prev.recycle()
+            statusText = if (thumb != null) {
+                "已从系统分享载入图片，可直接选择水印模板并存本地相册"
+            } else {
+                "无法读取分享的图片，请换一张尝试"
+            }
         }
     }
 
@@ -218,12 +264,14 @@ fun DocScanHubScreen(
     }
 
     fun exportWatermarkedImage(saveDirectlyToGallery: Boolean, sendDirectlyToPc: Boolean) {
+        if (isBusy) return
         val uri = wmSourceUri ?: run {
             statusText = "请先选择一张需要加水印或脱敏的图片"
             return
         }
         scope.launch {
-            statusText = "正在生成高清防盗水印图并剥离拍摄定位信息..."
+            isBusy = true
+            statusText = "正在生成高清防盗水印图（${wmFormat.label}）并剥离拍摄定位信息..."
             try {
                 val res = withContext(Dispatchers.IO) {
                     workDir.mkdirs()
@@ -246,12 +294,19 @@ fun DocScanHubScreen(
                             )
                         )
                         val targetBytes = (targetKbInput.toLongOrNull() ?: 800L).coerceAtLeast(80L) * 1024L
-                        val outFile = File(workDir, "流匣水印_${System.currentTimeMillis()}.jpg")
-                        ImagePrivacyProcessor.compressToTargetSize(watermarked, targetBytes, TargetImageFormat.JPEG, outFile)
-                        runCatching { ImagePrivacyProcessor.stripAllExifMetadata(outFile) }
+                        val outFile = File(workDir, "流匣水印_${System.currentTimeMillis()}.${wmFormat.ext}")
+                        ImagePrivacyProcessor.compressToTargetSize(watermarked, targetBytes, wmFormat, outFile)
+                        if (wmFormat != TargetImageFormat.PNG) {
+                            runCatching { ImagePrivacyProcessor.stripAllExifMetadata(outFile) }
+                        }
                         val preview = scaleBitmapDown(watermarked, 1080)
+                        val mime = when (wmFormat) {
+                            TargetImageFormat.JPEG -> "image/jpeg"
+                            TargetImageFormat.WEBP -> "image/webp"
+                            TargetImageFormat.PNG -> "image/png"
+                        }
                         val saveResult = if (saveDirectlyToGallery) {
-                            LocalMediaSaver.saveToPublicStorage(context, outFile, outFile.name, "image/jpeg")
+                            LocalMediaSaver.saveToPublicStorage(context, outFile, outFile.name, mime)
                         } else null
                         Triple(outFile, preview, saveResult)
                     } finally {
@@ -284,12 +339,16 @@ fun DocScanHubScreen(
                 throw ce
             } catch (t: Throwable) {
                 statusText = "处理图片失败：${t.message ?: "请重新选择图片"}"
+            } finally {
+                isBusy = false
             }
         }
     }
 
     fun processDocumentScanUri(uri: Uri, deleteSourceAfter: File? = null) {
+        if (isBusy) return
         scope.launch {
+            isBusy = true
             statusText = "正在自动寻边、透视拉正与光照增强..."
             try {
                 val result = withContext(Dispatchers.IO) {
@@ -317,13 +376,13 @@ fun DocScanHubScreen(
                 }
                 lastOutputFile = result.first
                 previewBitmap = result.second
-                lastOcrSourceBitmap = result.second
                 statusText = "文档扫描拉正完成：${result.first.name}（可保存到本地下载目录或传给电脑）"
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 statusText = "扫描处理失败：${t.message ?: "请重新拍摄或选图"}"
             } finally {
+                isBusy = false
                 deleteSourceAfter?.let { runCatching { it.delete() } }
             }
         }
@@ -388,8 +447,9 @@ fun DocScanHubScreen(
     }
 
     val pdfMergeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        if (uris.isEmpty() || isBusy) return@rememberLauncherForActivityResult
         scope.launch {
+            isBusy = true
             statusText = "正在合并处理 ${uris.size} 份文档..."
             try {
                 val out = withContext(Dispatchers.IO) {
@@ -416,8 +476,13 @@ fun DocScanHubScreen(
                                 sourceWidthPx = sigCanvasSize.width,
                                 sourceHeightPx = sigCanvasSize.height
                             )
+                            val targetPageIdx = when (sigPageTarget) {
+                                SignaturePageTarget.FIRST -> 0
+                                SignaturePageTarget.LAST -> -1
+                                SignaturePageTarget.CUSTOM -> (sigCustomPageInput.toIntOrNull()?.coerceAtLeast(1) ?: 1) - 1
+                            }
                             try {
-                                PdfEngine.overlaySignature(current, 0, sigBmp, 0.55f, 0.85f, 0.3f, signed)
+                                PdfEngine.overlaySignature(current, targetPageIdx, sigBmp, 0.55f, 0.85f, 0.3f, signed)
                             } finally {
                                 if (!sigBmp.isRecycled) sigBmp.recycle()
                             }
@@ -443,13 +508,16 @@ fun DocScanHubScreen(
                 throw ce
             } catch (err: Throwable) {
                 statusText = "文档处理失败：${err.message ?: "请检查文档格式"}"
+            } finally {
+                isBusy = false
             }
         }
     }
 
     val pdfSplitLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
+        if (uri == null || isBusy) return@rememberLauncherForActivityResult
         scope.launch {
+            isBusy = true
             val sPage = splitStartPage.toIntOrNull()?.coerceAtLeast(1) ?: 1
             val ePage = splitEndPage.toIntOrNull()?.coerceAtLeast(sPage) ?: sPage
             statusText = "正在提取第 $sPage 至 $ePage 页..."
@@ -474,13 +542,16 @@ fun DocScanHubScreen(
                 throw ce
             } catch (err: Throwable) {
                 statusText = "拆分失败：${err.message ?: "请检查页码范围"}"
+            } finally {
+                isBusy = false
             }
         }
     }
 
     val ocrImageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
+        if (uri == null || isBusy) return@rememberLauncherForActivityResult
         scope.launch {
+            isBusy = true
             statusText = "正在离线提取图片文字..."
             try {
                 val bmp = withContext(Dispatchers.IO) { decodeUriBitmap(context, uri, maxSide = 2000) }
@@ -488,18 +559,20 @@ fun DocScanHubScreen(
                     statusText = "无法读取选中图片"
                     return@launch
                 }
-                lastOcrSourceBitmap = bmp
                 val targetLang = activeOcrLang.ifBlank { installedOcrLangs.firstOrNull() ?: "chi_sim" }
                 ocrEngine.recognizeText(bmp, targetLang).onSuccess { text ->
-                    ocrResult = text
+                    ocrSession = OcrSession(bmp, text)
                     statusText = "离线识别完成（$targetLang），共提取 ${text.length} 个字符"
                 }.onFailure { err ->
+                    if (!bmp.isRecycled) bmp.recycle()
                     statusText = err.message ?: "尚未下载离线识别语言包，请先点「获取语言包」"
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
                 statusText = "离线识别失败：${err.message}"
+            } finally {
+                isBusy = false
             }
         }
     }
@@ -805,6 +878,33 @@ fun DocScanHubScreen(
                             )
                         )
                     }
+
+                    if (wmStyle == WatermarkStyle.TILED) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("平铺间距", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("${wmSpacing.toInt()} px", style = MaterialTheme.typography.labelMedium)
+                        }
+                        Slider(
+                            value = wmSpacing,
+                            onValueChange = { wmSpacing = it },
+                            valueRange = 80f..360f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = MaterialTheme.colorScheme.primary,
+                                activeTrackColor = MaterialTheme.colorScheme.primary
+                            )
+                        )
+                    }
+                }
+
+                Text("输出图片格式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(TargetImageFormat.entries) { fmt ->
+                        LiuxiaChoicePill(
+                            label = fmt.label,
+                            selected = wmFormat == fmt,
+                            onClick = { wmFormat = fmt }
+                        )
+                    }
                 }
 
                 LiuxiaTextField(
@@ -815,16 +915,16 @@ fun DocScanHubScreen(
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     LiuxiaPrimaryButton(
-                        text = "存到本地相册",
+                        text = if (isBusy) "处理中..." else "存到本地相册",
                         icon = Icons.Rounded.SaveAlt,
-                        enabled = wmSourceUri != null,
+                        enabled = wmSourceUri != null && !isBusy,
                         onClick = { exportWatermarkedImage(saveDirectlyToGallery = true, sendDirectlyToPc = false) },
                         modifier = Modifier.weight(1.1f)
                     )
                     LiuxiaOutlineButton(
                         text = "传给电脑",
                         icon = Icons.AutoMirrored.Rounded.Send,
-                        enabled = wmSourceUri != null,
+                        enabled = wmSourceUri != null && !isBusy,
                         onClick = { exportWatermarkedImage(saveDirectlyToGallery = false, sendDirectlyToPc = true) },
                         modifier = Modifier.weight(0.95f)
                     )
@@ -852,6 +952,27 @@ fun DocScanHubScreen(
                 )
 
                 Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("签章页：", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    SignaturePageTarget.entries.forEach { t ->
+                        LiuxiaChoicePill(
+                            label = t.label,
+                            selected = sigPageTarget == t,
+                            onClick = { sigPageTarget = t }
+                        )
+                    }
+                }
+                if (sigPageTarget == SignaturePageTarget.CUSTOM) {
+                    LiuxiaTextField(
+                        value = sigCustomPageInput,
+                        onValueChange = { sigCustomPageInput = it.filter(Char::isDigit).take(4) },
+                        placeholder = "输入要叠加签章的页码（从 1 开始）"
+                    )
+                }
+
+                Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -866,8 +987,9 @@ fun DocScanHubScreen(
                 }
 
                 LiuxiaPrimaryButton(
-                    text = "选择文档执行合并 / 签章 / 加密",
+                    text = if (isBusy) "正在处理文档..." else "选择文档执行合并 / 签章 / 加密",
                     icon = Icons.Rounded.Description,
+                    enabled = !isBusy,
                     onClick = { pdfMergeLauncher.launch(arrayOf("application/pdf")) },
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1003,7 +1125,7 @@ fun DocScanHubScreen(
                     }
                 }
 
-                if (ocrResult.isNotBlank()) {
+                ocrSession?.takeIf { it.text.isNotBlank() }?.let { session ->
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.surfaceContainer
@@ -1014,23 +1136,25 @@ fun DocScanHubScreen(
                                 .padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text(ocrResult, style = MaterialTheme.typography.bodyMedium)
+                            Text(session.text, style = MaterialTheme.typography.bodyMedium)
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 LiuxiaOutlineButton(
                                     text = "复制文字",
                                     icon = Icons.Rounded.ContentCopy,
                                     onClick = {
                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(ClipData.newPlainText("流匣文字识别", ocrResult))
+                                        cm.setPrimaryClip(ClipData.newPlainText("流匣文字识别", session.text))
                                         statusText = "已复制识别文字到剪贴板"
                                     },
                                     modifier = Modifier.weight(1f)
                                 )
-                                lastOcrSourceBitmap?.takeIf { !it.isRecycled }?.let { srcBmp ->
+                                if (!session.bitmap.isRecycled) {
                                     LiuxiaPrimaryButton(
                                         text = "导出双层文档",
+                                        enabled = !isBusy,
                                         onClick = {
                                             scope.launch {
+                                                isBusy = true
                                                 statusText = "正在封装双层可搜索文档..."
                                                 try {
                                                     val out = withContext(Dispatchers.IO) {
@@ -1038,8 +1162,8 @@ fun DocScanHubScreen(
                                                         val rawPdf = File(workDir, "ocr_base_${System.currentTimeMillis()}.pdf")
                                                         val dualPdf = File(workDir, "双层可检索_${System.currentTimeMillis()}.pdf")
                                                         try {
-                                                            PdfEngine.imagesToPdf(listOf(srcBmp), rawPdf)
-                                                            PdfEngine.appendSearchableTextLayer(rawPdf, mapOf(0 to ocrResult), dualPdf)
+                                                            PdfEngine.imagesToPdf(listOf(session.bitmap), rawPdf)
+                                                            PdfEngine.appendSearchableTextLayer(rawPdf, mapOf(0 to session.text), dualPdf)
                                                         } finally {
                                                             runCatching { rawPdf.delete() }
                                                         }
@@ -1050,6 +1174,8 @@ fun DocScanHubScreen(
                                                     throw ce
                                                 } catch (err: Throwable) {
                                                     statusText = "导出双层文档失败：${err.message}"
+                                                } finally {
+                                                    isBusy = false
                                                 }
                                             }
                                         },

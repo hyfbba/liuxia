@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api } from '../../api/client';
+import { api, onAdminUnauthorized } from '../../api/client';
 import {
   IconActivity,
   IconBell,
@@ -65,11 +65,15 @@ export function AdminLayout() {
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
 
   useEffect(() => {
+    const unsub = onAdminUnauthorized(() => {
+      setAdminUser(null);
+    });
     api
       .adminMe()
       .then((res) => setAdminUser(res.username))
       .catch(() => setAdminUser(null))
       .finally(() => setChecking(false));
+    return unsub;
   }, []);
 
   const handleLogout = async () => {
@@ -119,6 +123,7 @@ export function AdminLayout() {
         ))}
 
         <div
+          className="admin-sidebar-footer"
           style={{
             marginBlockStart: 'auto',
             paddingBlockStart: 14,

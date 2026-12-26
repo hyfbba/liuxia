@@ -58,6 +58,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,15 +94,17 @@ fun TransferScreen(
     onOpenQrScanner: () -> Unit,
     contentPadding: PaddingValues,
     announcements: List<AnnouncementDto> = emptyList(),
+    isActiveTab: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val state by coordinator.uiState.collectAsState()
-    var pairCodeInput by remember { mutableStateOf("") }
-    var textDraft by remember { mutableStateOf("") }
+    var pairCodeInput by rememberSaveable { mutableStateOf("") }
+    var textDraft by rememberSaveable { mutableStateOf("") }
     var confirmDeleteSourceDialog by remember { mutableStateOf(false) }
     var copyFeedback by remember { mutableStateOf<String?>(null) }
     var mediaPermTick by remember { mutableIntStateOf(0) }
+    var permsRequestedOnce by rememberSaveable { mutableStateOf(false) }
 
     val safTreeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
@@ -142,20 +145,29 @@ fun TransferScreen(
     }
 
     LaunchedEffect(Unit) {
-        val perms = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.READ_MEDIA_IMAGES)
-                add(Manifest.permission.READ_MEDIA_VIDEO)
-                add(Manifest.permission.READ_MEDIA_AUDIO)
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            } else {
-                add(Manifest.permission.READ_EXTERNAL_STORAGE)
-                if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-                    add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        if (!permsRequestedOnce) {
+            permsRequestedOnce = true
+            val perms = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    add(Manifest.permission.READ_MEDIA_IMAGES)
+                    add(Manifest.permission.READ_MEDIA_VIDEO)
+                    add(Manifest.permission.READ_MEDIA_AUDIO)
+                    add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                    add(Manifest.permission.POST_NOTIFICATIONS)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    add(Manifest.permission.READ_MEDIA_IMAGES)
+                    add(Manifest.permission.READ_MEDIA_VIDEO)
+                    add(Manifest.permission.READ_MEDIA_AUDIO)
+                    add(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+                        add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    }
                 }
             }
+            mediaPermissionLauncher.launch(perms.toTypedArray())
         }
-        mediaPermissionLauncher.launch(perms.toTypedArray())
         coordinator.connectSignalingIfNeeded()
     }
 
@@ -201,13 +213,13 @@ fun TransferScreen(
                         },
                         containerColor = when (state.channelMode) {
                             AndroidChannelMode.LAN_WEBRTC -> LiuxiaColors.SuccessTint
-                            AndroidChannelMode.RELAY_ZERO_DISK -> LiuxiaColors.SageTint
+                            AndroidChannelMode.RELAY_ZERO_DISK -> MaterialTheme.colorScheme.secondaryContainer
                             AndroidChannelMode.LAN_FAILED, AndroidChannelMode.CONNECTING -> LiuxiaColors.WarningTint
                             AndroidChannelMode.IDLE -> if (state.offlineLanUrl != null) LiuxiaColors.SuccessTint else MaterialTheme.colorScheme.surfaceVariant
                         },
                         contentColor = when (state.channelMode) {
                             AndroidChannelMode.LAN_WEBRTC -> LiuxiaColors.Success
-                            AndroidChannelMode.RELAY_ZERO_DISK -> LiuxiaColors.Sage
+                            AndroidChannelMode.RELAY_ZERO_DISK -> MaterialTheme.colorScheme.onSecondaryContainer
                             AndroidChannelMode.LAN_FAILED, AndroidChannelMode.CONNECTING -> LiuxiaColors.Warning
                             AndroidChannelMode.IDLE -> if (state.offlineLanUrl != null) LiuxiaColors.Success else MaterialTheme.colorScheme.onSurfaceVariant
                         },
@@ -335,7 +347,7 @@ fun TransferScreen(
         item {
             LiuxiaHeroCard(
                 tone = if (isConnected || state.offlineLanUrl != null) LiuxiaHeroTone.EMERALD else LiuxiaHeroTone.OCEAN,
-                showRadarPulse = !isConnected
+                showRadarPulse = isActiveTab && !isConnected
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -550,7 +562,7 @@ fun TransferScreen(
             }
         }
 
-        // Active Transfer Progress with Live Speed & Smooth Animated Progress
+        // Active Transfer Progress with Live Speed, Smooth Animation & Cancel Button
         if (state.activeLabel.isNotBlank()) {
             item {
                 val smoothProgress by animateFloatAsState(
@@ -559,7 +571,14 @@ fun TransferScreen(
                     label = "transfer_progress_anim"
                 )
                 val speedText = if (state.activeSpeedBps > 0L) " · ${SafeFileNames.formatBytes(state.activeSpeedBps)}/秒" else ""
-                LiuxiaSectionCard(title = "${state.activeLabel}$speedText") {
+                LiuxiaSectionCard(
+                    title = "${state.activeLabel}$speedText",
+                    trailing = {
+                        TextButton(onClick = coordinator::cancelActiveTransfer) {
+                            Text("取消传输", color = LiuxiaColors.Danger)
+                        }
+                    }
+                ) {
                     LinearProgressIndicator(
                         progress = { smoothProgress },
                         color = MaterialTheme.colorScheme.primary,
@@ -619,7 +638,7 @@ fun TransferScreen(
                     LiuxiaPrimaryButton(
                         text = "发送",
                         icon = Icons.AutoMirrored.Rounded.Send,
-                        enabled = textDraft.isNotBlank() && isConnected,
+                        enabled = textDraft.isNotBlank() && (isConnected || state.offlineLanUrl != null),
                         onClick = {
                             if (coordinator.sendTextMessage(textDraft)) {
                                 textDraft = ""

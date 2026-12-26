@@ -1,6 +1,8 @@
 package com.liuxia.app
 
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -16,12 +18,15 @@ import androidx.compose.runtime.setValue
 import com.liuxia.core.ui.LiuxiaTheme
 
 class MainActivity : ComponentActivity() {
+    private var incomingShareUrisState = mutableStateOf<List<Uri>>(emptyList())
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
         }
+        handleIncomingShareIntent(intent)
 
         val app = application as LiuxiaApplication
         setContent {
@@ -29,6 +34,7 @@ class MainActivity : ComponentActivity() {
             var themePreset by remember { mutableStateOf(app.endpointStore.getThemePreset()) }
             var customAccentArgb by remember { mutableStateOf(app.endpointStore.getCustomAccentArgb()) }
             var hapticsEnabled by remember { mutableStateOf(app.endpointStore.isHapticsEnabled()) }
+            val incomingShares by incomingShareUrisState
             val systemDark = isSystemInDarkTheme()
             val resolvedDark = when (themeMode) {
                 "dark" -> true
@@ -68,6 +74,8 @@ class MainActivity : ComponentActivity() {
                     apiClient = app.apiClient,
                     processingWorkDir = app.processingWorkDir,
                     ocrRootDir = app.ocrRootDir,
+                    externalIncomingUris = incomingShares,
+                    onConsumeExternalIncomingUris = { incomingShareUrisState.value = emptyList() },
                     themeMode = themeMode,
                     themePreset = themePreset,
                     customAccentArgb = customAccentArgb,
@@ -91,6 +99,39 @@ class MainActivity : ComponentActivity() {
                     }
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val extracted: List<Uri> = when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val single = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                listOfNotNull(single)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+                }
+            }
+            else -> emptyList()
+        }
+        if (extracted.isNotEmpty()) {
+            incomingShareUrisState.value = extracted
         }
     }
 }

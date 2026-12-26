@@ -25,6 +25,7 @@ data class SelectableDeviceItem(
     val category: PickerCategory,
     val uri: Uri? = null,
     val filePath: String? = null,
+    val splitFilePaths: List<String> = emptyList(),
     val subtitle: String = ""
 )
 
@@ -118,7 +119,27 @@ class DeviceMediaRepository(private val context: Context) {
             MediaStore.Files.FileColumns.SIZE,
             MediaStore.Files.FileColumns.MIME_TYPE
         )
-        val selection = "${MediaStore.Files.FileColumns.MIME_TYPE} IN ('application/pdf','application/zip','text/plain','application/vnd.openxmlformats-officedocument.wordprocessingml.document')"
+        val mimeList = listOf(
+            "application/pdf",
+            "application/zip",
+            "application/x-zip-compressed",
+            "application/vnd.android.package-archive",
+            "application/epub+zip",
+            "text/plain",
+            "text/csv",
+            "text/markdown",
+            "application/msword",
+            "application/vnd.ms-excel",
+            "application/vnd.ms-powerpoint",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        ).joinToString(",") { "'$it'" }
+        val selection = "${MediaStore.Files.FileColumns.MIME_TYPE} IN ($mimeList) OR " +
+            "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.lxvault' OR " +
+            "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.apks' OR " +
+            "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.md' OR " +
+            "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.epub'"
         val out = mutableListOf<SelectableDeviceItem>()
         runCatching {
             context.contentResolver.query(
@@ -165,18 +186,39 @@ class InstalledApkExtractor(private val context: Context) {
         return packages
             .filter { (it.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) == 0 }
             .mapNotNull { info ->
-                val apkFile = info.sourceDir?.let(::File)?.takeIf { it.exists() && it.canRead() } ?: return@mapNotNull null
+                val baseApk = info.sourceDir?.let(::File)?.takeIf { it.exists() && it.canRead() } ?: return@mapNotNull null
+                val splitApks = info.splitSourceDirs
+                    ?.map(::File)
+                    ?.filter { it.exists() && it.canRead() && it.absolutePath != baseApk.absolutePath }
+                    .orEmpty()
                 val label = pm.getApplicationLabel(info).toString().ifBlank { info.packageName }
                 val version = runCatching { pm.getPackageInfo(info.packageName, 0).versionName.orEmpty() }.getOrDefault("")
-                SelectableDeviceItem(
-                    id = "APK_${info.packageName}",
-                    name = "${label}_${version.ifBlank { "base" }}.apk",
-                    sizeBytes = apkFile.length(),
-                    mimeType = "application/vnd.android.package-archive",
-                    category = PickerCategory.APPS,
-                    filePath = apkFile.absolutePath,
-                    subtitle = "${info.packageName}${if (version.isNotBlank()) " · v$version" else ""}"
-                )
+                val verTag = version.ifBlank { "base" }
+
+                if (splitApks.isNotEmpty()) {
+                    val allFiles = listOf(baseApk) + splitApks
+                    val totalRawBytes = allFiles.sumOf { it.length() }
+                    SelectableDeviceItem(
+                        id = "APK_${info.packageName}",
+                        name = "${label}_${verTag}.apks",
+                        sizeBytes = totalRawBytes,
+                        mimeType = "application/zip",
+                        category = PickerCategory.APPS,
+                        filePath = baseApk.absolutePath,
+                        splitFilePaths = allFiles.map { it.absolutePath },
+                        subtitle = "完整分包（${allFiles.size} 个 APK 自动打包 .apks）· ${info.packageName}"
+                    )
+                } else {
+                    SelectableDeviceItem(
+                        id = "APK_${info.packageName}",
+                        name = "${label}_${verTag}.apk",
+                        sizeBytes = baseApk.length(),
+                        mimeType = "application/vnd.android.package-archive",
+                        category = PickerCategory.APPS,
+                        filePath = baseApk.absolutePath,
+                        subtitle = "${info.packageName}${if (version.isNotBlank()) " · v$version" else ""}"
+                    )
+                }
             }
             .sortedBy { it.name.lowercase() }
     }

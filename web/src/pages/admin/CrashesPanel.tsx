@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   api,
+  formatLocalTime,
   type AuditLogInfo,
   type CrashReportInfo,
   type DiagnosticsSummary,
@@ -25,6 +26,14 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   ignored: { label: '已忽略', cls: '' }
 };
 
+function sliceToMaxUtf8Bytes(input: string, maxBytes: number): string {
+  const encoder = new TextEncoder();
+  const encoded = encoder.encode(input);
+  if (encoded.byteLength <= maxBytes) return input;
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  return decoder.decode(encoded.subarray(0, maxBytes));
+}
+
 export function CrashesPanel() {
   const [tab, setTab] = useState<DiagTab>('groups');
   const [crashes, setCrashes] = useState<CrashReportInfo[]>([]);
@@ -47,6 +56,8 @@ export function CrashesPanel() {
   const [editStatus, setEditStatus] = useState('open');
   const [editNote, setEditNote] = useState('');
   const [actionTip, setActionTip] = useState('');
+  const [errorTip, setErrorTip] = useState('');
+  const [busy, setBusy] = useState(false);
 
   const [rawLogFile, setRawLogFile] = useState<File | null>(null);
   const [rawLogInput, setRawLogInput] = useState('');
@@ -72,7 +83,7 @@ export function CrashesPanel() {
           if (fresh) setSelectedCrash(fresh);
         }
       })
-      .catch(() => {});
+      .catch((err) => setErrorTip(err instanceof Error ? err.message : '读取诊断日志失败'));
     api.adminListAuditLogs().then((res) => setLogs(res.logs || [])).catch(() => {});
   };
 
@@ -85,58 +96,86 @@ export function CrashesPanel() {
     setEditStatus(c.status || 'open');
     setEditNote(c.adminNote || '');
     setActionTip('');
+    setErrorTip('');
   };
 
   const handleSaveCrashStatus = async () => {
-    if (!selectedCrash) return;
+    if (!selectedCrash || busy) return;
+    setBusy(true);
+    setActionTip('');
+    setErrorTip('');
     try {
       await api.adminUpdateCrashStatus(selectedCrash.id, editStatus, editNote);
       setActionTip('处理状态与排查备注已保存');
       loadData();
     } catch (err) {
-      setActionTip(err instanceof Error ? err.message : '保存失败');
+      setErrorTip(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleResolveGroup = async (fp: string) => {
+    if (busy) return;
+    setBusy(true);
+    setActionTip('');
+    setErrorTip('');
     try {
       const res = await api.adminUpdateCrashGroupStatus(fp, 'resolved', '后台聚合一键标记已修复');
       setActionTip(`已将问题组 ${fp} 下共 ${res.affected} 条记录标记为「已修复」`);
       loadData();
     } catch (err) {
-      setActionTip(err instanceof Error ? err.message : '批量更新失败');
+      setErrorTip(err instanceof Error ? err.message : '批量更新失败');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleCreateCloudRuleForCrash = async (c: CrashReportInfo) => {
+    if (busy) return;
+    setBusy(true);
+    setActionTip('');
+    setErrorTip('');
     try {
+      const isGlassOrRender = /液态玻璃|渲染|gpu|render|shader|backdrop/i.test(
+        `${c.category} ${c.errorType} ${c.diagnosisSummary}`
+      );
+      const minSdk = c.androidSdk > 0 ? Math.max(21, c.androidSdk - 1) : 21;
+      const maxSdk = c.androidSdk > 0 ? Math.min(99, c.androidSdk + 1) : 37;
+      const configJson = isGlassOrRender
+        ? JSON.stringify({ lowPowerGlass: true })
+        : JSON.stringify({ disableHevcHardware: true, maxVideoHeight: 1080 });
+      const desc = isGlassOrRender ? '低功耗液态玻璃模式' : '禁用 HEVC 硬编并限制 1080p';
       await api.adminCreateCloudConfig({
-        ruleName: `自动降级_${c.deviceBrand}_${c.deviceModel}`.slice(0, 48),
+        ruleName: `自动降级_${c.deviceBrand || 'all'}_${c.deviceModel || 'all'}`.slice(0, 48),
         brandPattern: c.deviceBrand || '*',
         modelPattern: c.deviceModel || '*',
-        minSdk: Math.max(21, c.androidSdk - 1),
-        maxSdk: Math.min(99, c.androidSdk + 1),
-        configJson: JSON.stringify({ disableHevcHardware: true, maxVideoHeight: 1080 }),
+        minSdk,
+        maxSdk,
+        configJson,
         priority: 10,
         enabled: true
       });
-      setActionTip(`已为机型「${c.deviceBrand} ${c.deviceModel}」一键下发云控降级规则（禁用 HEVC 硬编并限制 1080p）`);
+      setActionTip(`已为机型「${c.deviceBrand || '*'} ${c.deviceModel || '*'}」一键下发云控降级规则（${desc}）`);
     } catch (err) {
-      setActionTip(err instanceof Error ? err.message : '下发云控规则失败');
+      setErrorTip(err instanceof Error ? err.message : '下发云控规则失败');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleAnalyzeRawLog = async () => {
     if (!rawLogInput.trim() && !rawNoteInput.trim()) return;
     setAnalyzing(true);
+    setErrorTip('');
     try {
       const res = await api.adminAnalyzeLog({
-        stackTrace: rawLogInput,
+        stackTrace: sliceToMaxUtf8Bytes(rawLogInput, 96 * 1024),
         userNote: rawNoteInput
       });
       setLiveAnalysis(res);
     } catch (err) {
-      setActionTip(err instanceof Error ? err.message : '解析失败');
+      setErrorTip(err instanceof Error ? err.message : '解析失败');
     } finally {
       setAnalyzing(false);
     }
@@ -144,20 +183,44 @@ export function CrashesPanel() {
 
   const handleExportJson = () => {
     const blob = new Blob([JSON.stringify(crashes, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = `liuxia-diagnostics-${Date.now()}.json`;
     a.click();
-    URL.revokeObjectURL(a.href);
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
 
   const handlePruneResolved = async () => {
+    if (!window.confirm('确认永久清理所有「已修复」与「已忽略」的诊断日志吗？')) return;
+    setBusy(true);
+    setActionTip('');
+    setErrorTip('');
     try {
       const res = await api.adminPruneResolvedCrashes();
       setActionTip(`已清理 ${res.deleted} 条已解决/已忽略的诊断记录`);
       loadData();
     } catch (err) {
-      setActionTip(err instanceof Error ? err.message : '清理失败');
+      setErrorTip(err instanceof Error ? err.message : '清理失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteSingleCrash = async (crashId: number) => {
+    if (!window.confirm(`确认删除诊断工单 #${crashId} 吗？`)) return;
+    setBusy(true);
+    setActionTip('');
+    setErrorTip('');
+    try {
+      await api.adminDeleteCrash(crashId);
+      setSelectedCrash(null);
+      setActionTip(`已删除工单 #${crashId}`);
+      loadData();
+    } catch (err) {
+      setErrorTip(err instanceof Error ? err.message : '删除记录失败');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -174,7 +237,7 @@ export function CrashesPanel() {
           <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportJson}>
             导出 JSON
           </button>
-          <button type="button" className="btn btn-outline btn-sm" onClick={() => void handlePruneResolved()}>
+          <button type="button" className="btn btn-outline btn-sm" disabled={busy} onClick={() => void handlePruneResolved()}>
             清理已解决
           </button>
           <button type="button" className="btn btn-primary btn-sm" onClick={loadData}>
@@ -183,11 +246,8 @@ export function CrashesPanel() {
         </div>
       </div>
 
-      {actionTip && (
-        <div className="badge badge-success" style={{ padding: '7px 12px', justifySelf: 'start' }}>
-          {actionTip}
-        </div>
-      )}
+      {actionTip && <div className="notice-banner notice-banner-success">{actionTip}</div>}
+      {errorTip && <div className="notice-banner notice-banner-danger">{errorTip}</div>}
 
       {/* Balanced 4-Column Architectural Hairline Strip */}
       <div className="metric-strip" role="region" aria-label="诊断指标摘要">
@@ -285,6 +345,7 @@ export function CrashesPanel() {
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
+                          disabled={busy}
                           onClick={() => void handleResolveGroup(g.fingerprint)}
                         >
                           批量标记已修复
@@ -381,7 +442,7 @@ export function CrashesPanel() {
                       onClick={() => openCrashDetail(c)}
                     >
                       <th className="mono" style={{ fontSize: 12 }}>
-                        #{c.id} · {c.createdAt.replace('T', ' ').slice(5, 19)}
+                        #{c.id} · {formatLocalTime(c.createdAt).slice(5)}
                       </th>
                       <td data-label="级别 / 状态">
                         <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
@@ -439,7 +500,7 @@ export function CrashesPanel() {
                   </h2>
                   <div className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)', marginBlockStart: 3 }}>
                     指纹 #{selectedCrash.fingerprint} · {selectedCrash.deviceBrand} {selectedCrash.deviceModel} · API{' '}
-                    {selectedCrash.androidSdk} · v{selectedCrash.appVersion}
+                    {selectedCrash.androidSdk} · v{selectedCrash.appVersion} · {formatLocalTime(selectedCrash.createdAt)}
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -447,6 +508,7 @@ export function CrashesPanel() {
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
+                      disabled={busy}
                       onClick={() => void handleCreateCloudRuleForCrash(selectedCrash)}
                     >
                       一键下发该机型云控降级规则
@@ -455,11 +517,8 @@ export function CrashesPanel() {
                   <button
                     type="button"
                     className="btn btn-danger btn-sm"
-                    onClick={async () => {
-                      await api.adminDeleteCrash(selectedCrash.id);
-                      setSelectedCrash(null);
-                      loadData();
-                    }}
+                    disabled={busy}
+                    onClick={() => void handleDeleteSingleCrash(selectedCrash.id)}
                   >
                     删除记录
                   </button>
@@ -536,11 +595,11 @@ export function CrashesPanel() {
                 <input
                   className="input"
                   style={{ flex: 1, minInlineSize: 220 }}
-                  placeholder="填写排查结论或修复版本号（如 v1.2.1 已修复）"
+                  placeholder="填写排查结论或修复版本号（如 v1.3.0 已修复）"
                   value={editNote}
                   onChange={(e) => setEditNote(e.target.value)}
                 />
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleSaveCrashStatus()}>
+                <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void handleSaveCrashStatus()}>
                   保存处理状态
                 </button>
               </div>
@@ -562,14 +621,14 @@ export function CrashesPanel() {
           <FileDropInput
             id="admin-raw-log-file"
             label="拖入本地诊断日志文件（.txt / .log），或在下方直接粘贴"
-            hint="文件仅在当前解析请求中处理，不会落盘保存"
+            hint="文件仅在当前解析请求中处理，超出 96 KB 会自动截取前段，不会落盘保存"
             accept=".txt,.log,text/plain"
             file={rawLogFile}
             onChange={async (f) => {
               setRawLogFile(f);
               if (!f) return;
               const txt = await f.text();
-              setRawLogInput(txt.slice(0, 60000));
+              setRawLogInput(sliceToMaxUtf8Bytes(txt, 96 * 1024));
             }}
           />
 
@@ -649,7 +708,7 @@ export function CrashesPanel() {
               {logs.map((l) => (
                 <tr key={l.id}>
                   <th className="mono" style={{ fontSize: 12 }}>
-                    {l.createdAt.replace('T', ' ').slice(0, 19)}
+                    {formatLocalTime(l.createdAt)}
                   </th>
                   <td data-label="管理员">{l.adminUser}</td>
                   <td data-label="操作项" className="mono">

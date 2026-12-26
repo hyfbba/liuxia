@@ -153,6 +153,13 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 
 	evicted := h.register(peer)
 	for _, old := range evicted {
+		old.writeMu.Lock()
+		_ = old.ws.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(4001, "duplicate_session"),
+			time.Now().Add(time.Second),
+		)
+		old.writeMu.Unlock()
 		_ = old.ws.Close()
 	}
 
@@ -210,16 +217,19 @@ func (h *Hub) register(p *peerConn) []*peerConn {
 
 	var evicted []*peerConn
 	if p.clientID != "" {
-		if grp := h.lanGroups[p.lanGroup]; grp != nil {
-			for oldID, oldPeer := range grp {
-				if oldPeer.clientID == p.clientID {
-					delete(grp, oldID)
-					delete(h.peers, oldID)
-					if oldPeer.pairCode != "" && h.pairCodes[oldPeer.pairCode] == oldID {
-						delete(h.pairCodes, oldPeer.pairCode)
+		for oldID, oldPeer := range h.peers {
+			if oldPeer.clientID == p.clientID {
+				delete(h.peers, oldID)
+				if oldGrp := h.lanGroups[oldPeer.lanGroup]; oldGrp != nil {
+					delete(oldGrp, oldID)
+					if len(oldGrp) == 0 {
+						delete(h.lanGroups, oldPeer.lanGroup)
 					}
-					evicted = append(evicted, oldPeer)
 				}
+				if oldPeer.pairCode != "" && h.pairCodes[oldPeer.pairCode] == oldID {
+					delete(h.pairCodes, oldPeer.pairCode)
+				}
+				evicted = append(evicted, oldPeer)
 			}
 		}
 	}
@@ -252,6 +262,11 @@ func (h *Hub) unregister(p *peerConn) {
 		delete(grp, p.id)
 		if len(grp) == 0 {
 			delete(h.lanGroups, p.lanGroup)
+		}
+	}
+	for sid, sess := range h.sessions {
+		if sess.peerA == p.id || sess.peerB == p.id {
+			delete(h.sessions, sid)
 		}
 	}
 	h.mu.Unlock()
@@ -364,13 +379,22 @@ func (h *Hub) handleMessage(sender *peerConn, msg Message) {
 			peerB:     sender.id,
 			expiresAt: time.Now().Add(sessionTTL),
 		}
-		// Consume active pair codes once paired so a one-time code cannot be replayed
+		// Rotate sender's one-time pair code immediately so the old code cannot be replayed while keeping a fresh code visible.
 		if sender.pairCode != "" && h.pairCodes[sender.pairCode] == sender.id {
 			delete(h.pairCodes, sender.pairCode)
-			sender.pairCode = ""
 		}
+		sender.pairCode = h.generateUniqueCodeLocked()
+		sender.pairExp = time.Now().Add(pairCodeTTL)
+		h.pairCodes[sender.pairCode] = sender.id
+		freshCode, freshExp := sender.pairCode, sender.pairExp.UnixMilli()
 		h.sessions[sess.id] = sess
 		h.mu.Unlock()
+
+		_ = sender.send(Message{
+			Type:          "PAIR_CODE_UPDATED",
+			PairCode:      freshCode,
+			PairExpiresAt: freshExp,
+		})
 
 		_ = requester.send(Message{
 			Type:           "PAIR_ESTABLISHED",
@@ -479,13 +503,15 @@ func (h *Hub) ValidateSession(sessionID, token string) bool {
 }
 
 func (h *Hub) Stats() SignalStats {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return SignalStats{
+	h.mu.Lock()
+	h.pruneExpiredLocked(time.Now())
+	stats := SignalStats{
 		OnlinePeers:    len(h.peers),
 		ActiveLanRooms: len(h.lanGroups),
 		PairedSessions: len(h.sessions),
 	}
+	h.mu.Unlock()
+	return stats
 }
 
 func (h *Hub) ListLivePeers() []LivePeerSnapshot {
@@ -564,7 +590,7 @@ func (h *Hub) allowPairRequest(p *peerConn) bool {
 }
 
 func (h *Hub) generateUniqueCodeLocked() string {
-	for i := 0; i < 32; i++ {
+	for i := 0; i < 64; i++ {
 		n, err := rand.Int(rand.Reader, big.NewInt(1000000))
 		if err != nil {
 			continue
@@ -574,7 +600,14 @@ func (h *Hub) generateUniqueCodeLocked() string {
 			return code
 		}
 	}
-	return fmt.Sprintf("%06d", time.Now().UnixNano()%1000000)
+	base := int(time.Now().UnixNano() % 1000000)
+	for offset := 0; offset < 10000; offset++ {
+		code := fmt.Sprintf("%06d", (base+offset)%1000000)
+		if _, exists := h.pairCodes[code]; !exists {
+			return code
+		}
+	}
+	return fmt.Sprintf("%06d", base)
 }
 
 func (h *Hub) extractIP(r *http.Request) string {

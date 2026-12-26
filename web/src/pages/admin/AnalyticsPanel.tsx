@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { api, type AnalyticsOverview } from '../../api/client';
+import { api, formatLocalTime, type AnalyticsOverview } from '../../api/client';
 
 const DONUT_COLORS = ['#0a0a0a', '#52525b', '#15803d', '#a1a1aa', '#d4d4d8'];
 
@@ -7,6 +7,7 @@ const EVENT_LABELS: Record<string, string> = {
   web_visit: '官网/网页访问',
   apk_download: '安装包下载',
   signal_connect: '局域网互传建连',
+  relay_connect: '跨网加密转发',
   app_launch: '安卓启动检查',
   diagnostic_upload: '诊断日志上传'
 };
@@ -35,6 +36,7 @@ export function AnalyticsPanel() {
   const [targetIp, setTargetIp] = useState('');
   const [clearGeoCache, setClearGeoCache] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [dialogError, setDialogError] = useState('');
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const pressedOutsideRef = useRef(false);
@@ -42,19 +44,19 @@ export function AnalyticsPanel() {
   const clearGeoSwitchId = useId();
   const targetIpInputId = useId();
 
-  const load = (d = days) => {
+  const load = (d = days, prov = selectedProvince) => {
     setLoading(true);
     setError('');
     api
-      .adminAnalytics(d)
+      .adminAnalytics(d, prov)
       .then(setData)
       .catch((err) => setError(err instanceof Error ? err.message : '加载用户与地域数据失败'))
       .finally(() => setLoading(false));
   };
 
   useEffect(() => {
-    load(days);
-  }, [days]);
+    load(days, selectedProvince);
+  }, [days, selectedProvince]);
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -98,18 +100,20 @@ export function AnalyticsPanel() {
     setCleanupMode(presetMode);
     setTargetIp(presetIp || (presetMode === 'ip' ? distinctRecentIps[0] || '' : ''));
     setClearGeoCache(false);
+    setDialogError('');
     setError('');
     setClearDialogOpen(true);
   };
 
   const handleDeleteSingle = async (id: number) => {
+    if (!window.confirm(`确认删除访问记录 #${id} 吗？`)) return;
     setDeletingId(id);
     setError('');
     setNotice('');
     try {
       await api.adminDeleteVisit(id);
       setNotice(`已删除访问记录 #${id}`);
-      load(days);
+      load(days, selectedProvince);
     } catch (err) {
       setError(err instanceof Error ? err.message : '删除访问记录失败');
     } finally {
@@ -119,10 +123,11 @@ export function AnalyticsPanel() {
 
   const handleConfirmClear = async () => {
     if (cleanupMode === 'ip' && !targetIp.trim()) {
-      setError('请先填写或选择一个要清理的 IP 地址');
+      setDialogError('请先填写或选择一个要清理的 IP 地址');
       return;
     }
     setClearing(true);
+    setDialogError('');
     setError('');
     setNotice('');
     try {
@@ -136,6 +141,7 @@ export function AnalyticsPanel() {
               : { mode: 'all' as const, clearGeoCache };
       const res = await api.adminClearAnalytics(payload);
       setClearDialogOpen(false);
+      const nextProv = cleanupMode === 'all' ? '' : selectedProvince;
       if (cleanupMode === 'all') {
         setSelectedProvince('');
         setSearchIp('');
@@ -145,9 +151,9 @@ export function AnalyticsPanel() {
           ? `已成功清理 ${res.deleted} 条访问与 IP 记录${clearGeoCache ? '（并刷新归属地缓存）' : ''}`
           : '没有符合条件的记录需要清理'
       );
-      load(days);
+      load(days, nextProv);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '清理访问记录失败');
+      setDialogError(err instanceof Error ? err.message : '清理访问记录失败');
     } finally {
       setClearing(false);
     }
@@ -212,7 +218,7 @@ export function AnalyticsPanel() {
               近 {d} 天
             </button>
           ))}
-          <button type="button" className="btn btn-outline btn-sm" onClick={() => load(days)}>
+          <button type="button" className="btn btn-outline btn-sm" onClick={() => load(days, selectedProvince)}>
             刷新
           </button>
           <button
@@ -226,8 +232,8 @@ export function AnalyticsPanel() {
         </div>
       </div>
 
-      {error && <div className="badge badge-danger" style={{ padding: '8px 14px', justifySelf: 'start' }}>{error}</div>}
-      {notice && <div className="badge badge-success" style={{ padding: '8px 14px', justifySelf: 'start' }}>{notice}</div>}
+      {error && <div className="notice-banner notice-banner-danger">{error}</div>}
+      {notice && <div className="notice-banner notice-banner-success">{notice}</div>}
 
       {/* Balanced 3x2 Architectural Hairline KPI Strip */}
       <div className="metric-strip metric-strip-3" role="region" aria-label="用户规模指标">
@@ -551,7 +557,7 @@ export function AnalyticsPanel() {
               {filteredVisits.map((v) => (
                 <tr key={v.id}>
                   <th className="mono" style={{ fontSize: 12 }}>
-                    {v.createdAt.replace('T', ' ').slice(0, 19)}
+                    {formatLocalTime(v.createdAt)}
                   </th>
                   <td data-label="来源 IP" className="mono">
                     {v.ip}
@@ -709,6 +715,8 @@ export function AnalyticsPanel() {
               onChange={(e) => setClearGeoCache(e.target.checked)}
             />
           </div>
+
+          {dialogError && <div className="notice-banner notice-banner-danger">{dialogError}</div>}
         </div>
 
         <div className="modal-footer">

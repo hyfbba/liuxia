@@ -105,6 +105,7 @@ interface PendingReceiveState {
   items: Map<number, FileOfferItem>;
   writers: Map<number, FileSystemWritableFileStream | null>;
   writeBuffers: Map<number, { parts: Uint8Array[]; bytes: number }>;
+  blobAccumulators: Map<number, { parts: Uint8Array[]; bytes: number }>;
   finalNames: Map<number, string>;
   hashers: Map<number, StreamingSha256 | null>;
   chunks: Map<number, Uint8Array[]>;
@@ -123,9 +124,11 @@ const ICE_TIMEOUT_MS = 15_000;
 const EXTRA_DATA_LANE_COUNT = 1;
 const LANE_HIGH_WATER_BYTES = 2 * 1024 * 1024;
 const LANE_LOW_WATER_BYTES = 512 * 1024;
+const SEND_STALL_TIMEOUT_MS = 30_000;
 const DISK_READ_BATCH_BYTES = 4 * 1024 * 1024;
 const DISK_WRITE_BATCH_BYTES = 4 * 1024 * 1024;
-const HARDWARE_HASH_MAX_BYTES = 256 * 1024 * 1024;
+const BLOB_COMPACT_BATCH_BYTES = 4 * 1024 * 1024;
+const HARDWARE_HASH_MAX_BYTES = 128 * 1024 * 1024;
 const PROGRESS_THROTTLE_MS = 100;
 const SIGNAL_HEARTBEAT_MS = 14_000;
 
@@ -134,15 +137,16 @@ const DOMESTIC_ICE_SERVERS: RTCIceServer[] = [
 ];
 
 function getOrCreateStableClientId(): string {
-  const key = 'liuxia_web_client_id';
+  // Per-tab sessionStorage avoids two open tabs evicting each other in a 2.5s reconnect loop
+  const key = 'liuxia_web_tab_client_id';
   try {
-    const existing = window.localStorage.getItem(key);
+    const existing = window.sessionStorage.getItem(key);
     if (existing && existing.length >= 8) return existing;
     const fresh =
       typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID().replace(/-/g, '').slice(0, 24)
         : `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-    window.localStorage.setItem(key, fresh);
+    window.sessionStorage.setItem(key, fresh);
     return fresh;
   } catch {
     return `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
@@ -161,7 +165,6 @@ export class TransferClient {
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
   private dataLanes: RTCDataChannel[] = [];
-  private laneCursor = 0;
   private iceTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private reconnectTimer: number | null = null;
@@ -190,11 +193,13 @@ export class TransferClient {
   private relayOpen = false;
   private relayEncCounter = 1;
   private rxQueue: Promise<void> = Promise.resolve();
+  private txQueue: Promise<void> = Promise.resolve();
 
   private pendingSendOffers = new Map<
     string,
     { files: Map<number, File>; cancelled: boolean }
   >();
+  private awaitingAck = new Map<string, { fileName: string; totalBytes: number; sha256: string }>();
   private activeReceive: PendingReceiveState | null = null;
 
   constructor(
@@ -219,7 +224,7 @@ export class TransferClient {
       this.callbacks.onError?.('当前没有可切换的配对会话，请先重新配对');
       return;
     }
-    this.strictLanOnly = false;
+    // Scoped to THIS session only: do NOT permanently disable strictLanOnly for future sessions
     await this.activateRelayFallback(true);
   }
 
@@ -258,13 +263,17 @@ export class TransferClient {
     ws.onerror = () => {
       this.callbacks.onError?.('信令连接短暂波动，正在自动重连...');
     };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (this.ws === ws) {
         this.ws = null;
       }
       if (this.heartbeatTimer !== null) {
         window.clearInterval(this.heartbeatTimer);
         this.heartbeatTimer = null;
+      }
+      if (ev.code === 4001) {
+        this.callbacks.onError?.('该设备已在另一个标签页打开互传，当前页已暂停自动重连');
+        return;
       }
       if (!this.manualDisconnect && this.lastBaseOrigin) {
         this.reconnectTimer = window.setTimeout(() => {
@@ -348,6 +357,9 @@ export class TransferClient {
     offer: FileOffer,
     targetDir: FileSystemDirectoryHandle | null = null
   ): Promise<void> {
+    if (this.activeReceive) {
+      await this.abortActiveReceive();
+    }
     const items = new Map<number, FileOfferItem>();
     for (const item of offer.items) {
       items.set(item.fileId, item);
@@ -369,6 +381,7 @@ export class TransferClient {
       items,
       writers: new Map(),
       writeBuffers: new Map(),
+      blobAccumulators: new Map(),
       finalNames: new Map(),
       hashers: new Map(),
       chunks: new Map(),
@@ -389,6 +402,29 @@ export class TransferClient {
     });
   }
 
+  private async abortActiveReceive(): Promise<void> {
+    const rx = this.activeReceive;
+    this.activeReceive = null;
+    if (!rx) return;
+    for (const [fid, writer] of rx.writers.entries()) {
+      if (writer) {
+        try {
+          await writer.abort();
+        } catch {
+          // ignore
+        }
+        const finalName = rx.finalNames.get(fid);
+        if (rx.targetDir && finalName) {
+          try {
+            await rx.targetDir.removeEntry(finalName);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+
   async rejectOffer(transferId: string): Promise<void> {
     await this.sendAppControl({
       type: 'FILE_REJECT',
@@ -403,22 +439,30 @@ export class TransferClient {
       sending.cancelled = true;
     }
     if (this.activeReceive?.transferId === transferId) {
-      for (const writer of this.activeReceive.writers.values()) {
-        if (writer) {
-          try {
-            await writer.abort();
-          } catch {
-            // ignore
-          }
-        }
+      const rx = this.activeReceive;
+      for (const [fid, item] of rx.items.entries()) {
+        this.callbacks.onProgress?.({
+          transferId,
+          fileId: fid,
+          fileName: rx.finalNames.get(fid) || sanitizeFileName(item.name),
+          direction: 'receive',
+          transferredBytes: rx.receivedBytes.get(fid) || 0,
+          totalBytes: item.size,
+          bytesPerSec: 0,
+          status: 'cancelled'
+        });
       }
-      this.activeReceive = null;
+      await this.abortActiveReceive();
     }
-    await this.sendAppControl({
-      type: 'TRANSFER_CANCEL',
-      transferId,
-      reason: '用户主动取消传输'
-    });
+    try {
+      await this.sendAppControl({
+        type: 'TRANSFER_CANCEL',
+        transferId,
+        reason: '用户主动取消传输'
+      });
+    } catch {
+      // ignore if transport already closed
+    }
   }
 
   async sendText(text: string): Promise<void> {
@@ -490,7 +534,6 @@ export class TransferClient {
       }
     }
     this.dataLanes = [];
-    this.laneCursor = 0;
     this.dc?.close();
     this.pc?.close();
     this.relayWs?.close();
@@ -502,18 +545,19 @@ export class TransferClient {
     this.relayOpen = false;
     this.remoteDescReady = false;
     this.rxQueue = Promise.resolve();
+    this.txQueue = Promise.resolve();
+    for (const offer of this.pendingSendOffers.values()) {
+      offer.cancelled = true;
+    }
+    this.pendingSendOffers.clear();
+    this.awaitingAck.clear();
     if (clearPendingQueues) {
       this.pendingRemoteOffer = null;
       this.pendingRemoteIce = [];
       this.pendingRemoteJwk = null;
     }
     if (this.activeReceive) {
-      for (const writer of this.activeReceive.writers.values()) {
-        if (writer) {
-          void writer.abort().catch(() => {});
-        }
-      }
-      this.activeReceive = null;
+      void this.abortActiveReceive();
     }
   }
 
@@ -586,7 +630,18 @@ export class TransferClient {
         await this.onRemoteEcdhKey(msgSessionId, msg.payload as JsonWebKey);
         break;
       case 'RELAY_FALLBACK':
-        this.strictLanOnly = false;
+        if (this.strictLanOnly) {
+          if (this.iceTimer !== null) {
+            window.clearTimeout(this.iceTimer);
+            this.iceTimer = null;
+          }
+          this.channelMode = 'lan_failed';
+          this.emitSessionState(false);
+          this.callbacks.onError?.(
+            '对方请求切换跨网加密转发，已按「严格仅局域网直连」拦截服务器流量；若你同意本次走跨网纯内存加密转发，请点击「临时开启跨网加密转发」。'
+          );
+          break;
+        }
         await this.activateRelayFallback(false);
         break;
       case 'ERROR':
@@ -858,6 +913,9 @@ export class TransferClient {
     dc.onclose = () => {
       this.dataLanes = this.dataLanes.filter((lane) => lane !== dc);
       if (this.dc === dc && this.channelMode === 'lan_webrtc') {
+        for (const offer of this.pendingSendOffers.values()) {
+          offer.cancelled = true;
+        }
         this.channelMode = 'idle';
         this.emitSessionState(false);
       }
@@ -898,13 +956,6 @@ export class TransferClient {
     };
   }
 
-  private getOpenLanes(): RTCDataChannel[] {
-    const bulkOpen = this.dataLanes.filter((l) => l !== this.dc && l.readyState === 'open');
-    if (bulkOpen.length > 0) return bulkOpen;
-    if (this.dc && this.dc.readyState === 'open') return [this.dc];
-    return [];
-  }
-
   private async activateRelayFallback(notifyPeer: boolean): Promise<void> {
     if (this.channelMode === 'relay_encrypted' || this.relayWs || !this.sessionId || !this.relayToken) {
       return;
@@ -926,6 +977,13 @@ export class TransferClient {
     this.dc = null;
     this.pc = null;
 
+    if (typeof crypto === 'undefined' || !crypto.subtle) {
+      this.channelMode = 'lan_failed';
+      this.emitSessionState(false);
+      this.callbacks.onError?.('当前页面处于非 HTTPS 环境，无法进行端到端加密密钥协商，请使用 HTTPS 访问或手机端纯内网双向传');
+      return;
+    }
+
     if (notifyPeer) {
       this.sendSignal({
         type: 'RELAY_FALLBACK',
@@ -934,7 +992,8 @@ export class TransferClient {
       });
     }
 
-    const wsOrigin = window.location.origin.replace(/^http/i, 'ws');
+    const base = this.lastBaseOrigin || window.location.origin;
+    const wsOrigin = base.replace(/^http/i, 'ws');
     const url = `${wsOrigin}/api/v1/ws/relay/${encodeURIComponent(
       this.sessionId
     )}?token=${encodeURIComponent(this.relayToken)}`;
@@ -946,6 +1005,12 @@ export class TransferClient {
     rws.onopen = () => {
       this.relayOpen = true;
       this.tryMarkRelayEncryptedReady();
+    };
+
+    rws.onerror = () => {
+      if (this.relayWs === rws) {
+        this.callbacks.onError?.('无法建立跨网转发连接（服务器可能已关闭跨网转发或并发已满），请改用同一 Wi-Fi 局域网直连');
+      }
     };
 
     rws.onmessage = (ev) => {
@@ -975,10 +1040,16 @@ export class TransferClient {
       }
     };
 
-    rws.onclose = () => {
+    rws.onclose = (ev) => {
       if (this.relayWs === rws) {
         this.relayWs = null;
         this.relayOpen = false;
+        for (const offer of this.pendingSendOffers.values()) {
+          offer.cancelled = true;
+        }
+        if (ev.reason === 'relay_disabled') {
+          this.callbacks.onError?.('服务器已关闭跨网加密转发，当前仅支持局域网点对点直连');
+        }
         this.channelMode = 'idle';
         this.emitSessionState(false);
       }
@@ -987,81 +1058,120 @@ export class TransferClient {
 
   private async sendAppControl(obj: Record<string, unknown>): Promise<void> {
     const raw = JSON.stringify(obj);
-    if (this.channelMode === 'lan_webrtc' && this.dc && this.dc.readyState === 'open') {
+    if (this.channelMode === 'lan_webrtc') {
+      if (!this.dc || this.dc.readyState !== 'open') {
+        throw new Error('局域网控制通道已断开');
+      }
       this.dc.send(raw);
       return;
     }
-    if (this.channelMode === 'relay_encrypted' && this.relayWs && this.relayWs.readyState === WebSocket.OPEN) {
+    if (this.channelMode === 'relay_encrypted') {
+      if (!this.relayWs || this.relayWs.readyState !== WebSocket.OPEN) {
+        throw new Error('跨网加密转发通道已断开');
+      }
       if (!this.relayAesKey) {
         throw new Error('端到端加密尚未完成握手，拒绝明文发送');
       }
       this.relayWs.send(await encryptRelayText(this.relayAesKey, raw));
+      return;
     }
+    throw new Error('传输通道尚未建立或已断开');
   }
 
-  private pickLeastBufferedLane(lanes: RTCDataChannel[]): RTCDataChannel {
-    if (lanes.length === 1) return lanes[0];
-    let best = lanes[this.laneCursor % lanes.length];
-    for (let i = 0; i < lanes.length; i++) {
-      const candidate = lanes[(this.laneCursor + i) % lanes.length];
-      if (candidate.bufferedAmount < best.bufferedAmount) {
-        best = candidate;
+  private pickTransferLane(): RTCDataChannel | null {
+    const bulkOpen = this.dataLanes.find((l) => l !== this.dc && l.readyState === 'open');
+    if (bulkOpen) return bulkOpen;
+    if (this.dc && this.dc.readyState === 'open') return this.dc;
+    return null;
+  }
+
+  private async waitForLaneBufferBelow(
+    lane: RTCDataChannel,
+    thresholdBytes: number,
+    isCancelled: () => boolean
+  ): Promise<void> {
+    const deadline = performance.now() + SEND_STALL_TIMEOUT_MS;
+    while (lane.bufferedAmount > thresholdBytes) {
+      if (isCancelled()) return;
+      if (this.channelMode !== 'lan_webrtc' || lane.readyState !== 'open') {
+        throw new Error('局域网数据通道中断，已终止传输以防止文件残缺');
       }
+      if (performance.now() >= deadline) {
+        throw new Error('局域网传输缓冲超时（对端接收停滞），已中止以防截断');
+      }
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        let timerId = 0;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timerId);
+          lane.removeEventListener('bufferedamountlow', finish);
+          lane.removeEventListener('close', finish);
+          resolve();
+        };
+        lane.addEventListener('bufferedamountlow', finish, { once: true });
+        lane.addEventListener('close', finish, { once: true });
+        timerId = window.setTimeout(finish, 40);
+      });
     }
-    this.laneCursor = (this.laneCursor + 1) % lanes.length;
-    return best;
   }
 
-  private async sendBinaryPayload(frame: Uint8Array): Promise<void> {
+  private async sendBinaryPayload(
+    frame: Uint8Array,
+    pinnedLane: RTCDataChannel | null,
+    isCancelled: () => boolean
+  ): Promise<void> {
     if (this.channelMode === 'lan_webrtc') {
-      const lanes = this.getOpenLanes();
-      if (lanes.length === 0) return;
+      const lane = pinnedLane && pinnedLane.readyState === 'open' ? pinnedLane : null;
+      if (!lane) {
+        throw new Error('局域网数据通道已断开，请重新配对后再试');
+      }
 
-      let chosen = this.pickLeastBufferedLane(lanes);
-      if (chosen.bufferedAmount > LANE_HIGH_WATER_BYTES) {
-        await new Promise<void>((resolve) => {
-          let settled = false;
-          const finish = () => {
-            if (settled) return;
-            settled = true;
-            for (const l of lanes) {
-              l.removeEventListener('bufferedamountlow', finish);
-            }
-            resolve();
-          };
-          for (const l of lanes) {
-            l.addEventListener('bufferedamountlow', finish, { once: true });
-          }
-          window.setTimeout(finish, 60);
-        });
-        const freshLanes = this.getOpenLanes();
-        if (freshLanes.length === 0) return;
-        chosen = this.pickLeastBufferedLane(freshLanes);
+      if (lane.bufferedAmount > LANE_HIGH_WATER_BYTES) {
+        await this.waitForLaneBufferBelow(lane, LANE_LOW_WATER_BYTES, isCancelled);
+      }
+      if (isCancelled()) return;
+      if (lane.readyState !== 'open' || this.channelMode !== 'lan_webrtc') {
+        throw new Error('局域网数据通道已断开，已中止传输');
       }
 
       if (frame.byteOffset === 0 && frame.byteLength === frame.buffer.byteLength) {
-        chosen.send(frame.buffer as ArrayBuffer);
+        lane.send(frame.buffer as ArrayBuffer);
       } else {
-        chosen.send(toArrayBuffer(frame));
+        lane.send(toArrayBuffer(frame));
       }
       return;
     }
 
-    if (this.channelMode === 'relay_encrypted' && this.relayWs && this.relayWs.readyState === WebSocket.OPEN) {
+    if (this.channelMode === 'relay_encrypted') {
       if (!this.relayAesKey) {
         throw new Error('端到端加密尚未完成握手，拒绝明文转发');
       }
-      while (this.relayWs.bufferedAmount > LANE_HIGH_WATER_BYTES * 2) {
-        await new Promise((r) => window.setTimeout(r, 8));
+      const deadline = performance.now() + SEND_STALL_TIMEOUT_MS;
+      while (this.relayWs && this.relayWs.readyState === WebSocket.OPEN && this.relayWs.bufferedAmount > LANE_HIGH_WATER_BYTES) {
+        if (isCancelled()) return;
+        if (performance.now() >= deadline) {
+          throw new Error('跨网转发发送超时，请检查网络连接');
+        }
+        await new Promise((r) => window.setTimeout(r, 12));
+      }
+      if (isCancelled()) return;
+      const ws = this.relayWs;
+      if (!ws || ws.readyState !== WebSocket.OPEN || this.channelMode !== 'relay_encrypted') {
+        throw new Error('跨网加密转发连接已断开');
       }
       const enc = await encryptRelayBinary(this.relayAesKey, frame, this.relayEncCounter++);
       this.serverRelayBytes += enc.byteLength;
       if (enc.byteOffset === 0 && enc.byteLength === enc.buffer.byteLength) {
-        this.relayWs.send(enc.buffer as ArrayBuffer);
+        ws.send(enc.buffer as ArrayBuffer);
       } else {
-        this.relayWs.send(toArrayBuffer(enc));
+        ws.send(toArrayBuffer(enc));
       }
+      return;
     }
+
+    throw new Error('传输通道已断开');
   }
 
   private async handleAppControl(msg: Record<string, unknown>): Promise<void> {
@@ -1078,13 +1188,34 @@ export class TransferClient {
       case 'FILE_ACCEPT': {
         const transferId = String(msg.transferId || '');
         const acceptedIds = new Set<number>((msg.acceptedFileIds as number[]) || []);
-        await this.streamAcceptedFiles(transferId, acceptedIds);
+        // Dispatch file streaming onto independent txQueue so incoming TRANSFER_CANCEL/FILE_ACK/TEXT never deadlock!
+        this.txQueue = this.txQueue
+          .then(() => this.streamAcceptedFiles(transferId, acceptedIds))
+          .catch((err) => {
+            this.callbacks.onError?.(err instanceof Error ? err.message : '发送文件失败');
+          });
         break;
       }
 
       case 'FILE_REJECT': {
         const transferId = String(msg.transferId || '');
-        this.pendingSendOffers.delete(transferId);
+        const rejected = this.pendingSendOffers.get(transferId);
+        if (rejected) {
+          rejected.cancelled = true;
+          for (const [fid, f] of rejected.files.entries()) {
+            this.callbacks.onProgress?.({
+              transferId,
+              fileId: fid,
+              fileName: sanitizeFileName(f.name),
+              direction: 'send',
+              transferredBytes: 0,
+              totalBytes: f.size,
+              bytesPerSec: 0,
+              status: 'cancelled'
+            });
+          }
+          this.pendingSendOffers.delete(transferId);
+        }
         this.callbacks.onError?.(String(msg.reason || '对方拒绝接收文件'));
         break;
       }
@@ -1094,9 +1225,50 @@ export class TransferClient {
         const pending = this.pendingSendOffers.get(transferId);
         if (pending) pending.cancelled = true;
         if (this.activeReceive?.transferId === transferId) {
-          this.activeReceive = null;
+          const rx = this.activeReceive;
+          for (const [fid, item] of rx.items.entries()) {
+            this.callbacks.onProgress?.({
+              transferId,
+              fileId: fid,
+              fileName: rx.finalNames.get(fid) || sanitizeFileName(item.name),
+              direction: 'receive',
+              transferredBytes: rx.receivedBytes.get(fid) || 0,
+              totalBytes: item.size,
+              bytesPerSec: 0,
+              status: 'cancelled'
+            });
+          }
+          await this.abortActiveReceive();
         }
         this.callbacks.onError?.(String(msg.reason || '传输已取消'));
+        break;
+      }
+
+      case 'FILE_ACK': {
+        const transferId = String(msg.transferId || '');
+        const fileId = Number(msg.fileId || 0);
+        const verified = Boolean(msg.verified);
+        const key = `${transferId}_${fileId}`;
+        const meta = this.awaitingAck.get(key);
+        this.awaitingAck.delete(key);
+        if (meta) {
+          this.callbacks.onProgress?.({
+            transferId,
+            fileId,
+            fileName: meta.fileName,
+            direction: 'send',
+            transferredBytes: meta.totalBytes,
+            totalBytes: meta.totalBytes,
+            bytesPerSec: 0,
+            status: verified ? 'done' : 'error',
+            sha256: meta.sha256,
+            verified,
+            error: verified ? undefined : '对方校验未通过，文件可能已损坏，请重新发送'
+          });
+          if (!verified) {
+            this.callbacks.onError?.(`「${meta.fileName}」对端完整性校验未通过，请重新发送`);
+          }
+        }
         break;
       }
 
@@ -1138,44 +1310,95 @@ export class TransferClient {
       const startTime = performance.now();
       let lastUiUpdate = 0;
       const safeName = sanitizeFileName(file.name);
-      // Single-pass streaming SHA-256 avoids reading large files twice from disk while sending
       const streamHasher = new StreamingSha256();
       let offset = 0;
       let chunkIndex = 0;
+      // Pin a single consistent SCTP lane for the entire file so chunks never jump streams & reorder
+      const pinnedLane = this.channelMode === 'lan_webrtc' ? this.pickTransferLane() : null;
 
-      while (offset < file.size && !entry.cancelled) {
-        const batchEnd = Math.min(offset + DISK_READ_BATCH_BYTES, file.size);
-        const batchBytes = new Uint8Array(await file.slice(offset, batchEnd).arrayBuffer());
-        streamHasher.update(batchBytes);
+      try {
+        while (offset < file.size && !entry.cancelled) {
+          const batchEnd = Math.min(offset + DISK_READ_BATCH_BYTES, file.size);
+          const batchBytes = new Uint8Array(await file.slice(offset, batchEnd).arrayBuffer());
+          streamHasher.update(batchBytes);
 
-        let localOff = 0;
-        while (localOff < batchBytes.byteLength && !entry.cancelled) {
-          const nextLocal = Math.min(localOff + DEFAULT_CHUNK_SIZE, batchBytes.byteLength);
-          const sliceBytes = batchBytes.subarray(localOff, nextLocal);
-          const frame = encodeChunkFrame(tHash, fileId, chunkIndex++, sliceBytes);
-          await this.sendBinaryPayload(frame);
-          offset += sliceBytes.byteLength;
-          localOff = nextLocal;
+          let localOff = 0;
+          while (localOff < batchBytes.byteLength && !entry.cancelled) {
+            const nextLocal = Math.min(localOff + DEFAULT_CHUNK_SIZE, batchBytes.byteLength);
+            const sliceBytes = batchBytes.subarray(localOff, nextLocal);
+            const frame = encodeChunkFrame(tHash, fileId, chunkIndex++, sliceBytes);
+            await this.sendBinaryPayload(frame, pinnedLane, () => entry.cancelled);
+            offset += sliceBytes.byteLength;
+            localOff = nextLocal;
 
-          const now = performance.now();
-          if (now - lastUiUpdate >= PROGRESS_THROTTLE_MS || offset >= file.size) {
-            lastUiUpdate = now;
-            const elapsedSec = Math.max(0.05, (now - startTime) / 1000);
-            this.callbacks.onProgress?.({
-              transferId,
-              fileId,
-              fileName: safeName,
-              direction: 'send',
-              transferredBytes: offset,
-              totalBytes: file.size,
-              bytesPerSec: Math.round(offset / elapsedSec),
-              status: 'active'
-            });
+            const now = performance.now();
+            if (now - lastUiUpdate >= PROGRESS_THROTTLE_MS || offset >= file.size) {
+              lastUiUpdate = now;
+              const elapsedSec = Math.max(0.05, (now - startTime) / 1000);
+              this.callbacks.onProgress?.({
+                transferId,
+                fileId,
+                fileName: safeName,
+                direction: 'send',
+                transferredBytes: offset,
+                totalBytes: file.size,
+                bytesPerSec: Math.round(offset / elapsedSec),
+                status: 'active'
+              });
+            }
           }
         }
-      }
 
-      if (entry.cancelled) {
+        if (entry.cancelled) {
+          this.callbacks.onProgress?.({
+            transferId,
+            fileId,
+            fileName: safeName,
+            direction: 'send',
+            transferredBytes: offset,
+            totalBytes: file.size,
+            bytesPerSec: 0,
+            status: 'cancelled'
+          });
+          break;
+        }
+
+        // Wait for the pinned data channel's send buffer to fully drain before emitting FILE_DONE on control channel
+        if (pinnedLane) {
+          await this.waitForLaneBufferBelow(pinnedLane, 0, () => entry.cancelled);
+          if (entry.cancelled) break;
+        }
+
+        const sha = streamHasher.hex();
+        this.awaitingAck.set(`${transferId}_${fileId}`, {
+          fileName: safeName,
+          totalBytes: file.size,
+          sha256: sha
+        });
+        await this.sendAppControl({
+          type: 'FILE_DONE',
+          transferId,
+          fileId,
+          sha256: sha,
+          totalChunks: chunkIndex
+        });
+
+        this.callbacks.onProgress?.({
+          transferId,
+          fileId,
+          fileName: safeName,
+          direction: 'send',
+          transferredBytes: file.size,
+          totalBytes: file.size,
+          bytesPerSec: Math.round(file.size / Math.max(0.05, (performance.now() - startTime) / 1000)),
+          status: 'done',
+          sha256: sha,
+          verified: false
+        });
+        this.emitSessionState(true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '发送中断，请重新配对后再试';
+        entry.cancelled = true;
         this.callbacks.onProgress?.({
           transferId,
           fileId,
@@ -1184,33 +1407,22 @@ export class TransferClient {
           transferredBytes: offset,
           totalBytes: file.size,
           bytesPerSec: 0,
-          status: 'cancelled'
+          status: 'error',
+          verified: false,
+          error: msg
         });
+        this.callbacks.onError?.(msg);
+        try {
+          await this.sendAppControl({
+            type: 'TRANSFER_CANCEL',
+            transferId,
+            reason: msg
+          });
+        } catch {
+          // ignore if channel already closed
+        }
         break;
       }
-
-      const sha = streamHasher.hex();
-      await this.sendAppControl({
-        type: 'FILE_DONE',
-        transferId,
-        fileId,
-        sha256: sha,
-        totalChunks: chunkIndex
-      });
-
-      this.callbacks.onProgress?.({
-        transferId,
-        fileId,
-        fileName: safeName,
-        direction: 'send',
-        transferredBytes: file.size,
-        totalBytes: file.size,
-        bytesPerSec: Math.round(file.size / Math.max(0.05, (performance.now() - startTime) / 1000)),
-        status: 'done',
-        sha256: sha,
-        verified: true
-      });
-      this.emitSessionState(true);
     }
 
     this.pendingSendOffers.delete(transferId);
@@ -1262,14 +1474,31 @@ export class TransferClient {
   private initBlobReceiveFile(rx: PendingReceiveState, fileId: number, item: FileOfferItem): void {
     rx.startedAt.set(fileId, performance.now());
     const useHwHash =
-      typeof crypto !== 'undefined' && Boolean(crypto.subtle) && item.size <= HARDWARE_HASH_MAX_BYTES;
+      typeof crypto !== 'undefined' && Boolean(crypto.subtle) && item.size > 0 && item.size <= HARDWARE_HASH_MAX_BYTES;
     rx.hashers.set(fileId, useHwHash ? null : new StreamingSha256());
     const finalName = resolveUniqueFileName(item.name, rx.usedNames);
     rx.usedNames.add(finalName);
     rx.finalNames.set(fileId, finalName);
     rx.chunks.set(fileId, []);
+    rx.blobAccumulators.set(fileId, { parts: [], bytes: 0 });
     rx.pendingChunks.set(fileId, new Map());
     rx.nextChunkIndex.set(fileId, 0);
+  }
+
+  private flushBlobAccumulator(rx: PendingReceiveState, fileId: number): void {
+    const acc = rx.blobAccumulators.get(fileId);
+    if (!acc || acc.bytes === 0) return;
+    const list = rx.chunks.get(fileId);
+    if (!list) return;
+    const merged = new Uint8Array(acc.bytes);
+    let off = 0;
+    for (const p of acc.parts) {
+      merged.set(p, off);
+      off += p.byteLength;
+    }
+    list.push(merged);
+    acc.parts = [];
+    acc.bytes = 0;
   }
 
   private handleBinaryChunkSyncBlob(
@@ -1287,18 +1516,23 @@ export class TransferClient {
     }
 
     const pending = rx.pendingChunks.get(frame.fileId)!;
-    pending.set(frame.chunkIndex, frame.payload);
+    // Slice off the 12-byte header cleanly so each retained buffer has exact payload length
+    pending.set(frame.chunkIndex, frame.payload.slice());
 
     let nextIdx = rx.nextChunkIndex.get(frame.fileId) || 0;
-    const list = rx.chunks.get(frame.fileId)!;
+    const acc = rx.blobAccumulators.get(frame.fileId)!;
     const hasher = rx.hashers.get(frame.fileId);
     let addedBytes = 0;
 
     while (pending.has(nextIdx)) {
       const chunk = pending.get(nextIdx)!;
       pending.delete(nextIdx);
-      list.push(chunk);
       hasher?.update(chunk);
+      acc.parts.push(chunk);
+      acc.bytes += chunk.byteLength;
+      if (acc.bytes >= BLOB_COMPACT_BATCH_BYTES) {
+        this.flushBlobAccumulator(rx, frame.fileId);
+      }
       addedBytes += chunk.byteLength;
       nextIdx++;
     }
@@ -1445,17 +1679,38 @@ export class TransferClient {
     const item = rx.items.get(fileId);
     if (!item) return;
 
-    const finalName = rx.finalNames.get(fileId) || resolveUniqueFileName(item.name, rx.usedNames);
+    const finalName =
+      rx.finalNames.get(fileId) ||
+      (rx.targetDir
+        ? await this.pickUniqueTargetName(rx.targetDir, item.name, rx.usedNames)
+        : resolveUniqueFileName(item.name, rx.usedNames));
     rx.usedNames.add(finalName);
 
-    const writer = rx.writers.get(fileId);
+    let writer = rx.writers.get(fileId) ?? null;
+    // Ensure 0-byte files still create their target file when targetDir is configured
+    if (!writer && rx.targetDir && item.size === 0 && !rx.startedAt.has(fileId)) {
+      try {
+        const fh = await rx.targetDir.getFileHandle(finalName, { create: true });
+        writer = await fh.createWritable();
+        rx.writers.set(fileId, writer);
+        rx.writeBuffers.set(fileId, { parts: [], bytes: 0 });
+      } catch {
+        writer = null;
+      }
+    }
+
+    this.flushBlobAccumulator(rx, fileId);
     const parts = rx.chunks.get(fileId) || [];
     const streamHasher = rx.hashers.get(fileId);
+    const totalReceived = rx.receivedBytes.get(fileId) || 0;
 
     let blob: Blob | null = null;
     let actualSha = '';
     if (!writer) {
-      if (!streamHasher && typeof crypto !== 'undefined' && crypto.subtle) {
+      if (totalReceived === 0) {
+        actualSha = new StreamingSha256().hex();
+        blob = new Blob([], { type: item.mime || 'application/octet-stream' });
+      } else if (!streamHasher && typeof crypto !== 'undefined' && crypto.subtle) {
         const totalLen = parts.reduce((acc, p) => acc + p.byteLength, 0);
         const merged = new Uint8Array(totalLen);
         let offset = 0;
@@ -1467,16 +1722,18 @@ export class TransferClient {
         actualSha = await sha256Hex(merged);
         blob = new Blob([merged.buffer], { type: item.mime || 'application/octet-stream' });
       } else {
-        actualSha = streamHasher ? streamHasher.hex() : '';
-        blob = new Blob(
-          parts.map((p) => toArrayBuffer(p)),
-          { type: item.mime || 'application/octet-stream' }
-        );
+        actualSha = streamHasher ? streamHasher.hex() : new StreamingSha256().hex();
+        // Compacted 4 MB Uint8Array blocks already have clean buffer bounds -> zero double-copy!
+        blob = new Blob(parts as BlobPart[], { type: item.mime || 'application/octet-stream' });
+        parts.length = 0;
       }
-    } else if (streamHasher) {
-      actualSha = streamHasher.hex();
+    } else {
+      actualSha = streamHasher ? streamHasher.hex() : new StreamingSha256().hex();
     }
-    const verified = !expectedSha || actualSha.toLowerCase() === expectedSha.toLowerCase();
+
+    const sizeMatches = item.size <= 0 ? totalReceived === 0 : totalReceived === item.size;
+    const shaMatches = !expectedSha || actualSha.toLowerCase() === expectedSha.toLowerCase();
+    const verified = sizeMatches && shaMatches;
 
     let savedToDirectory = false;
     if (writer) {
@@ -1500,8 +1757,8 @@ export class TransferClient {
       }
     }
     rx.writeBuffers.delete(fileId);
+    rx.blobAccumulators.delete(fileId);
 
-    const totalReceived = rx.receivedBytes.get(fileId) || 0;
     let blobUrl: string | undefined;
     if (!savedToDirectory && verified && blob) {
       if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof document !== 'undefined') {
@@ -1523,12 +1780,20 @@ export class TransferClient {
     rx.writers.delete(fileId);
     rx.hashers.delete(fileId);
 
-    await this.sendAppControl({
-      type: 'FILE_ACK',
-      transferId,
-      fileId,
-      verified
-    });
+    try {
+      await this.sendAppControl({
+        type: 'FILE_ACK',
+        transferId,
+        fileId,
+        verified
+      });
+    } catch {
+      // ignore if channel closed right after final byte
+    }
+
+    const verifyErr = !sizeMatches
+      ? `文件传输不完整（实收 ${totalReceived} 字节 / 应为 ${item.size} 字节），已自动拦截损坏文件`
+      : '文件完整性校验未通过，已自动丢弃损坏文件';
 
     this.callbacks.onProgress?.({
       transferId,
@@ -1541,7 +1806,7 @@ export class TransferClient {
       status: verified ? 'done' : 'error',
       sha256: actualSha,
       verified,
-      error: verified ? undefined : '文件完整性校验未通过，已自动丢弃损坏文件'
+      error: verified ? undefined : verifyErr
     });
 
     this.callbacks.onFileReceived?.({

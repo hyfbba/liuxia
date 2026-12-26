@@ -1,11 +1,14 @@
 package com.liuxia.feature.transfer.engine
 
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
@@ -24,24 +27,46 @@ import kotlin.concurrent.thread
 /**
  * Pure-Kotlin bidirectional LAN HTTP workbench (LocalSend-inspired):
  * - 100% direct local Wi-Fi transfer consuming 0 bytes of cloud server bandwidth.
- * - Supports BOTH downloading multiple shared phone files AND drag-and-drop uploading
+ * - Supports BOTH downloading multiple shared phone files (zero-copy File OR ContentUri/Split-APK streams,
+ *   with HTTP `Range` 206 Partial Content support for multi-GB resilience) AND drag-and-drop uploading
  *   computer/other-phone files straight into the phone over LAN.
+ * - Also provides pure-LAN bidirectional clipboard / text sync (`GET /messages`, `POST /message`) with 0 server traffic.
  * - Constant-time PIN check, per-IP brute-force throttle, RFC 5987 UTF-8 filenames,
  *   stable per-file tokens, Wi-Fi interface preference, and strict truncation rollback.
  */
 class OfflineLanHttpServer(
     private val uploadSinkFactory: ((fileName: String, contentLength: Long) -> Pair<OutputStream?, String>)? = null,
     private val onUploadCompleted: ((fileName: String, sizeBytes: Long, locationRef: String) -> Unit)? = null,
-    private val onUploadFailed: ((locationRef: String) -> Unit)? = null
+    private val onUploadFailed: ((locationRef: String) -> Unit)? = null,
+    private val onClipboardMessage: ((sender: String, text: String) -> Unit)? = null
 ) {
-    private data class SharedEntry(val id: String, val file: File)
+    data class SharedEntry(
+        val id: String,
+        val name: String,
+        val sizeBytes: Long,
+        val file: File? = null,
+        val streamOpener: (() -> InputStream?)? = null,
+        val dedupeKey: String = ""
+    ) {
+        fun isAvailable(): Boolean = when {
+            file != null -> file.exists() && file.isFile
+            streamOpener != null -> true
+            else -> false
+        }
+
+        fun currentLength(): Long = file?.length() ?: sizeBytes
+    }
+
+    data class LanMessage(val id: Long, val sender: String, val text: String, val ts: Long)
 
     private var serverSocket: ServerSocket? = null
     private var workerPool: ExecutorService? = null
     private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
     private val failedAttempts = ConcurrentHashMap<String, MutableList<Long>>()
     private val sharedEntries = CopyOnWriteArrayList<SharedEntry>()
+    private val clipboardMessages = CopyOnWriteArrayList<LanMessage>()
     private val entrySeq = AtomicLong(0L)
+    private val msgSeq = AtomicLong(0L)
 
     @Volatile
     private var running = false
@@ -51,14 +76,41 @@ class OfflineLanHttpServer(
 
     @Volatile
     var sharedFile: File? = null
-        get() = sharedEntries.lastOrNull()?.file ?: field
+        get() = sharedEntries.lastOrNull { it.file != null }?.file ?: field
 
-    fun listSharedFiles(): List<File> = sharedEntries.map { it.file }.filter { it.exists() && it.isFile }
+    fun listSharedFiles(): List<File> = sharedEntries.mapNotNull { it.file }.filter { it.exists() && it.isFile }
+
+    fun sharedEntryCount(): Int = sharedEntries.count { it.isAvailable() }
 
     fun addSharedFile(file: File) {
-        sharedEntries.removeAll { it.file.absolutePath == file.absolutePath }
-        sharedEntries.add(SharedEntry("f${entrySeq.incrementAndGet()}", file))
+        sharedEntries.removeAll { it.dedupeKey == file.absolutePath || it.file?.absolutePath == file.absolutePath }
+        sharedEntries.add(
+            SharedEntry(
+                id = "f${entrySeq.incrementAndGet()}",
+                name = file.name,
+                sizeBytes = file.length(),
+                file = file,
+                dedupeKey = file.absolutePath
+            )
+        )
         sharedFile = file
+    }
+
+    /** Zero-copy stream share (e.g., ContentResolver URI or Split-APK `.apks` stream) without duplicating to cacheDir. */
+    fun addSharedStream(name: String, sizeBytes: Long, dedupeKey: String, openStream: () -> InputStream?) {
+        if (dedupeKey.isNotBlank()) {
+            sharedEntries.removeAll { it.dedupeKey == dedupeKey }
+        }
+        sharedEntries.add(
+            SharedEntry(
+                id = "s${entrySeq.incrementAndGet()}",
+                name = name,
+                sizeBytes = sizeBytes,
+                file = null,
+                streamOpener = openStream,
+                dedupeKey = dedupeKey
+            )
+        )
     }
 
     fun updateSharedFile(file: File?) {
@@ -70,11 +122,21 @@ class OfflineLanHttpServer(
         }
     }
 
+    fun postPhoneMessage(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        clipboardMessages.add(0, LanMessage(msgSeq.incrementAndGet(), "手机端", clean, System.currentTimeMillis()))
+        while (clipboardMessages.size > 30) {
+            clipboardMessages.removeAt(clipboardMessages.lastIndex)
+        }
+    }
+
     fun start(fileToShare: File? = null): String? {
         stop()
         sharedEntries.clear()
+        clipboardMessages.clear()
         if (fileToShare != null) {
-            sharedEntries.add(SharedEntry("f${entrySeq.incrementAndGet()}", fileToShare))
+            addSharedFile(fileToShare)
         }
         sharedFile = fileToShare
         failedAttempts.clear()
@@ -143,11 +205,17 @@ class OfflineLanHttpServer(
 
             val cleanPath = path.substringBefore('?')
             when {
-                method == "GET" && cleanPath == "/download" -> {
-                    handleDownload(path, out)
+                (method == "GET" || method == "HEAD") && cleanPath == "/download" -> {
+                    handleDownload(path, headers, out, headOnly = method == "HEAD")
                 }
                 method == "POST" && cleanPath == "/upload" -> {
                     handleUpload(path, headers, input, out)
+                }
+                method == "GET" && cleanPath == "/messages" -> {
+                    handleListMessages(out)
+                }
+                method == "POST" && cleanPath == "/message" -> {
+                    handlePostMessage(headers, input, out)
                 }
                 else -> {
                     writeSimpleResponse(out, "200 OK", "text/html; charset=utf-8", renderWorkbenchHtml())
@@ -156,31 +224,158 @@ class OfflineLanHttpServer(
         }
     }
 
-    private fun handleDownload(path: String, out: OutputStream) {
-        val active = sharedEntries.filter { it.file.exists() && it.file.isFile }
+    private fun handleDownload(
+        path: String,
+        headers: Map<String, String>,
+        out: OutputStream,
+        headOnly: Boolean
+    ) {
+        val active = sharedEntries.filter { it.isAvailable() }
         val idParam = parseQueryParam(path, "id")
-        val file = when {
-            !idParam.isNullOrBlank() -> active.firstOrNull { it.id == idParam }?.file
-                ?: idParam.toIntOrNull()?.let { idx -> active.getOrNull(idx)?.file }
-            else -> active.lastOrNull()?.file
+        val entry = when {
+            !idParam.isNullOrBlank() -> active.firstOrNull { it.id == idParam }
+                ?: idParam.toIntOrNull()?.let { idx -> active.getOrNull(idx) }
+            else -> active.lastOrNull()
         }
-        if (file == null || !file.exists()) {
+        if (entry == null || !entry.isAvailable()) {
             writeSimpleResponse(out, "404 Not Found", "text/plain; charset=utf-8", "文件不存在或已被移除")
             return
         }
-        val safeAscii = sanitizeAsciiFallbackName(file.name)
-        val utf8Encoded = URLEncoder.encode(sanitizeHeaderFileName(file.name), "UTF-8").replace("+", "%20")
+
+        val totalLen = entry.currentLength()
+        val safeAscii = sanitizeAsciiFallbackName(entry.name)
+        val utf8Encoded = URLEncoder.encode(sanitizeHeaderFileName(entry.name), "UTF-8").replace("+", "%20")
+        val rangeHeader = headers["range"]
+        val parsedRange = if (totalLen > 0L && !rangeHeader.isNullOrBlank()) {
+            parseByteRange(rangeHeader, totalLen)
+        } else {
+            null
+        }
+
+        if (rangeHeader != null && parsedRange == null && totalLen > 0L) {
+            val hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$totalLen\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            out.write(hdr.toByteArray(Charsets.UTF_8))
+            out.flush()
+            return
+        }
+
+        val startOffset = parsedRange?.first ?: 0L
+        val endOffset = parsedRange?.second ?: (totalLen - 1L).coerceAtLeast(0L)
+        val contentLength = if (totalLen > 0L) (endOffset - startOffset + 1L) else -1L
+        val statusLine = if (parsedRange != null) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
+
         val header = buildString {
-            append("HTTP/1.1 200 OK\r\n")
+            append("$statusLine\r\n")
             append("Content-Type: application/octet-stream\r\n")
-            append("Content-Length: ${file.length()}\r\n")
+            if (totalLen >= 0L) {
+                append("Accept-Ranges: bytes\r\n")
+            }
+            if (contentLength >= 0L) {
+                append("Content-Length: $contentLength\r\n")
+            }
+            if (parsedRange != null) {
+                append("Content-Range: bytes $startOffset-$endOffset/$totalLen\r\n")
+            }
             append("Content-Disposition: attachment; filename=\"$safeAscii\"; filename*=UTF-8''$utf8Encoded\r\n")
             append("X-Content-Type-Options: nosniff\r\n")
             append("Connection: close\r\n\r\n")
         }
         out.write(header.toByteArray(Charsets.UTF_8))
-        file.inputStream().buffered(STREAM_BUF_BYTES).use { it.copyTo(out, STREAM_BUF_BYTES) }
         out.flush()
+        if (headOnly || contentLength == 0L) return
+
+        val backingFile = entry.file
+        if (backingFile != null) {
+            RandomAccessFile(backingFile, "r").use { raf ->
+                if (startOffset > 0L) raf.seek(startOffset)
+                val buf = ByteArray(STREAM_BUF_BYTES)
+                var remaining = contentLength
+                while (remaining > 0L && running) {
+                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                    val n = raf.read(buf, 0, toRead)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    remaining -= n
+                }
+            }
+            out.flush()
+            return
+        }
+
+        val opener = entry.streamOpener ?: return
+        val rawStream = opener() ?: return
+        BufferedInputStream(rawStream, STREAM_BUF_BYTES).use { input ->
+            if (startOffset > 0L) {
+                skipFully(input, startOffset)
+            }
+            val buf = ByteArray(STREAM_BUF_BYTES)
+            var remaining = if (contentLength > 0L) contentLength else Long.MAX_VALUE
+            while (remaining > 0L && running) {
+                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                val n = input.read(buf, 0, toRead)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                if (contentLength > 0L) remaining -= n
+            }
+        }
+        out.flush()
+    }
+
+    private fun skipFully(input: InputStream, bytesToSkip: Long) {
+        var remaining = bytesToSkip
+        val scratch = ByteArray(64 * 1024)
+        while (remaining > 0L) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val n = input.read(scratch, 0, minOf(scratch.size.toLong(), remaining).toInt())
+                if (n <= 0) break
+                remaining -= n
+            }
+        }
+    }
+
+    private fun handleListMessages(out: OutputStream) {
+        val arr = JSONArray()
+        clipboardMessages.forEach { m ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", m.id)
+                    put("sender", m.sender)
+                    put("text", m.text)
+                    put("ts", m.ts)
+                }
+            )
+        }
+        val json = JSONObject().put("messages", arr).toString()
+        writeSimpleResponse(out, "200 OK", "application/json; charset=utf-8", json)
+    }
+
+    private fun handlePostMessage(headers: Map<String, String>, input: InputStream, out: OutputStream) {
+        val len = headers["content-length"]?.toIntOrNull() ?: 0
+        if (len <= 0 || len > 32 * 1024) {
+            writeSimpleResponse(out, "400 Bad Request", "application/json; charset=utf-8", """{"error":"消息长度无效"}""")
+            return
+        }
+        val buf = ByteArray(len)
+        var read = 0
+        while (read < len) {
+            val n = input.read(buf, read, len - read)
+            if (n <= 0) break
+            read += n
+        }
+        val bodyStr = String(buf, 0, read, Charsets.UTF_8)
+        val text = runCatching { JSONObject(bodyStr).optString("text", "") }.getOrDefault(bodyStr).trim()
+        if (text.isEmpty()) {
+            writeSimpleResponse(out, "400 Bad Request", "application/json; charset=utf-8", """{"error":"消息内容不能为空"}""")
+            return
+        }
+        val msg = LanMessage(msgSeq.incrementAndGet(), "电脑端", text, System.currentTimeMillis())
+        clipboardMessages.add(0, msg)
+        while (clipboardMessages.size > 30) clipboardMessages.removeAt(clipboardMessages.lastIndex)
+        runCatching { onClipboardMessage?.invoke("纯内网电脑", text) }
+        writeSimpleResponse(out, "200 OK", "application/json; charset=utf-8", """{"status":"ok","id":${msg.id}}""")
     }
 
     private fun handleUpload(
@@ -190,8 +385,8 @@ class OfflineLanHttpServer(
         out: OutputStream
     ) {
         val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
-        if (contentLength <= 0L) {
-            writeSimpleResponse(out, "400 Bad Request", "application/json; charset=utf-8", """{"error":"文件为空或缺少长度信息"}""")
+        if (contentLength < 0L) {
+            writeSimpleResponse(out, "400 Bad Request", "application/json; charset=utf-8", """{"error":"缺少文件长度信息"}""")
             return
         }
         val rawName = parseQueryParam(path, "name")?.takeIf { it.isNotBlank() } ?: "内网接收_${System.currentTimeMillis()}.bin"
@@ -244,14 +439,13 @@ class OfflineLanHttpServer(
     }
 
     private fun renderWorkbenchHtml(): String {
-        val entries = sharedEntries.filter { it.file.exists() && it.file.isFile }
+        val entries = sharedEntries.filter { it.isAvailable() }
         val filesHtml = if (entries.isEmpty()) {
             """<p class="muted">手机端暂未添加待下载文件，你也可以直接在下方拖拽电脑文件发给手机。</p>"""
         } else {
             entries.joinToString("") { entry ->
-                val f = entry.file
-                val sizeStr = formatBytes(f.length())
-                """<div class="row"><div><b>${escapeHtml(f.name)}</b><div class="muted">$sizeStr</div></div><a class="btn" href="/download?id=${entry.id}&pin=$pinCode">保存下载</a></div>"""
+                val sizeStr = formatBytes(entry.currentLength())
+                """<div class="row"><div><b>${escapeHtml(entry.name)}</b><div class="muted">$sizeStr · 支持断点续传</div></div><a class="btn" href="/download?id=${entry.id}&pin=$pinCode">保存下载</a></div>"""
             }
         }
         return """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -259,24 +453,29 @@ class OfflineLanHttpServer(
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#fafafa;color:#0a0a0a;font-family:-apple-system,"PingFang SC","Microsoft YaHei UI",sans-serif;line-height:1.6}
-.wrap{max-width:720px;margin:28px auto;padding:0 18px;display:grid;gap:16px}
+.wrap{max-width:740px;margin:28px auto;padding:0 18px;display:grid;gap:16px}
 .hero{background:#0b0b0d;color:#fafafa;border-radius:16px;padding:24px;border:1px solid #27272a}
 .pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:6px;background:rgba(22,163,74,.16);color:#4ade80;border:1px solid rgba(74,222,128,.25);font-size:12px}
 .card{background:#fff;border:1px solid #e4e4e7;border-radius:12px;padding:20px;display:grid;gap:12px}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:11px 14px;border-radius:8px;background:#fafafa;border:1px solid #e4e4e7}
 .btn{display:inline-flex;align-items:center;justify-content:center;padding:8px 16px;border-radius:8px;background:#0a0a0a;color:#fff;text-decoration:none;font-size:13px;border:none;cursor:pointer;white-space:nowrap}
+.inp{flex:1;padding:9px 12px;border:1px solid #d4d4d8;border-radius:8px;font-size:13.5px}
 .drop{border:1.5px dashed #d4d4d8;border-radius:10px;padding:28px 16px;text-align:center;cursor:pointer;background:#fafafa}
 .drop.over{border-color:#0a0a0a;background:#f4f4f5}
 .muted{font-size:12.5px;color:#71717a;font-variant-numeric:tabular-nums}
 .bar{height:6px;background:#f4f4f5;border-radius:999px;overflow:hidden}.fill{height:100%;background:#0a0a0a;width:0;transition:width .12s}
+.msg{padding:9px 12px;border-radius:8px;background:#fafafa;border:1px solid #e4e4e7;cursor:pointer;display:grid;gap:2px}
 </style></head><body><div class="wrap">
-<div class="hero"><span class="pill">千兆纯内网 TCP 直连 · 0 B 服务器流量</span><h2 style="margin:10px 0 4px">流匣纯内网满速互传</h2><div style="opacity:.68;font-size:13px">直接走路由器内网满速 TCP 通道，无外网中转、无加密封装损耗，可跑满千兆局域网带宽。</div></div>
+<div class="hero"><span class="pill">千兆纯内网 TCP 直连 · 0 B 服务器流量</span><h2 style="margin:10px 0 4px">流匣纯内网满速互传</h2><div style="opacity:.68;font-size:13px">直连路由器内网满速 TCP 通道，支持大文件 HTTP 断点续传、零拷贝读取与纯内网双向文字同步。</div></div>
 <div class="card"><h3 style="margin:0;font-size:16px">从电脑发送文件到手机</h3>
-<div id="drop" class="drop"><input id="fi" type="file" multiple hidden><div style="font-weight:600">拖拽文件到这里，或点击选择电脑文件</div><div class="muted">支持多选原图、大视频、文档、安装包，发完直存手机流匣目录</div></div>
+<div id="drop" class="drop"><input id="fi" type="file" multiple hidden><div style="font-weight:600">拖拽文件到这里，或点击选择电脑文件</div><div class="muted">支持几百 MB / GB 级大视频、相册、文档、安装包直存手机流匣目录</div></div>
 <div class="bar"><div id="fill" class="fill"></div></div><div id="tip" class="muted">就绪</div></div>
 <div class="card"><h3 style="margin:0;font-size:16px">从手机下载文件到电脑（${entries.size}）</h3>$filesHtml</div>
+<div class="card"><h3 style="margin:0;font-size:16px">纯内网双向剪贴板与文字快传</h3>
+<div style="display:flex;gap:8px"><input id="txt" class="inp" placeholder="输入链接或文字，直接发给手机（0 服务器流量）..."><button id="sendTxt" class="btn" type="button">发送</button></div>
+<div id="msgs" style="display:grid;gap:8px"></div></div>
 </div><script>
-const pin="$pinCode",drop=document.getElementById("drop"),fi=document.getElementById("fi"),tip=document.getElementById("tip"),fill=document.getElementById("fill");
+const pin="$pinCode",drop=document.getElementById("drop"),fi=document.getElementById("fi"),tip=document.getElementById("tip"),fill=document.getElementById("fill"),txt=document.getElementById("txt"),sendTxt=document.getElementById("sendTxt"),msgs=document.getElementById("msgs");
 drop.onclick=()=>fi.click();
 drop.ondragover=e=>{e.preventDefault();drop.classList.add("over")};
 drop.ondragleave=()=>drop.classList.remove("over");
@@ -303,6 +502,30 @@ async function uploadAll(list){
     fi.value="";
   }
 }
+async function loadMsgs(){
+  try{
+    const r=await fetch("/messages?pin="+encodeURIComponent(pin));
+    if(!r.ok)return;
+    const d=await r.json();
+    msgs.innerHTML="";
+    (d.messages||[]).forEach(m=>{
+      const div=document.createElement("div");div.className="msg";
+      const s=document.createElement("div");s.className="muted";s.textContent=m.sender+"（点击复制）";
+      const t=document.createElement("div");t.textContent=m.text;
+      div.appendChild(s);div.appendChild(t);
+      div.onclick=()=>{navigator.clipboard&&navigator.clipboard.writeText(m.text);s.textContent=m.sender+"（已复制）";};
+      msgs.appendChild(div);
+    });
+  }catch(e){}
+}
+async function doSendMsg(){
+  const v=txt.value.trim();if(!v)return;
+  await fetch("/message?pin="+encodeURIComponent(pin),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:v})});
+  txt.value="";loadMsgs();
+}
+sendTxt.onclick=doSendMsg;
+txt.onkeydown=e=>{if(e.key==="Enter")doSendMsg()};
+loadMsgs();setInterval(loadMsgs,3000);
 </script></body></html>"""
     }
 
@@ -401,8 +624,37 @@ async function uploadAll(list){
     companion object {
         private const val SOCKET_BUF_BYTES = 2 * 1024 * 1024
         private const val STREAM_BUF_BYTES = 1024 * 1024
-        private const val CLIENT_TIMEOUT_MS = 30_000
+        private const val CLIENT_TIMEOUT_MS = 120_000
         private const val MAX_WORKERS = 8
+
+        /** Parses a single `Range: bytes=start-end` header into inclusive (start, end) offsets. */
+        fun parseByteRange(rangeHeader: String, totalLength: Long): Pair<Long, Long>? {
+            if (totalLength <= 0L) return null
+            val raw = rangeHeader.trim()
+            if (!raw.startsWith("bytes=", ignoreCase = true)) return null
+            val spec = raw.substring(6).substringBefore(',').trim()
+            val dash = spec.indexOf('-')
+            if (dash < 0) return null
+            val startStr = spec.substring(0, dash).trim()
+            val endStr = spec.substring(dash + 1).trim()
+            return if (startStr.isEmpty()) {
+                val suffix = endStr.toLongOrNull() ?: return null
+                if (suffix <= 0L) return null
+                val start = (totalLength - suffix).coerceAtLeast(0L)
+                start to (totalLength - 1L)
+            } else {
+                val start = startStr.toLongOrNull() ?: return null
+                if (start < 0L || start >= totalLength) return null
+                val end = if (endStr.isEmpty()) {
+                    totalLength - 1L
+                } else {
+                    val parsedEnd = endStr.toLongOrNull() ?: return null
+                    if (parsedEnd < start) return null
+                    parsedEnd.coerceAtMost(totalLength - 1L)
+                }
+                start to end
+            }
+        }
 
         fun parseQueryParam(requestTarget: String, paramName: String): String? {
             val query = requestTarget.substringAfter('?', missingDelimiterValue = "")

@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { api, type ResourcePackInfo } from '../../api/client';
+import { useEffect, useRef, useState } from 'react';
+import { api, uploadFormWithProgress, type ResourcePackInfo } from '../../api/client';
 import { formatBytes } from '../../protocol/filename';
 import { FileDropInput } from '../../components/FileDropInput';
 
@@ -10,6 +10,10 @@ export function ResourcesPanel() {
   const [category, setCategory] = useState('ocr');
   const [version, setVersion] = useState('4.1.0');
   const [file, setFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [uploadPct, setUploadPct] = useState<number | null>(null);
+  const abortRef = useRef<(() => void) | null>(null);
+  const [rowBusyKey, setRowBusyKey] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
@@ -28,22 +32,63 @@ export function ResourcesPanel() {
       setError('请选择资源包文件（如 .traineddata 或预设 JSON）');
       return;
     }
+    setBusy(true);
     setError('');
     setNotice('');
+    setUploadPct(0);
     try {
       const fd = new FormData();
-      fd.set('packKey', packKey);
-      fd.set('name', name);
+      fd.set('packKey', packKey.trim());
+      fd.set('name', name.trim());
       fd.set('category', category);
-      fd.set('version', version);
+      fd.set('version', version.trim());
       fd.set('enabled', 'true');
       fd.set('file', file);
-      const saved = await api.adminUpsertResource(fd);
+      const { promise, abort } = uploadFormWithProgress<ResourcePackInfo>('/api/v1/admin/resources', fd, (p) => {
+        setUploadPct(Math.round(p.ratio * 100));
+      });
+      abortRef.current = abort;
+      const saved = await promise;
       setNotice(`已更新资源包「${saved.name}」（SHA-256: ${saved.sha256.slice(0, 12)}...）`);
       setFile(null);
       load();
     } catch (err) {
       setError(err instanceof Error ? err.message : '上传资源包失败');
+    } finally {
+      abortRef.current = null;
+      setUploadPct(null);
+      setBusy(false);
+    }
+  };
+
+  const handleToggle = async (p: ResourcePackInfo) => {
+    setRowBusyKey(p.packKey);
+    setError('');
+    setNotice('');
+    try {
+      await api.adminToggleResource(p.packKey, !p.enabled);
+      setNotice(`已${!p.enabled ? '启用' : '停用'}资源包「${p.name}」`);
+      load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '切换状态失败');
+    } finally {
+      setRowBusyKey(null);
+    }
+  };
+
+  const handleDelete = async (p: ResourcePackInfo) => {
+    if (!window.confirm(`确认删除资源包「${p.name}」（${p.packKey}）及其服务器文件吗？`)) return;
+    setRowBusyKey(p.packKey);
+    setError('');
+    setNotice('');
+    try {
+      await api.adminDeleteResource(p.packKey);
+      setNotice(`已删除资源包「${p.name}」`);
+      load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '删除资源包失败');
+    } finally {
+      setRowBusyKey(null);
     }
   };
 
@@ -92,13 +137,23 @@ export function ResourcesPanel() {
                 onChange={setFile}
               />
             </div>
-            <button type="submit" className="btn btn-primary">
-              上传资源包
+            {busy && abortRef.current && (
+              <button type="button" className="btn btn-secondary" onClick={() => abortRef.current?.()}>
+                取消上传
+              </button>
+            )}
+            <button type="submit" className="btn btn-primary" disabled={busy}>
+              {busy ? `上传中 ${uploadPct ?? 0}%...` : '上传资源包'}
             </button>
           </div>
+          {uploadPct !== null && (
+            <div className="progress-track">
+              <div className="progress-fill" style={{ width: `${uploadPct}%` }} />
+            </div>
+          )}
         </form>
-        {notice && <div className="badge badge-success" style={{ marginBlockStart: 12, padding: '6px 12px' }}>{notice}</div>}
-        {error && <div className="badge badge-danger" style={{ marginBlockStart: 12, padding: '6px 12px' }}>{error}</div>}
+        {notice && <div className="notice-banner notice-banner-success" style={{ marginBlockStart: 12 }}>{notice}</div>}
+        {error && <div className="notice-banner notice-banner-danger" style={{ marginBlockStart: 12 }}>{error}</div>}
       </section>
 
       <div tabIndex={0} role="region" aria-label="资源包列表" className="table-wrapper">
@@ -115,38 +170,43 @@ export function ResourcesPanel() {
             </tr>
           </thead>
           <tbody>
-            {packs.map((p) => (
-              <tr key={p.packKey}>
-                <th>{p.name}</th>
-                <td data-label="标识" className="mono">{p.packKey}</td>
-                <td data-label="版本">{p.version}</td>
-                <td data-label="体积">{formatBytes(p.fileSize)}</td>
-                <td data-label="下载量">{p.downloadCount}</td>
-                <td data-label="状态">
-                  <span className={`badge ${p.enabled ? 'badge-success' : 'badge-warning'}`}>
-                    {p.enabled ? '已启用' : '已停用'}
-                  </span>
-                </td>
-                <td data-label="操作">
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => void api.adminToggleResource(p.packKey, !p.enabled).then(load)}
-                    >
-                      {p.enabled ? '停用' : '启用'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-sm"
-                      onClick={() => void api.adminDeleteResource(p.packKey).then(load)}
-                    >
-                      删除
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            ))}
+            {packs.map((p) => {
+              const isRowBusy = rowBusyKey === p.packKey;
+              return (
+                <tr key={p.packKey}>
+                  <th>{p.name}</th>
+                  <td data-label="标识" className="mono">{p.packKey}</td>
+                  <td data-label="版本">{p.version}</td>
+                  <td data-label="体积">{formatBytes(p.fileSize)}</td>
+                  <td data-label="下载量">{p.downloadCount}</td>
+                  <td data-label="状态">
+                    <span className={`badge ${p.enabled ? 'badge-success' : 'badge-warning'}`}>
+                      {p.enabled ? '已启用' : '已停用'}
+                    </span>
+                  </td>
+                  <td data-label="操作">
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={isRowBusy}
+                        onClick={() => void handleToggle(p)}
+                      >
+                        {p.enabled ? '停用' : '启用'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={isRowBusy}
+                        onClick={() => void handleDelete(p)}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
             {packs.length === 0 && (
               <tr>
                 <td colSpan={7} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 24 }}>

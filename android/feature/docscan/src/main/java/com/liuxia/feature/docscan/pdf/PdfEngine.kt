@@ -26,7 +26,7 @@ import java.io.File
 object PdfEngine {
 
     fun pageCount(pdfFile: File, password: String = ""): Int {
-        PDDocument.load(pdfFile, password).use { doc ->
+        PDDocument.load(pdfFile, password, MemoryUsageSetting.setupMixed(16L * 1024L * 1024L)).use { doc ->
             return doc.numberOfPages
         }
     }
@@ -61,7 +61,7 @@ object PdfEngine {
     fun reorderPages(source: File, newOrderZeroBased: List<Int>, output: File): File {
         require(newOrderZeroBased.isNotEmpty()) { "页码顺序不能为空" }
         output.parentFile?.mkdirs()
-        PDDocument.load(source).use { src ->
+        PDDocument.load(source, MemoryUsageSetting.setupMixed(16L * 1024L * 1024L)).use { src ->
             PDDocument().use { dst ->
                 for (idx in newOrderZeroBased) {
                     if (idx in 0 until src.numberOfPages) {
@@ -108,7 +108,12 @@ object PdfEngine {
         output.parentFile?.mkdirs()
         PDDocument.load(sourcePdf, MemoryUsageSetting.setupMixed(16L * 1024L * 1024L)).use { doc ->
             require(doc.numberOfPages > 0) { "所选 PDF 不包含任何页面" }
-            val page = doc.getPage(pageIndexZeroBased.coerceIn(0, doc.numberOfPages - 1))
+            val resolvedIndex = if (pageIndexZeroBased < 0) {
+                doc.numberOfPages - 1
+            } else {
+                pageIndexZeroBased.coerceIn(0, doc.numberOfPages - 1)
+            }
+            val page = doc.getPage(resolvedIndex)
             val box = page.mediaBox
             val drawW = box.width * widthRatio.coerceIn(0.1f, 0.6f)
             val drawH = (drawW * (signatureBitmap.height.toFloat() / signatureBitmap.width.coerceAtLeast(1)))
@@ -137,7 +142,7 @@ object PdfEngine {
         output: File
     ): File {
         output.parentFile?.mkdirs()
-        PDDocument.load(sourcePdf).use { doc ->
+        PDDocument.load(sourcePdf, MemoryUsageSetting.setupMixed(16L * 1024L * 1024L)).use { doc ->
             for ((pageIdx, text) in pageTexts) {
                 if (pageIdx !in 0 until doc.numberOfPages || text.isBlank()) continue
                 val page = doc.getPage(pageIdx)
@@ -221,7 +226,7 @@ object PdfEngine {
     ): File {
         require(userPassword.isNotEmpty()) { "PDF 加密密码不能为空" }
         output.parentFile?.mkdirs()
-        PDDocument.load(sourcePdf).use { doc ->
+        PDDocument.load(sourcePdf, MemoryUsageSetting.setupMixed(16L * 1024L * 1024L)).use { doc ->
             val perms = AccessPermission()
             val policy = StandardProtectionPolicy(ownerPassword, userPassword, perms).apply {
                 encryptionKeyLength = 256

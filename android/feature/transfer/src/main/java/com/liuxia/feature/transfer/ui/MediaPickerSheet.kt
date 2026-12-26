@@ -339,9 +339,15 @@ private fun DeviceItemRow(
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = SafeFileNames.formatBytes(item.sizeBytes),
+                text = if (item.subtitle.isNotBlank()) {
+                    "${SafeFileNames.formatBytes(item.sizeBytes)} · ${item.subtitle}"
+                } else {
+                    SafeFileNames.formatBytes(item.sizeBytes)
+                },
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 

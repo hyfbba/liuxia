@@ -109,9 +109,9 @@ object LiuxiaColors {
     val Cyan = Color(0xFF1A5D47)
     val Coral = Color(0xFFB34D29)
     val Amber = Color(0xFF8F6008)
-    val Sage = Color(0xFF18181B)
-    val SageLight = Color(0xFFD4D4D8)
-    val SageTint = Color(0x1418181B)
+    val Sage = Color(0xFF2E7D5B)
+    val SageLight = Color(0xFF86EFAC)
+    val SageTint = Color(0x1E2E7D5B)
     val Ember = Coral
     val EmberTint = Color(0x1AB34D29)
     val BrandBlue = Obsidian

@@ -19,9 +19,10 @@ object CrashLogStore {
     private const val RUNTIME_FILE = "runtime_breadcrumbs.log"
     private const val MAX_CRASH_CHARS = 12_000
     private const val MAX_RUNTIME_BYTES = 24 * 1024
+    private const val KEEP_RUNTIME_LINES = 70
 
     @Volatile
-    private var appVersion: String = "1.2.0"
+    private var appVersion: String = "1.3.0"
 
     fun installGlobalHandler(context: Context, versionName: String) {
         appVersion = versionName
@@ -57,10 +58,9 @@ object CrashLogStore {
             val line = "[${nowStamp()}] [$level] [$module] ${message.replace('\n', ' ').take(320)}\n"
             file.appendText(line, Charsets.UTF_8)
             if (file.length() > MAX_RUNTIME_BYTES) {
-                val text = file.readText(Charsets.UTF_8)
-                val trimmed = text.takeLast(MAX_RUNTIME_BYTES / 2)
-                val cleanStart = trimmed.indexOf('\n').let { if (it > 0) trimmed.substring(it + 1) else trimmed }
-                file.writeText(cleanStart, Charsets.UTF_8)
+                val lines = file.readLines(Charsets.UTF_8)
+                val kept = lines.takeLast(KEEP_RUNTIME_LINES)
+                file.writeText(kept.joinToString("\n", postfix = "\n"), Charsets.UTF_8)
             }
         }
     }

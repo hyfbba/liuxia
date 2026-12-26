@@ -88,6 +88,9 @@ func (s *Service) Upsert(ctx context.Context, in UpsertInput, fileReader io.Read
 	}
 	tmpPath := destPath + ".uploading"
 
+	var oldFilePath string
+	_ = s.db.SQL().QueryRowContext(ctx, `SELECT file_path FROM resource_packs WHERE pack_key = ?;`, key).Scan(&oldFilePath)
+
 	out, err := os.Create(tmpPath)
 	if err != nil {
 		return Pack{}, err
@@ -133,7 +136,13 @@ func (s *Service) Upsert(ctx context.Context, in UpsertInput, fileReader io.Read
 		key, strings.TrimSpace(in.Name), cat, ver, safeFile, written, sumHex, enabledInt, now,
 	)
 	if err != nil {
+		if oldFilePath == "" || filepath.Base(oldFilePath) != safeFile {
+			_ = os.Remove(destPath)
+		}
 		return Pack{}, err
+	}
+	if oldFilePath != "" && filepath.Base(oldFilePath) != safeFile {
+		_ = os.Remove(filepath.Join(s.baseDir, filepath.Base(oldFilePath)))
 	}
 	return s.GetByKey(ctx, key)
 }

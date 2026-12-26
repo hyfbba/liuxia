@@ -259,4 +259,156 @@ describe('TransferClient receive safety: unique filename, serial queue, and corr
     expect(received[0].sha256).toBe(fullSha);
     expect(received[0].size).toBe(full.byteLength);
   });
+
+  it('rejects incoming RELAY_FALLBACK when strictLanOnly is true and never permanently flips strictLanOnly', async () => {
+    const states: Array<{ channelMode: string; serverRelayBytes: number }> = [];
+    const errors: string[] = [];
+    const client = new TransferClient('严防流量测试', 'desktop', {
+      onSessionState: (s) => states.push({ channelMode: s.channelMode, serverRelayBytes: s.serverRelayBytes }),
+      onError: (m) => errors.push(m)
+    });
+    const internal = client as unknown as {
+      sessionId: string;
+      relayToken: string;
+      channelMode: string;
+      handleSignalMessage: (msg: Record<string, unknown>) => Promise<void>;
+    };
+    internal.sessionId = 'sess_strict_guard';
+    internal.relayToken = 'tok_strict_guard';
+    internal.channelMode = 'connecting';
+
+    await internal.handleSignalMessage({ type: 'RELAY_FALLBACK', sessionId: 'sess_strict_guard' });
+
+    expect(client.isStrictLanOnly()).toBe(true);
+    expect(states[states.length - 1]?.channelMode).toBe('lan_failed');
+    expect(states[states.length - 1]?.serverRelayBytes).toBe(0);
+    expect(errors.some((e) => e.includes('已拦截') || e.includes('跨网'))).toBe(true);
+  });
+
+  it('rejects truncated files when received bytes do not match offered size even with empty sha', async () => {
+    const received: ReceivedFileRecord[] = [];
+    const client = new TransferClient('防截断测试', 'desktop', {
+      onFileReceived: (rec) => received.push(rec)
+    });
+    const internal = client as unknown as {
+      sendAppControl: (obj: Record<string, unknown>) => Promise<void>;
+      enqueueIncomingBinary: (raw: Uint8Array) => Promise<void>;
+      enqueueIncomingControl: (msg: Record<string, unknown>) => Promise<void>;
+    };
+    internal.sendAppControl = async () => {};
+
+    await client.acceptOffer(
+      {
+        transferId: 'tx_trunc_1',
+        senderName: 'Android',
+        totalSize: 1024 * 1024,
+        items: [{ fileId: 1, name: 'big.mp4', size: 1024 * 1024, mime: 'video/mp4' }]
+      },
+      null
+    );
+
+    const tHash = hashTransferId('tx_trunc_1');
+    // Only 100 bytes delivered out of 1 MB offered!
+    const partial = new Uint8Array(100).fill(7);
+    await internal.enqueueIncomingBinary(encodeChunkFrame(tHash, 1, 0, partial));
+    await internal.enqueueIncomingControl({
+      type: 'FILE_DONE',
+      transferId: 'tx_trunc_1',
+      fileId: 1,
+      sha256: '',
+      totalChunks: 1
+    });
+
+    expect(received.length).toBe(1);
+    expect(received[0].verified).toBe(false);
+    expect(received[0].blobUrl).toBeUndefined();
+  });
+
+  it('aborts send with error instead of falsely reporting done when WebRTC channel closes mid-transfer', async () => {
+    const progresses: Array<{ status: string; verified?: boolean }> = [];
+    const errors: string[] = [];
+    const client = new TransferClient('断链防误报', 'desktop', {
+      onProgress: (p) => progresses.push({ status: p.status, verified: p.verified }),
+      onError: (m) => errors.push(m)
+    });
+
+    const internal = client as unknown as {
+      channelMode: string;
+      dc: { readyState: string; bufferedAmount: number; send: (d: unknown) => void; addEventListener: () => void; removeEventListener: () => void } | null;
+      dataLanes: Array<{ readyState: string; bufferedAmount: number; send: (d: unknown) => void; addEventListener: () => void; removeEventListener: () => void }>;
+      sendAppControl: (obj: Record<string, unknown>) => Promise<void>;
+      enqueueIncomingControl: (msg: Record<string, unknown>) => Promise<void>;
+    };
+    internal.channelMode = 'lan_webrtc';
+    let sentFrames = 0;
+    const fakeLane = {
+      readyState: 'open',
+      bufferedAmount: 0,
+      send: () => {
+        sentFrames++;
+        if (sentFrames >= 2) {
+          fakeLane.readyState = 'closed';
+        }
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    };
+    internal.dc = fakeLane;
+    internal.dataLanes = [fakeLane];
+    internal.sendAppControl = async () => {};
+
+    const bigFile = new File([new Uint8Array(400_000)], 'mid_drop.bin', { type: 'application/octet-stream' });
+    const tid = await client.sendFiles([bigFile]);
+    expect(tid).toBeTruthy();
+
+    await internal.enqueueIncomingControl({
+      type: 'FILE_ACCEPT',
+      transferId: tid!,
+      acceptedFileIds: [1]
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const finalState = progresses[progresses.length - 1];
+    expect(finalState?.status).toBe('error');
+    expect(finalState?.verified).not.toBe(true);
+    expect(errors.length).toBeGreaterThan(0);
+  });
+
+  it('handles 0-byte files cleanly into targetDir with valid empty SHA-256', async () => {
+    const received: ReceivedFileRecord[] = [];
+    const client = new TransferClient('零字节测试', 'desktop', {
+      onFileReceived: (rec) => received.push(rec)
+    });
+    const internal = client as unknown as {
+      sendAppControl: (obj: Record<string, unknown>) => Promise<void>;
+      enqueueIncomingControl: (msg: Record<string, unknown>) => Promise<void>;
+    };
+    internal.sendAppControl = async () => {};
+
+    const dir = new FakeDirHandle();
+    const emptySha = new StreamingSha256().hex();
+    await client.acceptOffer(
+      {
+        transferId: 'tx_zero_1',
+        senderName: 'Android',
+        totalSize: 0,
+        items: [{ fileId: 1, name: 'empty.txt', size: 0, mime: 'text/plain' }]
+      },
+      dir as unknown as FileSystemDirectoryHandle
+    );
+
+    await internal.enqueueIncomingControl({
+      type: 'FILE_DONE',
+      transferId: 'tx_zero_1',
+      fileId: 1,
+      sha256: emptySha,
+      totalChunks: 0
+    });
+
+    expect(received.length).toBe(1);
+    expect(received[0].verified).toBe(true);
+    expect(received[0].savedToDirectory).toBe(true);
+    expect(dir.files.has('empty.txt')).toBe(true);
+    expect(dir.files.get('empty.txt')!.byteLength).toBe(0);
+  });
 });

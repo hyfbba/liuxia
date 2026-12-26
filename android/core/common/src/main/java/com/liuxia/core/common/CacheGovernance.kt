@@ -1,5 +1,8 @@
 package com.liuxia.core.common
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 
 data class StorageBreakdown(
@@ -24,10 +27,17 @@ class CacheGovernance(
     val tempWorkDir: File get() = processingTempDir
     val transferCacheDir: File get() = transferTempDir
 
+    private val _cacheRevision = MutableStateFlow(0)
+    val cacheRevision: StateFlow<Int> = _cacheRevision.asStateFlow()
+
     init {
         processingTempDir.mkdirs()
         transferTempDir.mkdirs()
         ocrPacksDir.mkdirs()
+    }
+
+    private fun bumpRevision() {
+        _cacheRevision.value = _cacheRevision.value + 1
     }
 
     fun inspectBreakdown(): StorageBreakdown = StorageBreakdown(
@@ -44,17 +54,22 @@ class CacheGovernance(
     fun cleanTempCache() {
         clearDirContents(processingTempDir)
         clearDirContents(transferTempDir)
+        bumpRevision()
     }
 
     fun deleteOcrPack(fileName: String): Boolean {
         val safeName = File(fileName).name
         val target = File(ocrPacksDir, safeName)
-        return target.exists() && target.isFile && target.delete()
+        val ok = target.exists() && target.isFile && target.delete()
+        if (ok) bumpRevision()
+        return ok
     }
 
     fun cleanAll() {
-        cleanTempCache()
+        clearDirContents(processingTempDir)
+        clearDirContents(transferTempDir)
         clearDirContents(ocrPacksDir)
+        bumpRevision()
     }
 
     /**
@@ -83,6 +98,7 @@ class CacheGovernance(
                 }
             }
         }
+        if (reclaimed > 0L) bumpRevision()
         return reclaimed
     }
 
@@ -100,35 +116,49 @@ class CacheGovernance(
                 if (f.delete()) reclaimed += len
             }
         }
+        if (reclaimed > 0L) bumpRevision()
         return reclaimed
     }
 
     /**
      * Evicts temp workspace & transfer cache files older than [maxAgeMs] (default 2 hours),
      * and enforces a hard total cache ceiling [maxCacheBytes] (default 64 MB) by pruning oldest files first.
+     * Exempts pending newer self-update APKs (`ver > currentVersionCode`) so Android 11+ permission restarts
+     * never lose an already-downloaded installer.
      */
     fun sweepStaleFiles(
         maxAgeMs: Long = 2L * 60 * 60 * 1000,
-        maxCacheBytes: Long = 64L * 1024 * 1024
+        maxCacheBytes: Long = 64L * 1024 * 1024,
+        currentVersionCode: Int = 0
     ) {
         val cutoff = System.currentTimeMillis() - maxAgeMs
+        var removedAny = false
+        fun isPendingUpdateApk(f: File): Boolean {
+            if (currentVersionCode <= 0 || !f.isFile) return false
+            val match = UPDATE_APK_REGEX.matchEntire(f.name) ?: return false
+            val ver = match.groupValues.getOrNull(1)?.toIntOrNull() ?: return false
+            return ver > currentVersionCode
+        }
+
         listOf(processingTempDir, transferTempDir).forEach { dir ->
             dir.listFiles()?.forEach { f ->
-                if (f.lastModified() < cutoff) {
-                    f.deleteRecursively()
+                if (!isPendingUpdateApk(f) && f.lastModified() < cutoff) {
+                    if (f.deleteRecursively()) removedAny = true
                 }
             }
         }
-        if (maxCacheBytes <= 0L) return
-        val remaining = listOf(processingTempDir, transferTempDir)
-            .flatMap { dir -> dir.walkTopDown().filter { it.isFile }.toList() }
-            .sortedBy { it.lastModified() }
-        var total = remaining.sumOf { it.length() }
-        for (file in remaining) {
-            if (total <= maxCacheBytes) break
-            val len = file.length()
-            if (file.delete()) {
-                total -= len
+        if (maxCacheBytes > 0L) {
+            val remaining = listOf(processingTempDir, transferTempDir)
+                .flatMap { dir -> dir.walkTopDown().filter { it.isFile && !isPendingUpdateApk(it) }.toList() }
+                .sortedBy { it.lastModified() }
+            var total = remaining.sumOf { it.length() }
+            for (file in remaining) {
+                if (total <= maxCacheBytes) break
+                val len = file.length()
+                if (file.delete()) {
+                    total -= len
+                    removedAny = true
+                }
             }
         }
         listOf(processingTempDir, transferTempDir).forEach { root ->
@@ -138,6 +168,7 @@ class CacheGovernance(
                 }
             }
         }
+        if (removedAny) bumpRevision()
     }
 
     private fun dirSize(dir: File): Long {

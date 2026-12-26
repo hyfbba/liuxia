@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { formatBytes } from '../protocol/filename';
 import { IconFolder, IconTrash, IconUpload } from './Icons';
 
@@ -23,6 +23,12 @@ export function FileDropInput({
   const inputId = id || autoId;
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    if (!file && inputRef.current) {
+      inputRef.current.value = '';
+    }
+  }, [file]);
 
   const handleClear = (e: React.MouseEvent) => {
     e.preventDefault();

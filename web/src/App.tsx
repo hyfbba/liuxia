@@ -31,28 +31,37 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (route === '/admin') return;
-    api.pingVisit(route);
     api
       .getLatestRelease('arm64-v8a')
       .then(setLatestRelease)
       .catch(() => setLatestRelease(null))
       .finally(() => setReleaseChecked(true));
     api
-      .getActiveAnnouncements()
+      .getActiveAnnouncements('web')
       .then((res) => setAnnouncements(res.announcements || []))
       .catch(() => setAnnouncements([]));
+  }, []);
+
+  useEffect(() => {
+    if (route === '/admin') return;
+    api.pingVisit(route);
   }, [route]);
 
   useEffect(() => {
-    if (!window.location.hash) {
+    const hash = window.location.hash.replace(/^#/, '');
+    if (hash) {
+      window.setTimeout(() => {
+        document.getElementById(hash)?.scrollIntoView({ behavior: 'smooth' });
+      }, 80);
+    } else {
       window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
     }
   }, [route]);
 
-  const navigate = (next: RoutePath, hash?: string) => {
-    const targetUrl = hash ? `${next}#${hash}` : next;
-    if (next !== route) {
+  const navigate = (next: RoutePath, hash?: string, search?: string) => {
+    const queryPart = search ? (search.startsWith('?') ? search : `?${search}`) : '';
+    const targetUrl = `${next}${queryPart}${hash ? `#${hash}` : ''}`;
+    if (next !== route || (queryPart && window.location.search !== queryPart)) {
       window.history.pushState({}, '', targetUrl);
       setRoute(next);
       if (hash) {
@@ -74,6 +83,10 @@ export function App() {
   };
 
   const triggerDownload = (url = '/dl/latest?abi=arm64-v8a') => {
+    if (!releaseChecked && url.startsWith('/dl/latest')) {
+      setDownloadNotice('正在检测最新官方正式版，请稍候 1 秒后再次点击下载。');
+      return;
+    }
     if (releaseChecked && !latestRelease && url.startsWith('/dl/latest')) {
       setDownloadNotice('首版安卓安装包正在发布上架中，请稍候刷新重试，或先点击「打开网页互传」体验。');
       return;

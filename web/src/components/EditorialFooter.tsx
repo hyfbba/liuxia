@@ -4,7 +4,7 @@ import type { RoutePath } from './Navbar';
 import { IconTransfer } from './Icons';
 
 interface EditorialFooterProps {
-  onNavigate: (path: RoutePath, hash?: string) => void;
+  onNavigate: (path: RoutePath, hash?: string, search?: string) => void;
   onTriggerDownload: (url?: string) => void;
 }
 
@@ -105,10 +105,10 @@ export function EditorialFooter({ onNavigate, onTriggerDownload }: EditorialFoot
               </li>
               <li>
                 <a
-                  href="/transfer"
+                  href="/transfer?tool=vault"
                   onClick={(e) => {
                     e.preventDefault();
-                    onNavigate('/transfer');
+                    onNavigate('/transfer', undefined, '?tool=vault');
                   }}
                 >
                   网页离线解密（.lxvault）

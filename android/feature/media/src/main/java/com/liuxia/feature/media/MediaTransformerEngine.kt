@@ -42,6 +42,7 @@ data class MediaTransformRequest(
     val outputFile: File,
     val mode: MediaOperationMode,
     val targetBytes: Long = 20L * 1024L * 1024L,
+    val sourceBytes: Long = 0L,
     val trimStartMs: Long = 0L,
     val trimEndMs: Long = 0L,
     val rotationDegrees: Float = 0f,
@@ -117,7 +118,8 @@ class MediaTransformerEngine(private val context: Context) {
                 durationMs = effectiveDuration,
                 targetBytes = req.targetBytes,
                 sourceHeight = srcShortSide,
-                cloudConfig = req.cloudConfig
+                cloudConfig = req.cloudConfig,
+                sourceBytes = req.sourceBytes
             ).getOrThrow()
         } else {
             null
@@ -142,8 +144,10 @@ class MediaTransformerEngine(private val context: Context) {
                     }
 
                     val videoEffects = buildList {
-                        if (!isAudioOnly && plan != null && plan.targetHeight < srcShortSide) {
-                            val scale = plan.targetHeight.toDouble() / srcShortSide.toDouble()
+                        // Always attach Presentation in COMPRESS mode so Media3 forces real hardware
+                        // re-encoding at `plan.videoBitrateBps` instead of transmuxing unchanged!
+                        if (!isAudioOnly && plan != null) {
+                            val scale = minOf(1.0, plan.targetHeight.toDouble() / srcShortSide.toDouble())
                             val outW = ((videoInfo.displayWidth * scale).toInt() and 0x7FFFFFFE).coerceAtLeast(16)
                             val outH = ((videoInfo.displayHeight * scale).toInt() and 0x7FFFFFFE).coerceAtLeast(16)
                             add(Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_SCALE_TO_FIT))
@@ -179,6 +183,7 @@ class MediaTransformerEngine(private val context: Context) {
                         builder
                             .setEncoderFactory(encoderFactory)
                             .setVideoMimeType(plan.preferredVideoMimeType)
+                            .setAudioMimeType(MimeTypes.AUDIO_AAC)
                     }
 
                     val builtTransformer = builder

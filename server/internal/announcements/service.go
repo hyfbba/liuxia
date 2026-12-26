@@ -111,6 +111,7 @@ func (s *Service) Update(ctx context.Context, id int64, in Announcement) (Announ
 	if n == 0 {
 		return Announcement{}, ErrNotFound
 	}
+	_ = s.db.SQL().QueryRowContext(ctx, `SELECT created_at FROM announcements WHERE id = ?;`, id).Scan(&in.CreatedAt)
 	in.ID = id
 	in.UpdatedAt = now
 	return in, nil

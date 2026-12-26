@@ -62,11 +62,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -105,6 +108,7 @@ fun QrCameraScannerDialog(
     var torchEnabled by remember { mutableStateOf(false) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var imageAnalysisRef by remember { mutableStateOf<ImageAnalysis?>(null) }
     var cameraError by remember { mutableStateOf<String?>(null) }
     var retryTick by remember { mutableIntStateOf(0) }
     val delivered = remember { AtomicBoolean(false) }
@@ -121,10 +125,11 @@ fun QrCameraScannerDialog(
         }
     }
 
-    // Re-check camera permission when returning from App Settings
+    // Re-check camera permission & sync torch icon when returning from background/Settings
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                torchEnabled = false
                 val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
                     PackageManager.PERMISSION_GRANTED
                 if (granted && !hasCameraPermission) {
@@ -142,8 +147,10 @@ fun QrCameraScannerDialog(
     DisposableEffect(Unit) {
         onDispose {
             disposed.set(true)
+            runCatching { imageAnalysisRef?.clearAnalyzer() }
             runCatching { boundCamera?.cameraControl?.enableTorch(false) }
             runCatching { cameraProviderRef?.unbindAll() }
+            imageAnalysisRef = null
             boundCamera = null
             cameraProviderRef = null
             analyzerExecutor.shutdown()
@@ -157,6 +164,18 @@ fun QrCameraScannerDialog(
             decorFitsSystemWindows = false
         )
     ) {
+        val dialogView = LocalView.current
+        DisposableEffect(dialogView) {
+            val win = (dialogView.parent as? DialogWindowProvider)?.window
+            if (win != null) {
+                WindowCompat.getInsetsController(win, dialogView).apply {
+                    isAppearanceLightStatusBars = false
+                    isAppearanceLightNavigationBars = false
+                }
+            }
+            onDispose {}
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -195,6 +214,7 @@ fun QrCameraScannerDialog(
                                             .setTargetResolution(Size(960, 720))
                                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                             .build()
+                                        imageAnalysisRef = analysis
                                         analysis.setAnalyzer(analyzerExecutor) { proxy ->
                                             val decoded = try {
                                                 if (disposed.get()) null else decodeQrFromImageProxy(proxy, reader)
@@ -209,10 +229,15 @@ fun QrCameraScannerDialog(
                                                 }
                                             }
                                         }
+                                        val selector = when {
+                                            provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) -> CameraSelector.DEFAULT_BACK_CAMERA
+                                            provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) -> CameraSelector.DEFAULT_FRONT_CAMERA
+                                            else -> error("未检测到可用摄像头")
+                                        }
                                         provider.unbindAll()
                                         boundCamera = provider.bindToLifecycle(
                                             lifecycleOwner,
-                                            CameraSelector.DEFAULT_BACK_CAMERA,
+                                            selector,
                                             preview,
                                             analysis
                                         )

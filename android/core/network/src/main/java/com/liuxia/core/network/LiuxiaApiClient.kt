@@ -6,19 +6,26 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class ReleaseDto(
     val id: Long,
@@ -45,7 +52,8 @@ data class ResourcePackDto(
 data class CloudConfigDto(
     val matchedRules: List<String>,
     val disableHevcHardware: Boolean,
-    val maxVideoHeight: Int?
+    val maxVideoHeight: Int?,
+    val lowPowerGlass: Boolean = false
 )
 
 data class AnnouncementDto(
@@ -86,6 +94,22 @@ class LiuxiaApiClient(
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { runCatching { cancel() } }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (!cont.isCancelled) cont.resumeWithException(e)
+            }
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isCancelled) {
+                    response.close()
+                } else {
+                    cont.resume(response)
+                }
+            }
+        })
+    }
+
     suspend fun checkUpdate(
         versionCode: Int,
         deviceHash: String,
@@ -100,7 +124,7 @@ class LiuxiaApiClient(
                 "versionCode=$versionCode&deviceHash=${enc(deviceHash)}&model=${enc(model)}" +
                 "&sdk=$sdk&abi=${enc(abi)}&channel=${enc(channel)}"
             val req = Request.Builder().url(url).get().build()
-            http.newCall(req).execute().use { resp ->
+            http.newCall(req).awaitResponse().use { resp ->
                 if (!resp.isSuccessful) error("检查更新失败（${resp.code}）")
                 val body = JSONObject(resp.body?.string().orEmpty())
                 if (!body.optBoolean("hasUpdate", false)) return@use null
@@ -124,7 +148,7 @@ class LiuxiaApiClient(
         runCatching {
             val origin = trustBoundaryProvider().resolveResourceOrigin()
             val req = Request.Builder().url("$origin/api/v1/client/resources").get().build()
-            http.newCall(req).execute().use { resp ->
+            http.newCall(req).awaitResponse().use { resp ->
                 if (!resp.isSuccessful) error("获取资源列表失败（${resp.code}）")
                 val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("resources")
                 val out = mutableListOf<ResourcePackDto>()
@@ -155,7 +179,7 @@ class LiuxiaApiClient(
                 val origin = trustBoundaryProvider().resolveCloudConfigOrigin()
                 val url = "$origin/api/v1/client/cloud-config?brand=${enc(brand)}&model=${enc(model)}&sdk=$sdk"
                 val req = Request.Builder().url(url).get().build()
-                http.newCall(req).execute().use { resp ->
+                http.newCall(req).awaitResponse().use { resp ->
                     if (!resp.isSuccessful) error("拉取云控配置失败（${resp.code}）")
                     val root = JSONObject(resp.body?.string().orEmpty())
                     val rulesArr = root.optJSONArray("matchedRules")
@@ -168,7 +192,8 @@ class LiuxiaApiClient(
                     CloudConfigDto(
                         matchedRules = rules,
                         disableHevcHardware = cfg.optBoolean("disableHevcHardware", false),
-                        maxVideoHeight = if (!cfg.isNull("maxVideoHeight")) cfg.optInt("maxVideoHeight").takeIf { it > 0 } else null
+                        maxVideoHeight = if (!cfg.isNull("maxVideoHeight")) cfg.optInt("maxVideoHeight").takeIf { it > 0 } else null,
+                        lowPowerGlass = cfg.optBoolean("lowPowerGlass", false)
                     )
                 }
             }
@@ -183,7 +208,8 @@ class LiuxiaApiClient(
     /**
      * High-throughput file downloader using 4-way parallel HTTP Range segments when the server
      * advertises `Accept-Ranges: bytes` (for files >= 2 MB), with automatic single-stream
-     * 512 KB buffered fallback, throttled 80 ms UI progress updates, and guaranteed temp cleanup on error.
+     * 512 KB buffered fallback, monotonic throttled 80 ms UI progress updates, and guaranteed
+     * cancellation + temp cleanup on error.
      */
     suspend fun downloadFileWithStats(
         url: String,
@@ -228,13 +254,13 @@ class LiuxiaApiClient(
 
     private data class HeadProbe(val contentLength: Long, val acceptRanges: Boolean)
 
-    private fun probeRemoteRangeSupport(url: String): HeadProbe? = runCatching {
+    private suspend fun probeRemoteRangeSupport(url: String): HeadProbe? = runCatching {
         val req = Request.Builder()
             .url(url)
             .head()
             .header("Accept-Encoding", "identity")
             .build()
-        http.newCall(req).execute().use { resp ->
+        http.newCall(req).awaitResponse().use { resp ->
             if (!resp.isSuccessful) return@use null
             val len = resp.header("Content-Length")?.toLongOrNull() ?: -1L
             val acceptRanges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
@@ -252,8 +278,10 @@ class LiuxiaApiClient(
 
         val chunkSize = (totalBytes + PARALLEL_SEGMENTS - 1) / PARALLEL_SEGMENTS
         val copiedTotal = AtomicLong(0L)
+        val emittedHighWater = AtomicLong(0L)
         val lastEmitMs = AtomicLong(0L)
         val startedMs = System.currentTimeMillis()
+        val progressLock = Any()
 
         val jobs = (0 until PARALLEL_SEGMENTS).mapNotNull { idx ->
             val start = idx * chunkSize
@@ -266,7 +294,7 @@ class LiuxiaApiClient(
                     .header("Range", "bytes=$start-$end")
                     .header("Accept-Encoding", "identity")
                     .build()
-                http.newCall(req).execute().use { resp ->
+                http.newCall(req).awaitResponse().use { resp ->
                     if (resp.code != 206) error("服务器未返回分段响应（${resp.code}）")
                     val body = resp.body ?: error("分段响应体为空")
                     RandomAccessFile(tmp, "rw").use { raf ->
@@ -281,8 +309,17 @@ class LiuxiaApiClient(
                                 raf.write(buf, 0, n)
                                 remaining -= n
                                 val done = copiedTotal.addAndGet(n.toLong())
-                                emitThrottledProgress(done, totalBytes, startedMs, lastEmitMs, onProgress)
+                                emitThrottledProgress(
+                                    done = done,
+                                    total = totalBytes,
+                                    startedMs = startedMs,
+                                    lastEmitMs = lastEmitMs,
+                                    highWater = emittedHighWater,
+                                    lock = progressLock,
+                                    onProgress = onProgress
+                                )
                             }
+                            if (!isActive) throw CancellationException("下载已取消")
                             if (remaining != 0L) error("分段下载提前中断")
                         }
                     }
@@ -291,14 +328,16 @@ class LiuxiaApiClient(
         }
         jobs.awaitAll()
         val elapsedMs = maxOf(1L, System.currentTimeMillis() - startedMs)
-        onProgress(
-            DownloadProgress(
-                progress = 1f,
-                downloadedBytes = totalBytes,
-                totalBytes = totalBytes,
-                speedBytesPerSec = (totalBytes * 1000L) / elapsedMs
+        synchronized(progressLock) {
+            onProgress(
+                DownloadProgress(
+                    progress = 1f,
+                    downloadedBytes = totalBytes,
+                    totalBytes = totalBytes,
+                    speedBytesPerSec = (totalBytes * 1000L) / elapsedMs
+                )
             )
-        )
+        }
     }
 
     private suspend fun downloadSingleStream(
@@ -311,12 +350,14 @@ class LiuxiaApiClient(
             .get()
             .header("Accept-Encoding", "identity")
             .build()
-        http.newCall(req).execute().use { resp ->
+        http.newCall(req).awaitResponse().use { resp ->
             if (!resp.isSuccessful) error("下载失败（${resp.code}）")
             val body = resp.body ?: error("响应体为空")
             val total = body.contentLength()
             val startedMs = System.currentTimeMillis()
             val lastEmitMs = AtomicLong(0L)
+            val highWater = AtomicLong(0L)
+            val progressLock = Any()
             var copied = 0L
             body.byteStream().use { input ->
                 BufferedOutputStream(tmp.outputStream(), IO_WRITE_BUFFER_BYTES).use { output ->
@@ -326,9 +367,15 @@ class LiuxiaApiClient(
                         if (n <= 0) break
                         output.write(buf, 0, n)
                         copied += n
-                        if (total > 0L) {
-                            emitThrottledProgress(copied, total, startedMs, lastEmitMs, onProgress)
-                        }
+                        emitThrottledProgress(
+                            done = copied,
+                            total = total,
+                            startedMs = startedMs,
+                            lastEmitMs = lastEmitMs,
+                            highWater = highWater,
+                            lock = progressLock,
+                            onProgress = onProgress
+                        )
                     }
                     if (!isActive) throw CancellationException("下载已取消")
                     output.flush()
@@ -336,14 +383,16 @@ class LiuxiaApiClient(
             }
             val elapsedMs = maxOf(1L, System.currentTimeMillis() - startedMs)
             val finalTotal = if (total > 0L) total else copied
-            onProgress(
-                DownloadProgress(
-                    progress = 1f,
-                    downloadedBytes = copied,
-                    totalBytes = finalTotal,
-                    speedBytesPerSec = (copied * 1000L) / elapsedMs
+            synchronized(progressLock) {
+                onProgress(
+                    DownloadProgress(
+                        progress = 1f,
+                        downloadedBytes = copied,
+                        totalBytes = finalTotal,
+                        speedBytesPerSec = (copied * 1000L) / elapsedMs
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -352,28 +401,41 @@ class LiuxiaApiClient(
         total: Long,
         startedMs: Long,
         lastEmitMs: AtomicLong,
+        highWater: AtomicLong,
+        lock: Any,
         onProgress: (DownloadProgress) -> Unit
     ) {
         val now = System.currentTimeMillis()
         val prev = lastEmitMs.get()
-        if (done < total && now - prev < PROGRESS_EMIT_INTERVAL_MS) return
-        if (!lastEmitMs.compareAndSet(prev, now) && done < total) return
-        val elapsedMs = maxOf(50L, now - startedMs)
-        onProgress(
-            DownloadProgress(
-                progress = (done.toFloat() / total).coerceIn(0f, 1f),
-                downloadedBytes = done,
-                totalBytes = total,
-                speedBytesPerSec = (done * 1000L) / elapsedMs
+        if ((total <= 0L || done < total) && now - prev < PROGRESS_EMIT_INTERVAL_MS) return
+        synchronized(lock) {
+            if ((total <= 0L || done < total) && now - lastEmitMs.get() < PROGRESS_EMIT_INTERVAL_MS) return
+            val monotonicDone = maxOf(done, highWater.get())
+            highWater.set(monotonicDone)
+            lastEmitMs.set(now)
+            val elapsedMs = maxOf(50L, now - startedMs)
+            val progressRatio = if (total > 0L) {
+                (monotonicDone.toFloat() / total).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            onProgress(
+                DownloadProgress(
+                    progress = progressRatio,
+                    downloadedBytes = monotonicDone,
+                    totalBytes = if (total > 0L) total else 0L,
+                    speedBytesPerSec = (monotonicDone * 1000L) / elapsedMs
+                )
             )
-        )
+        }
     }
 
-    suspend fun fetchActiveAnnouncements(): Result<List<AnnouncementDto>> = withContext(Dispatchers.IO) {
+    suspend fun fetchActiveAnnouncements(appVersion: String = ""): Result<List<AnnouncementDto>> = withContext(Dispatchers.IO) {
         runCatching {
             val origin = trustBoundaryProvider().resolveCloudConfigOrigin()
-            val req = Request.Builder().url("$origin/api/v1/client/announcements").get().build()
-            http.newCall(req).execute().use { resp ->
+            val query = if (appVersion.isNotBlank()) "?version=${enc(appVersion)}" else ""
+            val req = Request.Builder().url("$origin/api/v1/client/announcements$query").get().build()
+            http.newCall(req).awaitResponse().use { resp ->
                 if (!resp.isSuccessful) error("拉取公告失败（${resp.code}）")
                 val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("announcements")
                 val out = mutableListOf<AnnouncementDto>()
@@ -429,7 +491,7 @@ class LiuxiaApiClient(
                 .url("$origin/api/v1/client/telemetry")
                 .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
-            http.newCall(req).execute().use { resp ->
+            http.newCall(req).awaitResponse().use { resp ->
                 if (!resp.isSuccessful) error("上报诊断失败（${resp.code}）")
                 val body = JSONObject(resp.body?.string().orEmpty())
                 DiagnosticUploadResult(

@@ -2,16 +2,28 @@ package com.liuxia.feature.transfer
 
 import com.liuxia.feature.transfer.engine.OfflineLanHttpServer
 import com.liuxia.feature.transfer.engine.RelayE2eeCrypto
+import com.liuxia.feature.transfer.picker.SplitApkZipStreamer
 import com.liuxia.feature.transfer.protocol.TransferChannelState
 import com.liuxia.feature.transfer.protocol.TransferFrameCodec
 import com.liuxia.feature.transfer.protocol.TransferProtocol
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.zip.ZipInputStream
 
 class TransferProtocolTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     @Test
     fun binaryFrameMatchesWeb12ByteBigEndianHeader() {
@@ -109,5 +121,72 @@ class TransferProtocolTest {
         assertFalse(safeHeaderName.contains("\r"))
         assertFalse(safeHeaderName.contains("\n"))
         assertFalse(safeHeaderName.contains("\""))
+    }
+
+    @Test
+    fun splitApkZipStreamerProducesValidExactLengthStoredApksArchive() {
+        val baseFile = File(tempFolder.root, "base.apk").apply {
+            writeBytes(ByteArray(32_768) { (it * 31 and 0xFF).toByte() })
+        }
+        val splitFile = File(tempFolder.root, "split_config.arm64_v8a.apk").apply {
+            writeBytes(ByteArray(49_152) { ((it * 17 + 9) and 0xFF).toByte() })
+        }
+
+        val plan = SplitApkZipStreamer.buildPlan(listOf(baseFile, splitFile))
+        val archiveBytes = SplitApkZipStreamer.openStream(plan).use { it.readBytes() }
+        assertEquals(plan.totalBytes, archiveBytes.size.toLong())
+
+        val extracted = mutableMapOf<String, ByteArray>()
+        ZipInputStream(ByteArrayInputStream(archiveBytes)).use { zis ->
+            while (true) {
+                val entry = zis.nextEntry ?: break
+                extracted[entry.name] = zis.readBytes()
+                zis.closeEntry()
+            }
+        }
+        assertEquals(setOf("base.apk", "split_config.arm64_v8a.apk"), extracted.keys)
+        assertArrayEquals(baseFile.readBytes(), extracted["base.apk"])
+        assertArrayEquals(splitFile.readBytes(), extracted["split_config.arm64_v8a.apk"])
+    }
+
+    @Test
+    fun offlineLanServerSupportsByteRangesZeroCopyStreamsAndClipboard() {
+        assertEquals(0L to 9L, OfflineLanHttpServer.parseByteRange("bytes=0-9", 100L))
+        assertEquals(10L to 99L, OfflineLanHttpServer.parseByteRange("bytes=10-", 100L))
+        assertEquals(95L to 99L, OfflineLanHttpServer.parseByteRange("bytes=-5", 100L))
+        assertNull(OfflineLanHttpServer.parseByteRange("bytes=150-200", 100L))
+
+        val payload = ByteArray(100) { it.toByte() }
+        var receivedClipboard: String? = null
+        val server = OfflineLanHttpServer(
+            onClipboardMessage = { _, text -> receivedClipboard = text }
+        )
+        try {
+            val url = server.start(null)!!
+            val baseOrigin = url.substringBefore("/?pin=")
+            val pin = server.pinCode
+            server.addSharedStream("stream.bin", payload.size.toLong(), "k1") {
+                ByteArrayInputStream(payload)
+            }
+
+            val conn = (URL("$baseOrigin/download?pin=$pin").openConnection() as HttpURLConnection).apply {
+                setRequestProperty("Range", "bytes=10-29")
+            }
+            assertEquals(206, conn.responseCode)
+            assertEquals("bytes 10-29/100", conn.getHeaderField("Content-Range"))
+            val slice = conn.inputStream.use { it.readBytes() }
+            assertArrayEquals(payload.copyOfRange(10, 30), slice)
+
+            val postConn = (URL("$baseOrigin/message?pin=$pin").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            postConn.outputStream.use { it.write("""{"text":"hello-lan"}""".toByteArray(Charsets.UTF_8)) }
+            assertEquals(200, postConn.responseCode)
+            assertEquals("hello-lan", receivedClipboard)
+        } finally {
+            server.stop()
+        }
     }
 }

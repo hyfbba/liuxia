@@ -35,7 +35,6 @@ class WebRtcDataChannelEngine(
     @Volatile
     private var primaryChannel: DataChannel? = null
     private val dataLanes = CopyOnWriteArrayList<DataChannel>()
-    private val laneCursor = AtomicInteger(0)
 
     private val pendingRemoteIce = mutableListOf<IceCandidate>()
     private val iceLock = Any()
@@ -221,57 +220,81 @@ class WebRtcDataChannelEngine(
         }
     }
 
-    private fun openLanes(): List<DataChannel> {
-        if (closed.get()) return emptyList()
-        val bulkOpen = dataLanes.filter {
+    /**
+     * Picks one consistent ordered SCTP DataChannel to pin for the entire lifetime of a file,
+     * preferring the dedicated bulk binary channel (`liuxia-data-1`) to keep control messages responsive
+     * while guaranteeing strict in-order delivery with zero mid-file lane-switch reordering.
+     */
+    fun pickTransferLane(): DataChannel? {
+        if (closed.get()) return null
+        val bulk = dataLanes.firstOrNull {
             it !== primaryChannel && runCatching { it.state() == DataChannel.State.OPEN }.getOrDefault(false)
         }
-        if (bulkOpen.isNotEmpty()) return bulkOpen
+        if (bulk != null) return bulk
         val p = primaryChannel
-        return if (p != null && runCatching { p.state() == DataChannel.State.OPEN }.getOrDefault(false)) listOf(p) else emptyList()
+        return if (p != null && runCatching { p.state() == DataChannel.State.OPEN }.getOrDefault(false)) p else null
     }
 
-    private fun pickLeastBufferedLane(lanes: List<DataChannel>): DataChannel {
-        if (lanes.size == 1) return lanes[0]
-        val start = laneCursor.getAndIncrement() and 0x7FFFFFFF
-        var best = lanes[start % lanes.size]
-        var bestBuf = runCatching { best.bufferedAmount() }.getOrDefault(Long.MAX_VALUE)
-        for (i in 1 until lanes.size) {
-            val c = lanes[(start + i) % lanes.size]
-            val b = runCatching { c.bufferedAmount() }.getOrDefault(Long.MAX_VALUE)
-            if (b < bestBuf) {
-                best = c
-                bestBuf = b
-            }
-        }
-        return best
-    }
-
-    fun sendBinary(bytes: ByteArray): Boolean {
+    fun sendBinaryOnLane(lane: DataChannel?, bytes: ByteArray): Boolean {
         if (closed.get()) return false
+        val target = lane ?: pickTransferLane() ?: return false
         activeSends.incrementAndGet()
         return try {
-            var lanes = openLanes()
-            if (lanes.isEmpty()) return false
-
-            var chosen = pickLeastBufferedLane(lanes)
-            val highWater = runCatching { chosen.bufferedAmount() > LANE_HIGH_WATER_BYTES }.getOrDefault(true)
+            if (closed.get() || runCatching { target.state() != DataChannel.State.OPEN }.getOrDefault(true)) {
+                return false
+            }
+            val highWater = runCatching { target.bufferedAmount() > LANE_HIGH_WATER_BYTES }.getOrDefault(true)
             if (highWater) {
-                val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+                val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(SEND_STALL_TIMEOUT_SEC)
                 bufferLock.withLock {
                     while (!closed.get()) {
-                        lanes = openLanes()
-                        if (lanes.isEmpty()) return false
-                        chosen = pickLeastBufferedLane(lanes)
-                        val curBuf = runCatching { chosen.bufferedAmount() }.getOrDefault(Long.MAX_VALUE)
+                        if (runCatching { target.state() != DataChannel.State.OPEN }.getOrDefault(true)) {
+                            return false
+                        }
+                        val curBuf = runCatching { target.bufferedAmount() }.getOrDefault(Long.MAX_VALUE)
                         if (curBuf <= LANE_LOW_WATER_BYTES) break
                         if (System.nanoTime() >= deadlineNs || Thread.currentThread().isInterrupted) return false
-                        bufferCondition.await(6, TimeUnit.MILLISECONDS)
+                        bufferCondition.await(8, TimeUnit.MILLISECONDS)
                     }
                 }
             }
-            if (closed.get() || chosen.state() != DataChannel.State.OPEN) return false
-            chosen.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true))
+            if (closed.get() || runCatching { target.state() != DataChannel.State.OPEN }.getOrDefault(true)) {
+                return false
+            }
+            target.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true))
+        } catch (_: Throwable) {
+            false
+        } finally {
+            activeSends.decrementAndGet()
+        }
+    }
+
+    fun sendBinary(bytes: ByteArray): Boolean = sendBinaryOnLane(pickTransferLane(), bytes)
+
+    /**
+     * Waits until the pinned SCTP channel flushes its buffered binary chunks to 0 before sending
+     * FILE_DONE on the control channel, preventing premature EOF or undetected channel drops.
+     */
+    fun waitUntilBufferedDrained(lane: DataChannel?, timeoutMs: Long = 30_000L): Boolean {
+        val target = lane ?: return !closed.get()
+        if (closed.get()) return false
+        activeSends.incrementAndGet()
+        return try {
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            bufferLock.withLock {
+                while (!closed.get()) {
+                    if (runCatching { target.state() != DataChannel.State.OPEN }.getOrDefault(true)) {
+                        return false
+                    }
+                    val curBuf = runCatching { target.bufferedAmount() }.getOrDefault(Long.MAX_VALUE)
+                    if (curBuf == 0L) return true
+                    if (System.nanoTime() >= deadlineNs || Thread.currentThread().isInterrupted) {
+                        return false
+                    }
+                    bufferCondition.await(10, TimeUnit.MILLISECONDS)
+                }
+            }
+            false
         } catch (_: Throwable) {
             false
         } finally {
@@ -323,7 +346,8 @@ class WebRtcDataChannelEngine(
             object : DataChannel.Observer {
                 override fun onBufferedAmountChange(previousAmount: Long) {
                     if (closed.get()) return
-                    if (runCatching { channel.bufferedAmount() <= LANE_LOW_WATER_BYTES }.getOrDefault(true)) {
+                    val cur = runCatching { channel.bufferedAmount() }.getOrDefault(0L)
+                    if (cur <= LANE_LOW_WATER_BYTES || cur == 0L) {
                         bufferLock.withLock { bufferCondition.signalAll() }
                     }
                 }
@@ -370,6 +394,7 @@ class WebRtcDataChannelEngine(
         private const val EXTRA_DATA_LANES = 1
         private const val LANE_HIGH_WATER_BYTES = 2L * 1024L * 1024L
         private const val LANE_LOW_WATER_BYTES = 512L * 1024L
+        private const val SEND_STALL_TIMEOUT_SEC = 30L
         private val VIRTUAL_PROXY_CANDIDATE_REGEX = Regex("""\b198\.(18|19)\.\d{1,3}\.\d{1,3}\b""")
 
         private fun isVirtualProxyCandidate(sdp: String): Boolean =

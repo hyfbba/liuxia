@@ -96,6 +96,12 @@ func MatchUpdate(releases []Release, q CheckQuery) *Release {
 		}
 	}
 
+	if bestExact != nil && bestUniversal != nil {
+		if bestUniversal.VersionCode > bestExact.VersionCode {
+			return bestUniversal
+		}
+		return bestExact
+	}
 	if bestExact != nil {
 		return bestExact
 	}

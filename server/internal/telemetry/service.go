@@ -13,7 +13,10 @@ import (
 
 const maxReportsPerMinPerIP = 40
 
-var ErrNotFound = errors.New("诊断记录不存在")
+var (
+	ErrNotFound    = errors.New("诊断记录不存在")
+	ErrRateLimited = errors.New("上报过于频繁，请稍后再试")
+)
 
 type Report struct {
 	ID                 int64        `json:"id"`
@@ -105,17 +108,13 @@ func NewService(db *store.DB) *Service {
 
 func (s *Service) Ingest(ctx context.Context, r Report, ip string) (Report, error) {
 	if !s.allowIP(ip) {
-		return Report{}, errors.New("上报过于频繁，请稍后再试")
+		return Report{}, ErrRateLimited
 	}
 	if strings.TrimSpace(r.AppVersion) == "" {
 		r.AppVersion = "unknown"
 	}
-	if len(r.StackTrace) > 32768 {
-		r.StackTrace = r.StackTrace[:32768]
-	}
-	if len(r.UserNote) > 1000 {
-		r.UserNote = r.UserNote[:1000]
-	}
+	r.StackTrace = truncate(r.StackTrace, 32768)
+	r.UserNote = truncate(r.UserNote, 1000)
 
 	parsed := AnalyzeDiagnostic(r.Module, r.ErrorType, r.StackTrace, r.UserNote)
 	r.Severity = normalizeSeverity(r.Severity, parsed.Severity)
@@ -247,24 +246,29 @@ func (s *Service) ListIssueGroups(ctx context.Context, limit int) ([]IssueGroup,
 	}
 	rows, err := s.db.SQL().QueryContext(ctx, `
 		SELECT
-			fingerprint,
-			MAX(category),
-			MAX(severity),
-			MAX(error_type),
-			MAX(root_cause_frame),
-			MAX(diagnosis_summary),
-			MAX(suggested_fix),
+			g.fingerprint,
+			MAX(g.category),
+			CASE MAX(CASE g.severity WHEN 'fatal' THEN 4 WHEN 'error' THEN 3 WHEN 'warn' THEN 2 ELSE 1 END)
+				WHEN 4 THEN 'fatal'
+				WHEN 3 THEN 'error'
+				WHEN 2 THEN 'warn'
+				ELSE 'info'
+			END AS max_sev,
+			MAX(g.error_type),
+			MAX(g.root_cause_frame),
+			MAX(g.diagnosis_summary),
+			MAX(g.suggested_fix),
 			COUNT(*) AS cnt,
-			SUM(CASE WHEN status IN ('open', 'investigating') THEN 1 ELSE 0 END) AS open_cnt,
-			COUNT(DISTINCT device_brand || ' ' || device_model) AS models_cnt,
-			MAX(app_version),
-			MIN(created_at),
-			MAX(created_at),
-			MAX(id)
-		FROM crash_reports
-		WHERE fingerprint != ''
-		GROUP BY fingerprint
-		ORDER BY open_cnt DESC, cnt DESC, MAX(id) DESC
+			SUM(CASE WHEN g.status IN ('open', 'investigating') THEN 1 ELSE 0 END) AS open_cnt,
+			COUNT(DISTINCT g.device_brand || ' ' || g.device_model) AS models_cnt,
+			COALESCE((SELECT c2.app_version FROM crash_reports c2 WHERE c2.fingerprint = g.fingerprint ORDER BY c2.version_code DESC, c2.id DESC LIMIT 1), MAX(g.app_version)),
+			MIN(g.created_at),
+			MAX(g.created_at),
+			MAX(g.id)
+		FROM crash_reports g
+		WHERE g.fingerprint != ''
+		GROUP BY g.fingerprint
+		ORDER BY open_cnt DESC, cnt DESC, MAX(g.id) DESC
 		LIMIT ?;`, limit)
 	if err != nil {
 		return nil, err
@@ -406,6 +410,13 @@ func (s *Service) allowIP(ip string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
+	if len(s.buckets) > 512 {
+		for k, v := range s.buckets {
+			if now.After(v.resetAt) {
+				delete(s.buckets, k)
+			}
+		}
+	}
 	b, ok := s.buckets[ip]
 	if !ok || now.After(b.resetAt) {
 		s.buckets[ip] = &ipBucket{count: 1, resetAt: now.Add(time.Minute)}

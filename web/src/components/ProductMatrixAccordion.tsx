@@ -11,7 +11,7 @@ import {
 } from './Icons';
 
 interface ProductMatrixAccordionProps {
-  onNavigate: (path: RoutePath) => void;
+  onNavigate: (path: RoutePath, hash?: string, search?: string) => void;
   onTriggerDownload: () => void;
 }
 
@@ -148,7 +148,7 @@ export function ProductMatrixAccordion({
                 onClick={(e) => {
                   e.stopPropagation();
                   if (item.actionType === 'transfer') {
-                    onNavigate('/transfer');
+                    onNavigate('/transfer', undefined, item.id === 'privacy-vault' ? '?tool=vault' : undefined);
                   } else {
                     onTriggerDownload();
                   }

@@ -12,6 +12,7 @@ import {
 } from '../protocol/transferClient';
 import { formatBytes } from '../protocol/filename';
 import { ConfirmSaveModal } from '../components/ConfirmSaveModal';
+import { ImageCompressModal } from '../components/ImageCompressModal';
 import { VaultDrawer } from '../components/VaultDrawer';
 import { WatermarkStudioModal } from '../components/WatermarkStudioModal';
 import {
@@ -60,12 +61,23 @@ function detectRealDeviceName(isMobile: boolean): string {
   return `${os} · ${browser}`;
 }
 
+function isMobileUserAgent(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+}
+
 export function TransferPage() {
-  const isMobile = typeof window !== 'undefined' && window.innerWidth < 860;
+  const isMobile = isMobileUserAgent();
   const [deviceName] = useState(() => detectRealDeviceName(isMobile));
   const [pairCode, setPairCode] = useState('');
+  const [pairExpiresAt, setPairExpiresAt] = useState(0);
+  const [pairRemainingSec, setPairRemainingSec] = useState(0);
+  const [copiedInvite, setCopiedInvite] = useState(false);
   const [qrSvg, setQrSvg] = useState('');
-  const [inputCode, setInputCode] = useState('');
+  const [inputCode, setInputCode] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    return (new URLSearchParams(window.location.search).get('code') || '').replace(/\D/g, '').slice(0, 6);
+  });
   const [peers, setPeers] = useState<DiscoveredPeer[]>([]);
   const [incomingPair, setIncomingPair] = useState<IncomingPairRequest | null>(null);
   const [connected, setConnected] = useState(false);
@@ -80,8 +92,18 @@ export function TransferPage() {
   const [draftText, setDraftText] = useState('');
   const [errorTip, setErrorTip] = useState('');
   const [isDragging, setIsDragging] = useState(false);
-  const [vaultOpen, setVaultOpen] = useState(false);
-  const [watermarkOpen, setWatermarkOpen] = useState(false);
+  const [vaultOpen, setVaultOpen] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('tool') === 'vault';
+  });
+  const [watermarkOpen, setWatermarkOpen] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('tool') === 'watermark';
+  });
+  const [compressOpen, setCompressOpen] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('tool') === 'compress';
+  });
 
   // Save directory & Delete switches
   const [targetDir, setTargetDir] = useState<FileSystemDirectoryHandle | null>(null);
@@ -91,14 +113,24 @@ export function TransferPage() {
   const clientRef = useRef<TransferClient | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const autoCleanTempRef = useRef(autoCleanTemp);
+  const autoPairedInviteRef = useRef(false);
+  const revokeTimersRef = useRef<number[]>([]);
   autoCleanTempRef.current = autoCleanTemp;
   const canPickDirectory = typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function';
 
   useEffect(() => {
     const client = new TransferClient(deviceName, isMobile ? 'mobile' : 'desktop', {
-      onWelcome: ({ pairCode: code }) => {
+      onWelcome: ({ pairCode: code, pairExpiresAt: exp }) => {
         setPairCode(code);
+        setPairExpiresAt(exp);
         setErrorTip('');
+        if (!autoPairedInviteRef.current && typeof window !== 'undefined') {
+          const inviteCode = (new URLSearchParams(window.location.search).get('code') || '').replace(/\D/g, '').slice(0, 6);
+          if (inviteCode.length === 6 && inviteCode !== code) {
+            autoPairedInviteRef.current = true;
+            client.requestPairByCode(inviteCode);
+          }
+        }
       },
       onPeers: (list) => setPeers(list),
       onPairRequest: (req) => setIncomingPair(req),
@@ -118,13 +150,18 @@ export function TransferPage() {
         setProgressMap((prev) => ({ ...prev, [key]: p }));
       },
       onFileReceived: (rec) => {
+        // Keep Blob URL alive long enough (10 min) so Chrome/Safari/mobile never truncate multi-hundred-MB downloads!
         if (autoCleanTempRef.current && rec.blobUrl) {
           const urlToFree = rec.blobUrl;
-          window.setTimeout(() => URL.revokeObjectURL(urlToFree), 4000);
-          setReceivedList((prev) => [{ ...rec, blobUrl: undefined }, ...prev]);
-        } else {
-          setReceivedList((prev) => [rec, ...prev]);
+          const tid = window.setTimeout(() => {
+            URL.revokeObjectURL(urlToFree);
+            setReceivedList((prev) =>
+              prev.map((item) => (item.blobUrl === urlToFree ? { ...item, blobUrl: undefined } : item))
+            );
+          }, 10 * 60 * 1000);
+          revokeTimersRef.current.push(tid);
         }
+        setReceivedList((prev) => [rec, ...prev]);
       },
       onTextMessage: (msg) => {
         setMessages((prev) => [...prev, msg]);
@@ -144,6 +181,8 @@ export function TransferPage() {
     return () => {
       window.removeEventListener('beforeunload', handleUnload);
       window.removeEventListener('pagehide', handleUnload);
+      revokeTimersRef.current.forEach((t) => window.clearTimeout(t));
+      revokeTimersRef.current = [];
       client.disconnect();
       clientRef.current = null;
     };
@@ -154,15 +193,21 @@ export function TransferPage() {
   }, [strictLanOnly]);
 
   useEffect(() => {
-    if (autoCleanTemp) {
-      setReceivedList((prev) =>
-        prev.map((rec) => {
-          if (rec.blobUrl) URL.revokeObjectURL(rec.blobUrl);
-          return rec.blobUrl ? { ...rec, blobUrl: undefined } : rec;
-        })
-      );
+    if (!pairExpiresAt) {
+      setPairRemainingSec(0);
+      return;
     }
-  }, [autoCleanTemp]);
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((pairExpiresAt - Date.now()) / 1000));
+      setPairRemainingSec(rem);
+      if (rem === 0 && !connected) {
+        clientRef.current?.refreshPairCode();
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [pairExpiresAt, connected]);
 
   useEffect(() => {
     if (!pairCode) return;
@@ -189,11 +234,12 @@ export function TransferPage() {
   const handleFilesSelected = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
     const arr = Array.from(files);
-    setErrorTip('');
-    await clientRef.current?.sendFiles(arr);
-    if (autoRemoveAfterSend && fileInputRef.current) {
+    // Always clear native file input value so selecting the same file a second time still fires onChange
+    if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
+    setErrorTip('');
+    await clientRef.current?.sendFiles(arr);
   };
 
   const handleAcceptOffer = async () => {
@@ -284,11 +330,15 @@ export function TransferPage() {
               <IconShield size={15} />
               <span>证件加水印 / 存本地</span>
             </button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setCompressOpen(true)}>
+              <IconShield size={15} />
+              <span>图片去 EXIF / 压缩</span>
+            </button>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setVaultOpen(true)}>
               <IconLock size={15} />
               <span>离线加解密</span>
             </button>
-            <span className={`badge ${channelLabel.tone}`} style={{ padding: '7px 14px' }}>
+            <span className={`notice-pill ${channelLabel.tone}`} style={{ padding: '7px 14px' }}>
               <span className="status-dot status-dot-pulse" />
               <span>{channelLabel.text}</span>
             </span>
@@ -319,12 +369,11 @@ export function TransferPage() {
                   type="button"
                   className="btn btn-dark btn-sm"
                   onClick={() => {
-                    setStrictLanOnly(false);
                     setErrorTip('');
                     void clientRef.current?.allowRelayForCurrentSession();
                   }}
                 >
-                  临时开启跨网加密转发
+                  仅本次开启跨网加密转发
                 </button>
               )}
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => setErrorTip('')}>
@@ -425,8 +474,26 @@ export function TransferPage() {
                 )}
 
                 <p style={{ margin: 0, fontSize: 12, color: 'var(--ink-tertiary)', textAlign: 'center' }}>
-                  手机端扫码或另一台设备网页输入上方 6 位码即可直连，5 分钟一次性有效
+                  {pairRemainingSec > 0
+                    ? `手机扫码或输入上方 6 位码直连 · 剩余 ${Math.floor(pairRemainingSec / 60)}分${String(pairRemainingSec % 60).padStart(2, '0')}秒自动刷新`
+                    : '手机端扫码或另一台设备网页输入上方 6 位码即可直连，5 分钟一次性有效'}
                 </p>
+
+                {pairCode && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      const invite = `${window.location.origin}/transfer?code=${pairCode}`;
+                      void navigator.clipboard?.writeText(invite);
+                      setCopiedInvite(true);
+                      window.setTimeout(() => setCopiedInvite(false), 2000);
+                    }}
+                  >
+                    <IconCopy size={13} />
+                    <span>{copiedInvite ? '已复制直连邀请链接' : '复制一键直连邀请链接'}</span>
+                  </button>
+                )}
               </div>
 
               <div style={{ display: 'flex', gap: 8, marginBlockStart: 14 }}>
@@ -440,6 +507,11 @@ export function TransferPage() {
                   placeholder="输入对方 6 位配对码"
                   value={inputCode}
                   onChange={(e) => setInputCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing && inputCode.length === 6) {
+                      clientRef.current?.requestPairByCode(inputCode);
+                    }
+                  }}
                   aria-label="输入对方六位配对码"
                 />
                 <button
@@ -674,22 +746,41 @@ export function TransferPage() {
                 <div style={{ display: 'grid', gap: 12 }}>
                   {progressItems.map((p) => {
                     const pct = p.totalBytes > 0 ? Math.min(100, Math.round((p.transferredBytes / p.totalBytes) * 100)) : 100;
+                    const canCancel = p.status === 'active' || p.status === 'pending';
+                    const statusLabel =
+                      p.status === 'done'
+                        ? p.direction === 'send' && p.verified === false
+                          ? '已送达 · 等待对端校验'
+                          : '已完成并校验通过'
+                        : p.status === 'pending'
+                          ? '等待对方确认保存'
+                          : p.status === 'cancelled'
+                            ? '已取消'
+                            : p.status === 'error'
+                              ? p.error || '传输失败'
+                              : `${pct}% · ${formatBytes(p.transferredBytes)} / ${formatBytes(p.totalBytes)} · ${formatBytes(p.bytesPerSec)}/秒`;
                     return (
                       <div key={`${p.transferId}_${p.fileId}`} style={{ display: 'grid', gap: 6 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, fontSize: 14 }}>
-                          <span style={{ fontWeight: 500 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, fontSize: 14, flexWrap: 'wrap' }}>
+                          <span style={{ fontWeight: 500, wordBreak: 'break-all' }}>
                             {p.direction === 'send' ? '发送 · ' : '接收 · '}
                             {p.fileName}
                           </span>
-                          <span style={{ color: 'var(--ink-tertiary)', whiteSpace: 'nowrap' }}>
-                            {p.status === 'done'
-                              ? '已完成并校验'
-                              : p.status === 'pending'
-                                ? '等待对方确认保存'
-                                : p.status === 'error'
-                                  ? p.error || '校验失败'
-                                  : `${pct}% · ${formatBytes(p.bytesPerSec)}/秒`}
-                          </span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <span style={{ color: p.status === 'error' ? 'var(--danger)' : 'var(--ink-tertiary)', fontSize: 13 }}>
+                              {statusLabel}
+                            </span>
+                            {canCancel && (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                style={{ minBlockSize: 26, padding: '2px 8px', color: 'var(--danger)' }}
+                                onClick={() => void clientRef.current?.cancelTransfer(p.transferId)}
+                              >
+                                取消
+                              </button>
+                            )}
+                          </div>
                         </div>
                         <div className="progress-track">
                           <div className="progress-fill" style={{ width: `${pct}%` }} />
@@ -726,9 +817,13 @@ export function TransferPage() {
                     <div key={rec.id} className="transfer-row">
                       <div style={{ minInlineSize: 0 }}>
                         <div style={{ fontWeight: 500, wordBreak: 'break-all' }}>{rec.name}</div>
-                        <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                          {formatBytes(rec.size)} · {rec.verified ? '完整性校验通过' : '校验异常'} ·{' '}
-                          {rec.savedToDirectory ? '已直写指定目录' : '已触发浏览器保存'}
+                        <div style={{ fontSize: 12, color: rec.verified ? 'var(--ink-tertiary)' : 'var(--danger)' }}>
+                          {formatBytes(rec.size)} · {rec.verified ? '体积与 SHA-256 校验通过' : '校验未通过，已拦截残缺文件'} ·{' '}
+                          {!rec.verified
+                            ? '未写入磁盘'
+                            : rec.savedToDirectory
+                              ? '已直写指定目录'
+                              : '已触发浏览器保存'}
                         </div>
                       </div>
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -825,6 +920,13 @@ export function TransferPage() {
         open={watermarkOpen}
         connected={connected}
         onClose={() => setWatermarkOpen(false)}
+        onSendFile={(f) => void handleFilesSelected([f])}
+      />
+
+      <ImageCompressModal
+        open={compressOpen}
+        connected={connected}
+        onClose={() => setCompressOpen(false)}
         onSendFile={(f) => void handleFilesSelected([f])}
       />
     </main>

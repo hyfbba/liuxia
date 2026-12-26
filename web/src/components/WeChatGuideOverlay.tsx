@@ -23,9 +23,26 @@ export function WeChatGuideOverlay({
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(downloadUrl);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(downloadUrl);
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 2000);
+        return;
+      }
+    } catch {
+      // fall through to execCommand fallback for restricted WeChat/QQ WebViews
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = downloadUrl;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      setCopied(ok);
+      if (ok) window.setTimeout(() => setCopied(false), 2000);
     } catch {
       setCopied(false);
     }
@@ -44,6 +61,21 @@ export function WeChatGuideOverlay({
       </div>
 
       <div style={{ display: 'grid', gap: 12 }}>
+        <input
+          type="text"
+          readOnly
+          value={downloadUrl}
+          onFocus={(e) => e.currentTarget.select()}
+          aria-label="官方下载链接（可长按手动复制）"
+          style={{
+            background: 'rgba(255,255,255,0.12)',
+            color: '#ffffff',
+            border: '1px solid rgba(255,255,255,0.22)',
+            borderRadius: 10,
+            padding: '10px 12px',
+            fontSize: 13
+          }}
+        />
         <button type="button" className="btn btn-primary" onClick={handleCopy}>
           <IconCopy />
           <span>{copied ? '已复制官方下载链接' : '复制下载链接'}</span>

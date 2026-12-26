@@ -28,7 +28,7 @@ import {
 
 interface HomePageProps {
   latestRelease: ReleaseInfo | null;
-  onNavigate: (path: RoutePath, hash?: string) => void;
+  onNavigate: (path: RoutePath, hash?: string, search?: string) => void;
   onTriggerDownload: () => void;
 }
 
@@ -74,7 +74,7 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload }: HomeP
   const [watermarkOpen, setWatermarkOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
 
-  const versionText = latestRelease ? `v${latestRelease.versionName}` : 'v1.2.0';
+  const versionText = latestRelease ? `v${latestRelease.versionName}` : '最新版';
   const sizeText = latestRelease ? formatBytes(latestRelease.fileSize) : '精简轻量化包体';
 
   return (

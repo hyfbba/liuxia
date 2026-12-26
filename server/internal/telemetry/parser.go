@@ -25,9 +25,10 @@ type ParsedDiagnosis struct {
 }
 
 var (
-	reAtFrame      = regexp.MustCompile(`^\s*at\s+([A-Za-z0-9_.$<>]+)\(([^)]+)\)`)
-	reException    = regexp.MustCompile(`(?:Caused by:\s*)?([A-Za-z0-9_.$]+(?:Exception|Error|Throwable))(?::\s*(.*))?`)
-	reLineDigits   = regexp.MustCompile(`:\d+\)`)
+	reAtFrame    = regexp.MustCompile(`^\s*at\s+([A-Za-z0-9_.$<>]+)\(([^)]+)\)`)
+	reException  = regexp.MustCompile(`(?:Caused by:\s*)?([A-Za-z0-9_.$]+(?:Exception|Error|Throwable))(?::\s*(.*))?`)
+	reLineDigits = regexp.MustCompile(`:\d+\)`)
+	reOOMWord    = regexp.MustCompile(`\boom\b`)
 )
 
 // AnalyzeDiagnostic deterministically parses an Android/Web/Go crash stack trace or runtime log
@@ -101,7 +102,7 @@ func AnalyzeDiagnostic(module, errorType, stackTrace, userNote string) ParsedDia
 	}
 
 	switch {
-	case containsAny(lower, "outofmemoryerror", "oom", "failed to allocate"):
+	case containsAny(lower, "outofmemoryerror", "outofmemory", "failed to allocate") || reOOMWord.MatchString(lower):
 		d.Severity = "fatal"
 		d.Category = "内存溢出 OOM"
 		d.DiagnosisSummary = "大图解码、视频封面提取或文档渲染超出应用堆内存上限，导致进程被系统回收。"

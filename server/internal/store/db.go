@@ -15,8 +15,10 @@ import (
 var migrationsSQL string
 
 type RelaySettings struct {
+	RelayEnabled          bool   `json:"relayEnabled"`
 	MaxConcurrentSessions int    `json:"maxConcurrentSessions"`
 	MaxBytesPerSec        int64  `json:"maxBytesPerSec"`
+	GlobalMaxBytesPerSec  int64  `json:"globalMaxBytesPerSec"`
 	IdleTimeoutSec        int    `json:"idleTimeoutSec"`
 	UpdatedAt             string `json:"updatedAt"`
 }
@@ -78,10 +80,23 @@ func Open(dbPath string) (*DB, error) {
 	_, _ = sqlDB.Exec(`CREATE INDEX IF NOT EXISTS idx_crash_reports_fp ON crash_reports(fingerprint);`)
 	_, _ = sqlDB.Exec(`CREATE INDEX IF NOT EXISTS idx_crash_reports_status ON crash_reports(status, id DESC);`)
 
+	if err := ensureColumn(sqlDB, "admin_users", "token_version", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("upgrade admin_users.token_version: %w", err)
+	}
+	if err := ensureColumn(sqlDB, "relay_settings", "relay_enabled", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("upgrade relay_settings.relay_enabled: %w", err)
+	}
+	if err := ensureColumn(sqlDB, "relay_settings", "global_max_bytes_per_sec", "INTEGER NOT NULL DEFAULT 16777216"); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("upgrade relay_settings.global_max_bytes_per_sec: %w", err)
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339)
 	if _, err := sqlDB.Exec(
-		`INSERT OR IGNORE INTO relay_settings (id, max_concurrent_sessions, max_bytes_per_sec, idle_timeout_sec, updated_at)
-		 VALUES (1, 64, 8388608, 60, ?);`,
+		`INSERT OR IGNORE INTO relay_settings (id, relay_enabled, max_concurrent_sessions, max_bytes_per_sec, global_max_bytes_per_sec, idle_timeout_sec, updated_at)
+		 VALUES (1, 1, 64, 8388608, 16777216, 60, ?);`,
 		now,
 	); err != nil {
 		_ = sqlDB.Close()
@@ -106,16 +121,18 @@ func (d *DB) Close() error {
 
 func (d *DB) GetRelaySettings() (RelaySettings, error) {
 	var s RelaySettings
+	var enInt int
 	err := d.sqlDB.QueryRow(
-		`SELECT max_concurrent_sessions, max_bytes_per_sec, idle_timeout_sec, updated_at
+		`SELECT relay_enabled, max_concurrent_sessions, max_bytes_per_sec, global_max_bytes_per_sec, idle_timeout_sec, updated_at
 		 FROM relay_settings WHERE id = 1;`,
-	).Scan(&s.MaxConcurrentSessions, &s.MaxBytesPerSec, &s.IdleTimeoutSec, &s.UpdatedAt)
+	).Scan(&enInt, &s.MaxConcurrentSessions, &s.MaxBytesPerSec, &s.GlobalMaxBytesPerSec, &s.IdleTimeoutSec, &s.UpdatedAt)
+	s.RelayEnabled = enInt != 0
 	return s, err
 }
 
 func (d *DB) UpdateRelaySettings(s RelaySettings) (RelaySettings, error) {
-	if s.MaxConcurrentSessions < 1 {
-		s.MaxConcurrentSessions = 1
+	if s.MaxConcurrentSessions < 0 {
+		s.MaxConcurrentSessions = 0
 	}
 	if s.MaxConcurrentSessions > 2048 {
 		s.MaxConcurrentSessions = 2048
@@ -123,18 +140,34 @@ func (d *DB) UpdateRelaySettings(s RelaySettings) (RelaySettings, error) {
 	if s.MaxBytesPerSec < 64*1024 {
 		s.MaxBytesPerSec = 64 * 1024
 	}
+	if s.MaxBytesPerSec > 256*1024*1024 {
+		s.MaxBytesPerSec = 256 * 1024 * 1024
+	}
+	if s.GlobalMaxBytesPerSec <= 0 {
+		s.GlobalMaxBytesPerSec = max(s.MaxBytesPerSec*2, 16*1024*1024)
+	}
+	if s.GlobalMaxBytesPerSec < 64*1024 {
+		s.GlobalMaxBytesPerSec = 64 * 1024
+	}
+	if s.GlobalMaxBytesPerSec > 512*1024*1024 {
+		s.GlobalMaxBytesPerSec = 512 * 1024 * 1024
+	}
 	if s.IdleTimeoutSec < 10 {
 		s.IdleTimeoutSec = 10
 	}
 	if s.IdleTimeoutSec > 600 {
 		s.IdleTimeoutSec = 600
 	}
+	enInt := 0
+	if s.RelayEnabled {
+		enInt = 1
+	}
 	s.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	_, err := d.sqlDB.Exec(
 		`UPDATE relay_settings
-		 SET max_concurrent_sessions = ?, max_bytes_per_sec = ?, idle_timeout_sec = ?, updated_at = ?
+		 SET relay_enabled = ?, max_concurrent_sessions = ?, max_bytes_per_sec = ?, global_max_bytes_per_sec = ?, idle_timeout_sec = ?, updated_at = ?
 		 WHERE id = 1;`,
-		s.MaxConcurrentSessions, s.MaxBytesPerSec, s.IdleTimeoutSec, s.UpdatedAt,
+		enInt, s.MaxConcurrentSessions, s.MaxBytesPerSec, s.GlobalMaxBytesPerSec, s.IdleTimeoutSec, s.UpdatedAt,
 	)
 	return s, err
 }

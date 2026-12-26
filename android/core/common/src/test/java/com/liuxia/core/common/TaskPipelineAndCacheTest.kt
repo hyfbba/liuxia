@@ -117,4 +117,29 @@ class TaskPipelineAndCacheTest {
         assertTrue(f3.exists())
         assertTrue(gov.inspectBreakdown().totalBytes <= 5000L)
     }
+
+    @Test
+    fun sweepStaleFilesPreservesPendingNewerUpdateApkAndBumpsRevision() {
+        val tempDir = tempFolder.newFolder("temp_pending")
+        val transferDir = tempFolder.newFolder("transfer_pending")
+        val ocrDir = tempFolder.newFolder("ocr_pending")
+
+        val oldTime = System.currentTimeMillis() - 10L * 60 * 60 * 1000
+        val pendingApk = File(transferDir, "liuxia-update-108-arm64-v8a.apk").apply {
+            writeBytes(ByteArray(12_000))
+            setLastModified(oldTime)
+        }
+        val staleTemp = File(tempDir, "old.tmp").apply {
+            writeBytes(ByteArray(4_000))
+            setLastModified(oldTime)
+        }
+
+        val gov = CacheGovernance(tempDir, transferDir, ocrDir)
+        val revBefore = gov.cacheRevision.value
+        gov.sweepStaleFiles(maxAgeMs = 60_000L, maxCacheBytes = 2_000L, currentVersionCode = 107)
+
+        assertTrue("pending newer update APK must survive sweep", pendingApk.exists())
+        assertFalse("stale temp file must be deleted", staleTemp.exists())
+        assertTrue("cacheRevision must bump when files are removed", gov.cacheRevision.value > revBefore)
+    }
 }

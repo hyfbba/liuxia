@@ -51,7 +51,7 @@ class LiuxiaApplication : Application() {
         appScope.launch {
             cacheGovernance.purgeInstalledUpdateApks(BuildConfig.VERSION_CODE)
             if (endpointStore.isAutoCleanTempEnabled()) {
-                cacheGovernance.sweepStaleFiles()
+                cacheGovernance.sweepStaleFiles(currentVersionCode = BuildConfig.VERSION_CODE)
             }
             if (endpointStore.isTelemetryOptIn()) {
                 val pendingCrash = CrashLogStore.readLastCrash(this@LiuxiaApplication)

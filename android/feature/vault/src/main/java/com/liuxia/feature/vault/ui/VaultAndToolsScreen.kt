@@ -67,6 +67,7 @@ import androidx.core.content.FileProvider
 import com.liuxia.core.common.LocalMediaSaver
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.common.StreamingHash
+import com.liuxia.core.ui.LiuxiaChoicePill
 import com.liuxia.core.ui.LiuxiaColors
 import com.liuxia.core.ui.LiuxiaFeedbackBanner
 import com.liuxia.core.ui.LiuxiaHeroCard
@@ -82,6 +83,7 @@ import com.liuxia.feature.vault.LxVaultMeta
 import com.liuxia.feature.vault.QrToolEngine
 import com.liuxia.feature.vault.SafeZipManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -95,33 +97,52 @@ fun VaultAndToolsScreen(
     contentPadding: PaddingValues,
     modifier: Modifier = Modifier,
     externalScannedQrText: String? = null,
-    onConsumeExternalScannedQr: () -> Unit = {}
+    onConsumeExternalScannedQr: () -> Unit = {},
+    incomingEncryptUri: Uri? = null,
+    onConsumeIncomingEncryptUri: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var vaultPassword by remember { mutableStateOf("") }
+    var vaultPasswordConfirm by remember { mutableStateOf("") }
     var showVaultPassword by remember { mutableStateOf(false) }
+    var pendingEncryptUri by remember { mutableStateOf<Uri?>(null) }
     var statusText by remember { mutableStateOf("端到端离线加密封包与网页互传工作台完全互通") }
     var lastOutput by remember { mutableStateOf<File?>(null) }
     var batchOutputs by remember { mutableStateOf<List<File>>(emptyList()) }
     var shaDigest by remember { mutableStateOf("") }
     var md5Digest by remember { mutableStateOf("") }
+    var expectedHashInput by remember { mutableStateOf("") }
+    var qrModeWifi by remember { mutableStateOf(false) }
+    var wifiSsid by remember { mutableStateOf("") }
+    var wifiPassword by remember { mutableStateOf("") }
     var qrInput by remember { mutableStateOf("") }
     var qrPreview by remember { mutableStateOf<Bitmap?>(null) }
 
     LaunchedEffect(externalScannedQrText) {
         val incoming = externalScannedQrText ?: return@LaunchedEffect
+        qrModeWifi = false
         qrInput = incoming
         statusText = "相机已识别二维码内容，可一键复制"
         onConsumeExternalScannedQr()
     }
 
-    val encryptPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
+    LaunchedEffect(incomingEncryptUri) {
+        val uri = incomingEncryptUri ?: return@LaunchedEffect
+        pendingEncryptUri = uri
+        onConsumeIncomingEncryptUri()
+        statusText = "已从系统分享载入待加密文件，请输入并确认保护口令后点「加密已选文件」"
+    }
+
+    fun runEncryptUri(uri: Uri) {
         if (vaultPassword.isBlank()) {
             statusText = "请先输入加密保护口令"
-            return@rememberLauncherForActivityResult
+            return
+        }
+        if (vaultPasswordConfirm.isNotBlank() && vaultPassword != vaultPasswordConfirm) {
+            statusText = "两次输入的加密口令不一致，请检查后再加密"
+            return
         }
         scope.launch {
             statusText = "正在流式加密封包..."
@@ -155,6 +176,7 @@ fun VaultAndToolsScreen(
                     }
                 }
             }.onSuccess { out ->
+                pendingEncryptUri = null
                 batchOutputs = emptyList()
                 lastOutput = out
                 statusText = "已生成流匣加密包：${out.name}（${SafeFileNames.formatBytes(out.length())}）"
@@ -162,6 +184,11 @@ fun VaultAndToolsScreen(
                 statusText = "加密失败：${err.message ?: "请重试"}"
             }
         }
+    }
+
+    val encryptPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        runEncryptUri(uri)
     }
 
     val decryptPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -215,7 +242,7 @@ fun VaultAndToolsScreen(
                     val tmpZip = File(workDir, "src_${System.currentTimeMillis()}.zip")
                     try {
                         context.contentResolver.openInputStream(uri)?.use { input ->
-                            tmpZip.outputStream().buffered().use { it.write(input.readBytes()) }
+                            tmpZip.outputStream().buffered().use { output -> input.copyTo(output, 64 * 1024) }
                         } ?: error("无法读取压缩包")
                         val outDir = File(workDir, "unzip_${System.currentTimeMillis()}")
                         SafeZipManager.unzipFileSafely(tmpZip, outDir)
@@ -280,6 +307,7 @@ fun VaultAndToolsScreen(
                     context.contentResolver.openInputStream(uri)?.use { input ->
                         val buf = ByteArray(128 * 1024)
                         while (true) {
+                            ensureActive()
                             val n = input.read(buf)
                             if (n < 0) break
                             if (n > 0) {
@@ -387,19 +415,48 @@ fun VaultAndToolsScreen(
                     }
                 )
 
+                LiuxiaTextField(
+                    value = vaultPasswordConfirm,
+                    onValueChange = { vaultPasswordConfirm = it },
+                    placeholder = "加密时建议再次确认口令（防手误锁死，解密可留空）",
+                    onDarkSurface = true,
+                    visualTransformation = if (showVaultPassword) VisualTransformation.None else PasswordVisualTransformation()
+                )
+
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     LiuxiaPrimaryButton(
-                        text = "加密文件",
+                        text = if (pendingEncryptUri != null) "加密分享文件" else "加密文件",
                         icon = Icons.Rounded.EnhancedEncryption,
                         onDarkSurface = true,
-                        onClick = { encryptPicker.launch(arrayOf("*/*")) },
+                        onClick = {
+                            if (vaultPassword.isBlank()) {
+                                statusText = "请先在上方输入加密保护口令"
+                                return@LiuxiaPrimaryButton
+                            }
+                            if (vaultPasswordConfirm.isNotBlank() && vaultPassword != vaultPasswordConfirm) {
+                                statusText = "两次输入的口令不一致，请先核对"
+                                return@LiuxiaPrimaryButton
+                            }
+                            val queued = pendingEncryptUri
+                            if (queued != null) {
+                                runEncryptUri(queued)
+                            } else {
+                                encryptPicker.launch(arrayOf("*/*"))
+                            }
+                        },
                         modifier = Modifier.weight(1f)
                     )
                     LiuxiaOutlineButton(
                         text = "解密加密包",
                         icon = Icons.Rounded.LockOpen,
                         onDarkSurface = true,
-                        onClick = { decryptPicker.launch(arrayOf("*/*")) },
+                        onClick = {
+                            if (vaultPassword.isBlank()) {
+                                statusText = "请先在上方输入解密保护口令"
+                                return@LiuxiaOutlineButton
+                            }
+                            decryptPicker.launch(arrayOf("*/*"))
+                        },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -468,10 +525,11 @@ fun VaultAndToolsScreen(
                             text = "系统分享",
                             icon = Icons.Rounded.Share,
                             onClick = {
-                                if (!out.exists()) {
+                                val targets = (if (multiFiles.size > 1) multiFiles else listOf(out)).filter { it.exists() }
+                                if (targets.isEmpty()) {
                                     lastOutput = null
                                     statusText = "临时结果文件已被清理，请重新生成"
-                                } else if (!shareVaultFile(context, out)) {
+                                } else if (!shareVaultFiles(context, targets)) {
                                     statusText = "调用系统分享失败，请先保存到本地目录"
                                 }
                             },
@@ -511,6 +569,9 @@ fun VaultAndToolsScreen(
                 )
 
                 if (shaDigest.isNotBlank()) {
+                    val expectedClean = expectedHashInput.trim().lowercase()
+                    val hashMatches = expectedClean.isNotEmpty() &&
+                        (expectedClean == shaDigest.lowercase() || expectedClean == md5Digest.lowercase())
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.surfaceContainer
@@ -521,17 +582,29 @@ fun VaultAndToolsScreen(
                                 .padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text("安全摘要校验值", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                            Text("SHA-256 安全摘要", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
                             Text(shaDigest, style = MaterialTheme.typography.bodyMedium)
-                            Text("快速校验值", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("MD5 快速校验值", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text(md5Digest, style = MaterialTheme.typography.bodyMedium)
+                            LiuxiaTextField(
+                                value = expectedHashInput,
+                                onValueChange = { expectedHashInput = it },
+                                placeholder = "粘贴官网或发送方提供的预期哈希值自动比对"
+                            )
+                            if (expectedClean.isNotEmpty()) {
+                                LiuxiaStatusPill(
+                                    text = if (hashMatches) "一致 · 文件完整无篡改" else "不一致 · 请检查文件或重传",
+                                    containerColor = if (hashMatches) LiuxiaColors.SuccessTint else LiuxiaColors.DangerTint,
+                                    contentColor = if (hashMatches) LiuxiaColors.Success else LiuxiaColors.Danger
+                                )
+                            }
                             LiuxiaOutlineButton(
-                                text = "复制校验指纹",
+                                text = "复制 SHA-256 指纹",
                                 icon = Icons.Rounded.ContentCopy,
                                 onClick = {
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                     cm.setPrimaryClip(ClipData.newPlainText("流匣文件校验", shaDigest))
-                                    statusText = "已复制安全摘要校验值"
+                                    statusText = "已复制 SHA-256 安全摘要校验值"
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -564,28 +637,60 @@ fun VaultAndToolsScreen(
                     )
                 }
 
-                LiuxiaTextField(
-                    value = qrInput,
-                    onValueChange = { qrInput = it },
-                    placeholder = "输入文字或网址生成离线二维码",
-                    singleLine = false
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LiuxiaChoicePill(
+                        label = "文本 / 链接码",
+                        selected = !qrModeWifi,
+                        onClick = { qrModeWifi = false }
+                    )
+                    LiuxiaChoicePill(
+                        label = "一键连 Wi-Fi 码",
+                        selected = qrModeWifi,
+                        onClick = { qrModeWifi = true }
+                    )
+                }
+
+                if (qrModeWifi) {
+                    LiuxiaTextField(
+                        value = wifiSsid,
+                        onValueChange = { wifiSsid = it },
+                        placeholder = "输入 Wi-Fi 名称（SSID）"
+                    )
+                    LiuxiaTextField(
+                        value = wifiPassword,
+                        onValueChange = { wifiPassword = it },
+                        placeholder = "输入 Wi-Fi 密码（无密码可留空）"
+                    )
+                } else {
+                    LiuxiaTextField(
+                        value = qrInput,
+                        onValueChange = { qrInput = it },
+                        placeholder = "输入文字或网址生成离线二维码",
+                        singleLine = false
+                    )
+                }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val effectivePayload = if (qrModeWifi) {
+                        val s = escapeWifiField(wifiSsid.trim())
+                        val p = escapeWifiField(wifiPassword)
+                        if (s.isEmpty()) "" else if (p.isEmpty()) "WIFI:T:nopass;S:$s;;" else "WIFI:T:WPA;S:$s;P:$p;;"
+                    } else {
+                        qrInput.trim()
+                    }
                     LiuxiaPrimaryButton(
-                        text = "生成二维码",
-                        enabled = qrInput.isNotBlank(),
+                        text = if (qrModeWifi) "生成 Wi-Fi 码" else "生成二维码",
+                        enabled = effectivePayload.isNotEmpty(),
                         onClick = {
-                            val clean = qrInput.trim()
-                            if (clean.isNotEmpty()) {
+                            if (effectivePayload.isNotEmpty()) {
                                 scope.launch {
                                     runCatching {
                                         withContext(Dispatchers.Default) {
-                                            QrToolEngine.generateQrBitmap(clean)
+                                            QrToolEngine.generateQrBitmap(effectivePayload)
                                         }
                                     }.onSuccess { bmp ->
                                         qrPreview = bmp
-                                        statusText = "离线二维码已生成"
+                                        statusText = if (qrModeWifi) "离线 Wi-Fi 二维码已生成，访客手机扫码即可连网" else "离线二维码已生成"
                                     }.onFailure { err ->
                                         statusText = "生成二维码失败：${err.message ?: "内容超出容量上限"}"
                                     }
@@ -594,7 +699,7 @@ fun VaultAndToolsScreen(
                         },
                         modifier = Modifier.weight(1f)
                     )
-                    if (qrInput.isNotBlank()) {
+                    if (!qrModeWifi && qrInput.isNotBlank()) {
                         LiuxiaOutlineButton(
                             text = "复制内容",
                             icon = Icons.Rounded.ContentCopy,
@@ -697,16 +802,30 @@ private fun queryNameAndSize(context: Context, uri: Uri): Pair<String, Long> {
     return name to size
 }
 
-private fun shareVaultFile(context: Context, file: File): Boolean = runCatching {
-    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-    val intent = Intent(Intent.ACTION_SEND).apply {
-        type = LocalMediaSaver.inferMimeType(file.name)
-        putExtra(Intent.EXTRA_STREAM, uri)
-        clipData = ClipData.newRawUri(file.name, uri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+private fun escapeWifiField(v: String): String =
+    v.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace(":", "\\:")
+
+private fun shareVaultFiles(context: Context, files: List<File>): Boolean = runCatching {
+    if (files.size <= 1) {
+        val file = files.first()
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = LocalMediaSaver.inferMimeType(file.name)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri(file.name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "分享文件").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+    } else {
+        val uris = ArrayList(
+            files.map { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it) }
+        )
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "*/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "分享 ${files.size} 个文件").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
     }
-    val chooser = Intent.createChooser(intent, "分享文件")
-        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    context.startActivity(chooser)
     true
 }.getOrDefault(false)

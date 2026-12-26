@@ -271,6 +271,9 @@ dialog {
 }
 
 dialog[open] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   opacity: 1;
 }
 

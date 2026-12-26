@@ -88,39 +88,47 @@ object DocumentEnhancer {
     }
 
     /**
-     * Sauvola local adaptive binarization using integral mean and variance images.
+     * Memory-efficient 4x downsampled Sauvola local adaptive binarization using integral mean
+     * and variance images (reduces peak RAM from ~77.5 MB to <5 MB on 2200px scans).
      */
     private fun sauvolaBinarize(pixels: IntArray, w: Int, h: Int): IntArray {
-        val radius = max(8, min(w, h) / 14)
-        val stride = w + 1
-        val sum = LongArray((h + 1) * stride)
-        val sumSq = LongArray((h + 1) * stride)
+        val ds = if (max(w, h) > 512) 4 else 1
+        val sw = max(1, (w + ds - 1) / ds)
+        val sh = max(1, (h + ds - 1) / ds)
+        val radius = max(3, min(sw, sh) / 14)
+        val stride = sw + 1
+        val sum = LongArray((sh + 1) * stride)
+        val sumSq = LongArray((sh + 1) * stride)
 
-        for (y in 0 until h) {
+        for (sy in 0 until sh) {
             var rSum = 0L
             var rSq = 0L
-            val dstRow = (y + 1) * stride
-            val prevRow = y * stride
-            val srcRow = y * w
-            for (x in 0 until w) {
-                val c = pixels[srcRow + x]
+            val dstRow = (sy + 1) * stride
+            val prevRow = sy * stride
+            val py = min(h - 1, sy * ds + ds / 2)
+            val srcRow = py * w
+            for (sx in 0 until sw) {
+                val px = min(w - 1, sx * ds + ds / 2)
+                val c = pixels[srcRow + px]
                 val lum = ((77 * ((c ushr 16) and 0xFF) + 150 * ((c ushr 8) and 0xFF) + 29 * (c and 0xFF)) ushr 8).toLong()
                 rSum += lum
                 rSq += lum * lum
-                sum[dstRow + x + 1] = sum[prevRow + x + 1] + rSum
-                sumSq[dstRow + x + 1] = sumSq[prevRow + x + 1] + rSq
+                sum[dstRow + sx + 1] = sum[prevRow + sx + 1] + rSum
+                sumSq[dstRow + sx + 1] = sumSq[prevRow + sx + 1] + rSq
             }
         }
 
         val out = IntArray(pixels.size)
         val k = 0.22
         for (y in 0 until h) {
-            val y0 = max(0, y - radius)
-            val y1 = min(h, y + radius + 1)
+            val sy = min(sh - 1, y / ds)
+            val y0 = max(0, sy - radius)
+            val y1 = min(sh, sy + radius + 1)
             val srcRow = y * w
             for (x in 0 until w) {
-                val x0 = max(0, x - radius)
-                val x1 = min(w, x + radius + 1)
+                val sx = min(sw - 1, x / ds)
+                val x0 = max(0, sx - radius)
+                val x1 = min(sw, sx + radius + 1)
                 val area = ((x1 - x0) * (y1 - y0)).toDouble()
                 val mean = rectSum(sum, stride, x0, y0, x1, y1) / area
                 val meanSq = rectSum(sumSq, stride, x0, y0, x1, y1) / area

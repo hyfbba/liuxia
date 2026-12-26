@@ -44,6 +44,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -80,6 +81,7 @@ import com.liuxia.feature.media.MediaTransformRequest
 import com.liuxia.feature.media.MediaTransformerEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -104,9 +106,17 @@ fun MediaStudioScreen(
     var targetMbInput by remember { mutableStateOf("20") }
     var trimRange by remember { mutableStateOf(0f..1f) }
     var progress by remember { mutableStateOf<Float?>(null) }
+    var activeJob by remember { mutableStateOf<Job?>(null) }
     var statusText by remember { mutableStateOf("直调系统硬件编解码器，高速按体积压缩、裁剪、提音频与转动态图") }
     var outputFile by remember { mutableStateOf<File?>(null) }
     var cloudConfig by remember { mutableStateOf<CloudConfigDto?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            activeJob?.cancel()
+            videoCover?.let { bmp -> if (!bmp.isRecycled) bmp.recycle() }
+        }
+    }
 
     LaunchedEffect(Unit) {
         apiClient.fetchCloudConfig(Build.BRAND, Build.MODEL, Build.VERSION.SDK_INT)
@@ -271,6 +281,13 @@ fun MediaStudioScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                         }
+                        if (mode == MediaOperationMode.TO_GIF && (endMs - startMs) > 10_000L) {
+                            Text(
+                                "提示：动态图最长截取 10 秒以控制体积，超出部分将自动截断为前 10 秒",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = LiuxiaColors.Warning
+                            )
+                        }
                         RangeSlider(
                             value = trimRange,
                             onValueChange = { trimRange = it },
@@ -307,51 +324,62 @@ fun MediaStudioScreen(
                     }
                 }
 
-                LiuxiaPrimaryButton(
-                    text = if (progress != null) "正在硬件处理..." else "开始本地处理",
-                    icon = Icons.Rounded.PlayArrow,
-                    enabled = selectedUri != null && progress == null,
-                    onClick = {
-                        val src = selectedUri ?: return@LiuxiaPrimaryButton
-                        scope.launch {
-                            progress = 0.02f
-                            statusText = "正在调用系统硬件管线执行「${mode.label}」..."
-                            val ext = when (mode) {
-                                MediaOperationMode.EXTRACT_AUDIO -> "m4a"
-                                MediaOperationMode.TO_GIF -> "gif"
-                                else -> "mp4"
-                            }
-                            val out = File(workDir, "流匣_${mode.name.lowercase()}_${System.currentTimeMillis()}.$ext")
-                            val useTrim = mode == MediaOperationMode.TRIM || mode == MediaOperationMode.TO_GIF
-                            val trimStart = if (useTrim) (durationMs * trimRange.start).toLong() else 0L
-                            val trimEnd = if (useTrim) (durationMs * trimRange.endInclusive).toLong() else 0L
-                            try {
-                                val resultFile = engine.execute(
-                                    MediaTransformRequest(
-                                        sourceUri = src,
-                                        outputFile = out,
-                                        mode = mode,
-                                        targetBytes = (targetMbInput.toLongOrNull() ?: 20L).coerceAtLeast(1L) * 1024L * 1024L,
-                                        trimStartMs = trimStart,
-                                        trimEndMs = trimEnd,
-                                        cloudConfig = cloudConfig
-                                    )
-                                ) { p ->
-                                    scope.launch(Dispatchers.Main.immediate) { progress = p }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    LiuxiaPrimaryButton(
+                        text = if (progress != null) "正在硬件处理..." else "开始本地处理",
+                        icon = Icons.Rounded.PlayArrow,
+                        enabled = selectedUri != null && progress == null,
+                        onClick = {
+                            val src = selectedUri ?: return@LiuxiaPrimaryButton
+                            activeJob = scope.launch {
+                                progress = 0.02f
+                                statusText = "正在调用系统硬件管线执行「${mode.label}」..."
+                                val ext = when (mode) {
+                                    MediaOperationMode.EXTRACT_AUDIO -> "m4a"
+                                    MediaOperationMode.TO_GIF -> "gif"
+                                    else -> "mp4"
                                 }
-                                outputFile = resultFile
-                                statusText = "处理完成：${resultFile.name}（${SafeFileNames.formatBytes(resultFile.length())}）"
-                            } catch (ce: CancellationException) {
-                                throw ce
-                            } catch (err: Throwable) {
-                                statusText = "处理失败：${err.message ?: "请更换视频或参数重试"}"
-                            } finally {
-                                progress = null
+                                val out = File(workDir, "流匣_${mode.name.lowercase()}_${System.currentTimeMillis()}.$ext")
+                                val useTrim = mode == MediaOperationMode.TRIM || mode == MediaOperationMode.TO_GIF
+                                val trimStart = if (useTrim) (durationMs * trimRange.start).toLong() else 0L
+                                val trimEnd = if (useTrim) (durationMs * trimRange.endInclusive).toLong() else 0L
+                                try {
+                                    val resultFile = engine.execute(
+                                        MediaTransformRequest(
+                                            sourceUri = src,
+                                            outputFile = out,
+                                            mode = mode,
+                                            targetBytes = (targetMbInput.toLongOrNull() ?: 20L).coerceAtLeast(1L) * 1024L * 1024L,
+                                            sourceBytes = sourceSizeBytes,
+                                            trimStartMs = trimStart,
+                                            trimEndMs = trimEnd,
+                                            cloudConfig = cloudConfig
+                                        )
+                                    ) { p ->
+                                        scope.launch(Dispatchers.Main.immediate) { progress = p }
+                                    }
+                                    outputFile = resultFile
+                                    statusText = "处理完成：${resultFile.name}（${SafeFileNames.formatBytes(resultFile.length())}）"
+                                } catch (ce: CancellationException) {
+                                    statusText = "已取消当前音视频处理任务"
+                                    throw ce
+                                } catch (err: Throwable) {
+                                    statusText = "处理失败：${err.message ?: "请更换视频或参数重试"}"
+                                } finally {
+                                    progress = null
+                                    activeJob = null
+                                }
                             }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                )
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (progress != null) {
+                        LiuxiaOutlineButton(
+                            text = "取消处理",
+                            onClick = { activeJob?.cancel() }
+                        )
+                    }
+                }
             }
         }
 

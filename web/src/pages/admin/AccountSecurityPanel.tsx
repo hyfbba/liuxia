@@ -146,12 +146,12 @@ export function AccountSecurityPanel({
         </form>
 
         {notice && (
-          <div className="badge badge-success" style={{ marginBlockStart: 14, padding: '8px 12px', whiteSpace: 'normal' }}>
+          <div className="notice-banner notice-banner-success" style={{ marginBlockStart: 14 }}>
             {notice}
           </div>
         )}
         {error && (
-          <div className="badge badge-danger" style={{ marginBlockStart: 14, padding: '8px 12px', whiteSpace: 'normal' }}>
+          <div className="notice-banner notice-banner-danger" style={{ marginBlockStart: 14 }}>
             {error}
           </div>
         )}

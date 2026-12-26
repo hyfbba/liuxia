@@ -107,11 +107,12 @@ func (m *Manager) Login(ctx context.Context, username, password, clientIP string
 	}
 
 	var hash string
+	var tokenVer int64
 	err := m.db.SQL().QueryRowContext(
 		ctx,
-		`SELECT password_hash FROM admin_users WHERE username = ?;`,
+		`SELECT password_hash, token_version FROM admin_users WHERE username = ?;`,
 		username,
-	).Scan(&hash)
+	).Scan(&hash, &tokenVer)
 	if errors.Is(err, sql.ErrNoRows) {
 		m.recordFailure(clientIP)
 		return "", ErrInvalidCredentials
@@ -130,7 +131,7 @@ func (m *Manager) Login(ctx context.Context, username, password, clientIP string
 	_, _ = m.db.SQL().ExecContext(ctx, `UPDATE admin_users SET last_login_at = ? WHERE username = ?;`, now, username)
 	_ = m.RecordAudit(ctx, username, "admin.login", username, map[string]any{"status": "ok"}, clientIP)
 
-	return m.issueToken(username)
+	return m.issueToken(username, tokenVer)
 }
 
 func (m *Manager) UpdateCredentials(
@@ -138,11 +139,12 @@ func (m *Manager) UpdateCredentials(
 	currentUsername, currentPassword, newUsername, newPassword, oldToken, clientIP string,
 ) (string, string, error) {
 	var hash string
+	var tokenVer int64
 	err := m.db.SQL().QueryRowContext(
 		ctx,
-		`SELECT password_hash FROM admin_users WHERE username = ?;`,
+		`SELECT password_hash, token_version FROM admin_users WHERE username = ?;`,
 		currentUsername,
-	).Scan(&hash)
+	).Scan(&hash, &tokenVer)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", ErrInvalidCredentials
 	}
@@ -184,10 +186,11 @@ func (m *Manager) UpdateCredentials(
 		passwordChanged = true
 	}
 
+	nextVer := tokenVer + 1
 	if _, err := m.db.SQL().ExecContext(
 		ctx,
-		`UPDATE admin_users SET username = ?, password_hash = ? WHERE username = ?;`,
-		targetUser, targetHash, currentUsername,
+		`UPDATE admin_users SET username = ?, password_hash = ?, token_version = ? WHERE username = ?;`,
+		targetUser, targetHash, nextVer, currentUsername,
 	); err != nil {
 		return "", "", err
 	}
@@ -200,20 +203,20 @@ func (m *Manager) UpdateCredentials(
 		"passwordChanged": passwordChanged,
 	}, clientIP)
 
-	freshToken, err := m.issueToken(targetUser)
+	freshToken, err := m.issueToken(targetUser, nextVer)
 	if err != nil {
 		return "", "", err
 	}
 	return freshToken, targetUser, nil
 }
 
-func (m *Manager) issueToken(username string) (string, error) {
+func (m *Manager) issueToken(username string, tokenVersion int64) (string, error) {
 	nonce := make([]byte, 12)
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
 	}
 	exp := time.Now().UTC().Add(sessionTTL).Unix()
-	payload := username + "|" + strconv.FormatInt(exp, 10) + "|" + hex.EncodeToString(nonce)
+	payload := username + "|" + strconv.FormatInt(exp, 10) + "|" + hex.EncodeToString(nonce) + "|" + strconv.FormatInt(tokenVersion, 10)
 	sig := m.sign(payload)
 	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + sig, nil
 }
@@ -236,7 +239,7 @@ func (m *Manager) VerifySession(token string) (string, error) {
 		return "", ErrInvalidSession
 	}
 	fields := strings.Split(payload, "|")
-	if len(fields) != 3 {
+	if len(fields) != 3 && len(fields) != 4 {
 		return "", ErrInvalidSession
 	}
 	expUnix, err := strconv.ParseInt(fields[1], 10, 64)
@@ -245,11 +248,26 @@ func (m *Manager) VerifySession(token string) (string, error) {
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if _, isRevoked := m.revoked[token]; isRevoked {
+		m.mu.Unlock()
 		return "", ErrInvalidSession
 	}
-	return fields[0], nil
+	m.mu.Unlock()
+
+	username := fields[0]
+	var dbVer int64
+	if err := m.db.SQL().QueryRow(`SELECT token_version FROM admin_users WHERE username = ?;`, username).Scan(&dbVer); err != nil {
+		return "", ErrInvalidSession
+	}
+	if len(fields) == 4 {
+		tokVer, err := strconv.ParseInt(fields[3], 10, 64)
+		if err != nil || tokVer != dbVer {
+			return "", ErrInvalidSession
+		}
+	} else if dbVer > 1 {
+		return "", ErrInvalidSession
+	}
+	return username, nil
 }
 
 func (m *Manager) RevokeSession(token string) {
@@ -332,6 +350,13 @@ func (m *Manager) recordFailure(ip string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
+	if len(m.failed) > 256 {
+		for k, v := range m.failed {
+			if now.After(v.resetAt) {
+				delete(m.failed, k)
+			}
+		}
+	}
 	b, ok := m.failed[ip]
 	if !ok || now.After(b.resetAt) {
 		m.failed[ip] = &failBucket{count: 1, resetAt: now.Add(rateLimitWindow)}

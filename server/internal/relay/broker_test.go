@@ -74,8 +74,10 @@ func TestRelayBackpressureAndZeroDisk(t *testing.T) {
 
 	// High enough throughput for test speed while enforcing bounded channel backpressure
 	if _, err := db.UpdateRelaySettings(store.RelaySettings{
+		RelayEnabled:          true,
 		MaxConcurrentSessions: 16,
 		MaxBytesPerSec:        64 * 1024 * 1024,
+		GlobalMaxBytesPerSec:  256 * 1024 * 1024,
 		IdleTimeoutSec:        30,
 	}); err != nil {
 		t.Fatalf("UpdateRelaySettings: %v", err)
@@ -215,8 +217,10 @@ func TestRelayUnidirectionalExceedsIdleTimeoutAndWaitingCancel(t *testing.T) {
 	}
 	broker := relay.NewBroker(db, tokens)
 	broker.ReloadSettings(store.RelaySettings{
+		RelayEnabled:          true,
 		MaxConcurrentSessions: 1,
 		MaxBytesPerSec:        8 * 1024 * 1024,
+		GlobalMaxBytesPerSec:  16 * 1024 * 1024,
 		IdleTimeoutSec:        1,
 	})
 	mux := http.NewServeMux()
@@ -283,5 +287,78 @@ func TestRelayUnidirectionalExceedsIdleTimeoutAndWaitingCancel(t *testing.T) {
 		if err := <-errCh; err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestRelayKillSwitchAndDuplicateSessionGuard(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "relay_kill.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer db.Close()
+
+	tokens := staticValidator{"ks-1": "tok-ks-1"}
+	broker := relay.NewBroker(db, tokens)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/ws/relay/{sessionId}", broker.ServeWS)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. Disabling relay must reject new connections with 403 Forbidden
+	broker.ReloadSettings(store.RelaySettings{
+		RelayEnabled:          false,
+		MaxConcurrentSessions: 64,
+		MaxBytesPerSec:        8 * 1024 * 1024,
+		GlobalMaxBytesPerSec:  16 * 1024 * 1024,
+		IdleTimeoutSec:        30,
+	})
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ws/relay/ks-1?token=tok-ks-1"
+	_, resp, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when relay disabled, got err=%v resp=%v", err, resp)
+	}
+
+	// 2. Re-enable relay, establish 1 active pipe, verify 2nd pipe on same sessionId gets 409 Conflict
+	broker.ReloadSettings(store.RelaySettings{
+		RelayEnabled:          true,
+		MaxConcurrentSessions: 8,
+		MaxBytesPerSec:        8 * 1024 * 1024,
+		GlobalMaxBytesPerSec:  16 * 1024 * 1024,
+		IdleTimeoutSec:        30,
+	})
+	c1, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial c1: %v", err)
+	}
+	defer c1.Close()
+	c2, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial c2: %v", err)
+	}
+	defer c2.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && broker.Stats().ActiveSessions == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if broker.Stats().ActiveSessions != 1 {
+		t.Fatalf("expected 1 active session, got %d", broker.Stats().ActiveSessions)
+	}
+
+	_, respDup, errDup := websocket.DefaultDialer.Dial(wsURL, nil)
+	if errDup == nil || respDup == nil || respDup.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on duplicate active sessionId, got err=%v resp=%v", errDup, respDup)
+	}
+
+	// 3. Force disconnect via DisconnectSession must terminate active pipe cleanly
+	if !broker.DisconnectSession("ks-1") {
+		t.Fatalf("expected DisconnectSession(ks-1) to return true")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && broker.Stats().ActiveSessions != 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if broker.Stats().ActiveSessions != 0 {
+		t.Fatalf("expected 0 active sessions after DisconnectSession, got %d", broker.Stats().ActiveSessions)
 	}
 }

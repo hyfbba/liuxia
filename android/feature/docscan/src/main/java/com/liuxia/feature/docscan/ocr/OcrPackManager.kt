@@ -43,10 +43,14 @@ class OcrPackManager(
         val dest = File(tessDataDir, "$langCode.traineddata")
         val dl = apiClient.downloadFileWithProgress(pack.downloadUrl, staging, onProgress)
         dl.mapCatching { downloaded ->
-            val actualHash = StreamingHash.sha256Hex(downloaded)
-            if (pack.sha256.isNotBlank() && !actualHash.equals(pack.sha256, ignoreCase = true)) {
+            require(pack.sha256.isNotBlank()) {
                 downloaded.delete()
-                error("语言包 SHA-256 校验失败，已自动删除损坏文件")
+                "服务端资源包缺少 SHA-256 校验值，已拒绝安装以防篡改"
+            }
+            val actualHash = StreamingHash.sha256Hex(downloaded)
+            if (!actualHash.equals(pack.sha256.trim(), ignoreCase = true) || downloaded.length() <= 1024L) {
+                downloaded.delete()
+                error("语言包 SHA-256 校验失败或文件无效，已自动删除")
             }
             if (dest.exists()) dest.delete()
             if (!downloaded.renameTo(dest)) {

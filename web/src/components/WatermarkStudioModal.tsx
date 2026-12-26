@@ -128,6 +128,7 @@ export function WatermarkStudioModal({
   const [angle, setAngle] = useState(WATERMARK_TEMPLATES[0].angle);
   const [spacing, setSpacing] = useState(WATERMARK_TEMPLATES[0].spacing);
   const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -142,19 +143,29 @@ export function WatermarkStudioModal({
   useEffect(() => {
     if (!sourceFile) {
       setImageEl(null);
+      setError('');
       return;
     }
     const url = URL.createObjectURL(sourceFile);
+    let active = true;
     const img = new Image();
     img.onload = () => {
-      setImageEl(img);
       URL.revokeObjectURL(url);
+      if (!active) return;
+      setImageEl(img);
+      setError('');
     };
     img.onerror = () => {
-      setImageEl(null);
       URL.revokeObjectURL(url);
+      if (!active) return;
+      setImageEl(null);
+      setError('当前图片无法解码（如苹果 HEIC 格式请先转为 JPG/PNG，或在流匣安卓端处理）');
     };
     img.src = url;
+    return () => {
+      active = false;
+      URL.revokeObjectURL(url);
+    };
   }, [sourceFile]);
 
   const applyTemplate = (tpl: WatermarkTemplate) => {
@@ -180,7 +191,9 @@ export function WatermarkStudioModal({
     canvas.height = h;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.clearRect(0, 0, w, h);
+    // Fill white background before drawing so transparent PNGs never turn solid black on JPEG export
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
     ctx.drawImage(img, 0, 0, w, h);
 
     const content = text.trim();
@@ -258,8 +271,12 @@ export function WatermarkStudioModal({
   };
 
   const handleSaveLocally = async () => {
+    setError('');
     const outFile = await exportFullImageBlob();
-    if (!outFile) return;
+    if (!outFile) {
+      setError('导出图片失败（图片分辨率过高或浏览器画布受限），请换一张图片重试');
+      return;
+    }
     const url = URL.createObjectURL(outFile);
     const a = document.createElement('a');
     a.href = url;
@@ -267,13 +284,17 @@ export function WatermarkStudioModal({
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
     setNotice(`已直接保存到本地（已自动剥离拍摄定位与 EXIF）：${outFile.name}`);
   };
 
   const handleSendToPeer = async () => {
+    setError('');
     const outFile = await exportFullImageBlob();
-    if (!outFile || !onSendFile) return;
+    if (!outFile || !onSendFile) {
+      setError('导出图片失败，请重试');
+      return;
+    }
     onSendFile(outFile);
     onClose();
   };
@@ -463,11 +484,8 @@ export function WatermarkStudioModal({
           </div>
         )}
 
-        {notice && (
-          <div className="badge badge-success" style={{ padding: '8px 12px', whiteSpace: 'normal' }}>
-            {notice}
-          </div>
-        )}
+        {notice && <div className="notice-banner notice-success">{notice}</div>}
+        {error && <div className="notice-banner notice-danger">{error}</div>}
       </div>
 
       <div className="modal-footer" style={{ flexWrap: 'wrap' }}>

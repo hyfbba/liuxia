@@ -122,10 +122,10 @@ fun renderSignatureBitmap(
 ): Bitmap {
     val srcW = sourceWidthPx.coerceAtLeast(1)
     val srcH = sourceHeightPx.coerceAtLeast(1)
-    // Preserve canvas aspect ratio to avoid squashing or stretching user handwriting
+    // Preserve canvas aspect ratio and fit strictly inside output bounds without vertical clipping
     val outW = widthPx.coerceAtLeast(64)
     val outH = (outW * (srcH.toFloat() / srcW.toFloat())).toInt().coerceIn(64, maxOf(heightPx, 480))
-    val scale = outW.toFloat() / srcW.toFloat()
+    val scale = minOf(outW.toFloat() / srcW.toFloat(), outH.toFloat() / srcH.toFloat())
 
     val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bmp)

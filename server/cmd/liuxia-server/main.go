@@ -31,9 +31,13 @@ func main() {
 		log.Fatalf("load config: %v", err)
 	}
 
-	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "tmp"), 0o750); err == nil {
-		_ = os.Setenv("TMPDIR", filepath.Join(cfg.DataDir, "tmp"))
+	tmpDir := filepath.Join(cfg.DataDir, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o750); err == nil {
+		_ = os.Setenv("TMPDIR", tmpDir)
+		sweepTempDir(tmpDir)
 	}
+	sweepUploadingFiles(filepath.Join(cfg.DataDir, "releases"))
+	sweepUploadingFiles(filepath.Join(cfg.DataDir, "resources"))
 
 	db, err := store.Open(filepath.Join(cfg.DataDir, "liuxia.db"))
 	if err != nil {
@@ -94,4 +98,26 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
+}
+
+func sweepTempDir(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+	}
+}
+
+func sweepUploadingFiles(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() && filepath.Ext(e.Name()) == ".uploading" {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 }

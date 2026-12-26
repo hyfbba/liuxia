@@ -242,7 +242,12 @@ export async function decryptVaultBytes(
   }
 
   const plaintext = concatBytes(outParts);
-  if (meta.originalSize >= 0 && plaintext.byteLength !== meta.originalSize) {
+  if (
+    typeof meta.originalSize !== 'number' ||
+    !Number.isFinite(meta.originalSize) ||
+    meta.originalSize < 0 ||
+    plaintext.byteLength !== meta.originalSize
+  ) {
     throw new Error('解密后文件大小与元信息不一致');
   }
   return { meta, plaintext };
@@ -450,7 +455,12 @@ export async function decryptVaultStream(
     if (!sawEndMarker || offset !== encryptedBlob.size || chunkIndex === 0) {
       throw new Error('加密包结尾校验失败：文件被截断或存在多余尾部字节');
     }
-    if (meta.originalSize >= 0 && writtenBytes !== meta.originalSize) {
+    if (
+      typeof meta.originalSize !== 'number' ||
+      !Number.isFinite(meta.originalSize) ||
+      meta.originalSize < 0 ||
+      writtenBytes !== meta.originalSize
+    ) {
       throw new Error('解密后文件大小与元信息不一致');
     }
     await writer.close();
