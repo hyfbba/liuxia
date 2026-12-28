@@ -107,16 +107,21 @@ type RecentVisit struct {
 }
 
 type Summary struct {
-	TotalUniqueUsers  int64   `json:"totalUniqueUsers"`
-	TodayUniqueUsers  int64   `json:"todayUniqueUsers"`
-	WeekUniqueUsers   int64   `json:"weekUniqueUsers"`
-	TotalEvents       int64   `json:"totalEvents"`
-	TodayEvents       int64   `json:"todayEvents"`
-	ProvinceCount     int64   `json:"provinceCount"`
-	AvgDwellSec       int64   `json:"avgDwellSec"`
-	ReturnVisitorRate float64 `json:"returnVisitorRate"`
-	TotalDownloads    int64   `json:"totalDownloads"`
-	ToolUses          int64   `json:"toolUses"`
+	TotalUniqueUsers     int64        `json:"totalUniqueUsers"`
+	TodayUniqueUsers     int64        `json:"todayUniqueUsers"`
+	YesterdayUniqueUsers int64        `json:"yesterdayUniqueUsers"`
+	WeekUniqueUsers      int64        `json:"weekUniqueUsers"`
+	TotalEvents          int64        `json:"totalEvents"`
+	TodayEvents          int64        `json:"todayEvents"`
+	YesterdayEvents      int64        `json:"yesterdayEvents"`
+	ProvinceCount        int64        `json:"provinceCount"`
+	AvgDwellSec          int64        `json:"avgDwellSec"`
+	ReturnVisitorRate    float64      `json:"returnVisitorRate"`
+	TotalDownloads       int64        `json:"totalDownloads"`
+	TodayDownloads       int64        `json:"todayDownloads"`
+	YesterdayDownloads   int64        `json:"yesterdayDownloads"`
+	ToolUses             int64        `json:"toolUses"`
+	Sparkline7d          []DailyPoint `json:"sparkline7d"`
 }
 
 type Overview struct {
@@ -272,13 +277,28 @@ func (s *Service) RecordEventWithMeta(ip, userAgent, eventType, clientType, appV
 func (s *Service) Summary(ctx context.Context) Summary {
 	var out Summary
 	nowCN := time.Now().In(cnZone)
-	todayStartUTC := time.Date(nowCN.Year(), nowCN.Month(), nowCN.Day(), 0, 0, 0, 0, cnZone).UTC().Format(time.RFC3339)
-	weekStartUTC := time.Date(nowCN.Year(), nowCN.Month(), nowCN.Day(), 0, 0, 0, 0, cnZone).AddDate(0, 0, -6).UTC().Format(time.RFC3339)
+	todayStartCN := time.Date(nowCN.Year(), nowCN.Month(), nowCN.Day(), 0, 0, 0, 0, cnZone)
+	yesterdayStartCN := todayStartCN.AddDate(0, 0, -1)
+	weekStartCN := todayStartCN.AddDate(0, 0, -6)
+
+	todayStartUTC := todayStartCN.UTC().Format(time.RFC3339)
+	yesterdayStartUTC := yesterdayStartCN.UTC().Format(time.RFC3339)
+	weekStartUTC := weekStartCN.UTC().Format(time.RFC3339)
 
 	_ = s.db.SQL().QueryRowContext(ctx, `SELECT COUNT(DISTINCT visitor_hash), COUNT(*) FROM usage_events;`).
 		Scan(&out.TotalUniqueUsers, &out.TotalEvents)
-	_ = s.db.SQL().QueryRowContext(ctx, `SELECT COUNT(DISTINCT visitor_hash), COUNT(*) FROM usage_events WHERE created_at >= ?;`, todayStartUTC).
-		Scan(&out.TodayUniqueUsers, &out.TodayEvents)
+	_ = s.db.SQL().QueryRowContext(ctx, `
+		SELECT COUNT(DISTINCT visitor_hash),
+		       COUNT(*),
+		       COALESCE(SUM(CASE WHEN event_type IN ('apk_download', 'download_click') THEN 1 ELSE 0 END), 0)
+		FROM usage_events WHERE created_at >= ?;`, todayStartUTC).
+		Scan(&out.TodayUniqueUsers, &out.TodayEvents, &out.TodayDownloads)
+	_ = s.db.SQL().QueryRowContext(ctx, `
+		SELECT COUNT(DISTINCT visitor_hash),
+		       COUNT(*),
+		       COALESCE(SUM(CASE WHEN event_type IN ('apk_download', 'download_click') THEN 1 ELSE 0 END), 0)
+		FROM usage_events WHERE created_at >= ? AND created_at < ?;`, yesterdayStartUTC, todayStartUTC).
+		Scan(&out.YesterdayUniqueUsers, &out.YesterdayEvents, &out.YesterdayDownloads)
 	_ = s.db.SQL().QueryRowContext(ctx, `SELECT COUNT(DISTINCT visitor_hash) FROM usage_events WHERE created_at >= ?;`, weekStartUTC).
 		Scan(&out.WeekUniqueUsers)
 	_ = s.db.SQL().QueryRowContext(ctx, `SELECT COUNT(DISTINCT province) FROM usage_events WHERE province NOT IN ('', '解析中', '局域网', '未知地区');`).
@@ -296,6 +316,40 @@ func (s *Service) Summary(ctx context.Context) Summary {
 	}
 	_ = s.db.SQL().QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN event_type IN ('apk_download', 'download_click') THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN event_type IN ('tool_use', 'signal_connect', 'transfer_enter') THEN 1 ELSE 0 END), 0) FROM usage_events;`).
 		Scan(&out.TotalDownloads, &out.ToolUses)
+
+	// 7-day sparkline points in Beijing time
+	dayMap := make(map[string]*DailyPoint, 7)
+	for i := 0; i < 7; i++ {
+		d := weekStartCN.AddDate(0, 0, i).Format("2006-01-02")
+		dayMap[d] = &DailyPoint{Date: d}
+	}
+	if rows, err := s.db.SQL().QueryContext(ctx, `
+		SELECT substr(datetime(created_at, '+8 hours'), 1, 10) AS day,
+		       COUNT(DISTINCT visitor_hash),
+		       COUNT(*),
+		       COALESCE(SUM(CASE WHEN event_type IN ('apk_download', 'download_click') THEN 1 ELSE 0 END), 0)
+		FROM usage_events
+		WHERE created_at >= ?
+		GROUP BY day
+		ORDER BY day ASC;`, weekStartUTC); err == nil {
+		for rows.Next() {
+			var day string
+			var uv, ev, dl int64
+			if err := rows.Scan(&day, &uv, &ev, &dl); err == nil {
+				if pt, ok := dayMap[day]; ok {
+					pt.UniqueVisitors = uv
+					pt.TotalEvents = ev
+					pt.Downloads = dl
+				}
+			}
+		}
+		rows.Close()
+	}
+	out.Sparkline7d = make([]DailyPoint, 0, 7)
+	for i := 0; i < 7; i++ {
+		d := weekStartCN.AddDate(0, 0, i).Format("2006-01-02")
+		out.Sparkline7d = append(out.Sparkline7d, *dayMap[d])
+	}
 	return out
 }
 

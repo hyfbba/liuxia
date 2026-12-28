@@ -205,5 +205,17 @@ describe('website visual copy compliance and mandatory UX safeguards', () => {
     expect(cloudSrc).toContain('全部品牌');
     expect(cloudSrc).toContain('全部机型');
     expect(cloudSrc).toContain('describeCloudConfigTags');
+
+    // Guard against AI-slop decorative card stripes, floating corner dots, and left sidebar indicator bars
+    const layoutCss = fs.readFileSync(path.resolve(process.cwd(), 'src/styles/layout.css'), 'utf8');
+    const componentsCss = fs.readFileSync(path.resolve(process.cwd(), 'src/styles/components.css'), 'utf8');
+    expect(componentsCss).not.toContain('.admin-kpi-card::before');
+    expect(componentsCss).not.toContain('.admin-kpi-dot');
+    expect(layoutCss).not.toContain('.admin-nav-btn[aria-current="page"]::before');
+    expect(layoutCss).toContain('max-inline-size: none');
+    for (const file of adminFiles) {
+      const src = fs.readFileSync(file, 'utf8');
+      expect(src, `${path.basename(file)} should not render decorative admin-kpi-dot`).not.toContain('admin-kpi-dot');
+    }
   });
 });

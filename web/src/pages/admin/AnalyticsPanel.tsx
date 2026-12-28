@@ -6,7 +6,9 @@ import {
   toChinaMapShortName,
   toFullProvinceName
 } from '../../components/EChartCanvas';
-import { IconGlobe } from '../../components/Icons';
+import { IconGlobe, IconSheet } from '../../components/Icons';
+import { downloadXlsxWorkbook } from '../../protocol/excelExport';
+import { AnimatedNumber, DeltaTag } from './AdminWidgets';
 
 const EVENT_LABELS: Record<string, string> = {
   web_visit: '官网与网页访问',
@@ -26,8 +28,8 @@ const CLIENT_LABELS: Record<string, string> = {
   desktop: '电脑网页端'
 };
 
-const CHART_PALETTE = ['#0f766e', '#1e293b', '#c2410c', '#d97706', '#0369a1', '#475569', '#6d28d9', '#71717a'];
-const FUNNEL_COLORS = ['#111215', '#334155', '#0f766e', '#c2410c'];
+const CHART_PALETTE = ['#2563eb', '#059669', '#4f46e5', '#d97706', '#0d9488', '#475569', '#db2777', '#64748b'];
+const FUNNEL_COLORS = ['#1e3a5f', '#2563eb', '#059669', '#d97706'];
 
 type CleanupMode = 'all' | 'older_7' | 'older_30' | 'ip';
 type PortraitTab = 'client' | 'os' | 'browser' | 'resolution';
@@ -54,14 +56,6 @@ function humanizeActionLabel(raw?: string, eventType?: string): string {
   if (s.startsWith('/transfer')) return '打开网页互传工作台';
   if (s === '/' || s === '') return EVENT_LABELS[eventType || ''] || '访问流匣官网首页';
   if (s.startsWith('/api/')) return '系统服务接口访问';
-  return s;
-}
-
-function escapeCsvCell(val: string | number | undefined): string {
-  const s = String(val ?? '');
-  if (s.includes(',') || s.includes('"') || s.includes('\n')) {
-    return `"${s.replace(/"/g, '""')}"`;
-  }
   return s;
 }
 
@@ -227,67 +221,100 @@ export function AnalyticsPanel() {
     }
   };
 
-  const handleExportCsv = () => {
-    const headers = [
-      '记录编号',
-      '访问时间',
-      '来源地址',
-      '国家与地区',
-      '省份',
-      '城市',
-      '运营商',
-      '终端类型',
-      '操作系统',
-      '浏览器',
-      '设备型号',
-      '屏幕分辨率',
-      '硬件概况',
-      '语言',
-      '时区',
-      '网络环境',
-      '来源渠道',
-      '停留秒数',
-      '行为事件',
-      '页面或功能',
-      '版本'
-    ];
-    const rows = filteredVisits.map((v) =>
-      [
-        v.id,
-        formatLocalTime(v.createdAt),
-        v.ip,
-        v.country,
-        v.province,
-        v.city,
-        v.isp,
-        CLIENT_LABELS[v.clientType] || v.clientType,
-        v.osName || '',
-        v.browserName || '',
-        v.deviceModel || '',
-        v.screenRes || '',
-        v.hardwareSpec || '',
-        v.language || '',
-        v.timezone || '',
-        v.networkType || '',
-        v.referrerHost || '直接访问',
-        v.dwellSec ?? 0,
-        EVENT_LABELS[v.eventType] || v.eventType,
-        humanizeActionLabel(v.actionDetail || v.path, v.eventType),
-        v.appVersion ? `版本 ${v.appVersion}` : '网页端'
-      ]
-        .map(escapeCsvCell)
-        .join(',')
-    );
-    const bom = '\uFEFF';
-    const blob = new Blob([bom + [headers.join(','), ...rows].join('\n')], {
-      type: 'text/csv;charset=utf-8'
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `流匣访客画像明细_${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  const handleExportExcel = () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const sum = data?.summary;
+    downloadXlsxWorkbook(`流匣访客画像与地域报表_${today}.xlsx`, [
+      {
+        name: '实时访客画像明细',
+        title: `流匣后台 · 实时访客画像明细（${today}${selectedProvince ? ` · 筛选：${selectedProvince}` : ''} · 纯本地浏览器生成，不存服务器）`,
+        columns: [
+          { header: '记录编号', width: 11 },
+          { header: '访问时间', width: 21 },
+          { header: '来源地址', width: 17 },
+          { header: '省份', width: 14 },
+          { header: '城市', width: 12 },
+          { header: '运营商', width: 14 },
+          { header: '终端类型', width: 13 },
+          { header: '操作系统', width: 16 },
+          { header: '浏览器或客户端', width: 16 },
+          { header: '设备型号', width: 15 },
+          { header: '屏幕分辨率', width: 18 },
+          { header: '硬件概况', width: 18 },
+          { header: '网络环境', width: 16 },
+          { header: '来源渠道', width: 15 },
+          { header: '停留秒数', width: 11 },
+          { header: '行为事件', width: 16 },
+          { header: '页面与功能详情', width: 22 }
+        ],
+        rows: filteredVisits.map((v) => [
+          v.id,
+          formatLocalTime(v.createdAt),
+          v.ip,
+          v.province || '未知地区',
+          v.city || '—',
+          v.isp || '—',
+          CLIENT_LABELS[v.clientType] || v.clientType,
+          v.osName || '未上报',
+          v.browserName || '未上报',
+          v.deviceModel || '未上报',
+          v.screenRes || '未上报',
+          v.hardwareSpec || '—',
+          v.networkType || '—',
+          v.referrerHost || '直接访问',
+          v.dwellSec ?? 0,
+          EVENT_LABELS[v.eventType] || v.eventType,
+          humanizeActionLabel(v.actionDetail || v.path, v.eventType)
+        ])
+      },
+      {
+        name: '各省地域分布',
+        title: `流匣全国各省份访客活跃排行（${today}）`,
+        columns: [
+          { header: '排名', width: 10 },
+          { header: '省份 / 地区', width: 20 },
+          { header: '独立访客数', width: 15 },
+          { header: '累计互动次数', width: 15 },
+          { header: '占比（%）', width: 14 }
+        ],
+        rows: (data?.provinceStats || []).map((p, i) => [
+          i + 1,
+          p.province,
+          p.uniqueVisitors,
+          p.events,
+          p.sharePercent
+        ])
+      },
+      {
+        name: '近多日访问趋势',
+        title: `流匣近 ${days} 日访客、互动与下载趋势（${today}）`,
+        columns: [
+          { header: '日期（北京时间）', width: 18 },
+          { header: '独立访客数', width: 15 },
+          { header: '总访问与互动', width: 15 },
+          { header: '安装包下载量', width: 15 }
+        ],
+        rows: (data?.dailyTrend || []).map((p) => [p.date, p.uniqueVisitors, p.totalEvents, p.downloads])
+      },
+      {
+        name: '运营指标汇总',
+        title: `流匣访客规模与转化核心摘要（${today}）`,
+        columns: [
+          { header: '核心指标', width: 24 },
+          { header: '统计结果', width: 18 },
+          { header: '说明', width: 42 }
+        ],
+        rows: [
+          ['累计独立访客', sum?.totalUniqueUsers ?? 0, `累计产生 ${sum?.totalEvents ?? 0} 次访问与功能互动`],
+          ['今日活跃访客', sum?.todayUniqueUsers ?? 0, `昨日 ${sum?.yesterdayUniqueUsers ?? 0} 人 · 今日互动 ${sum?.todayEvents ?? 0} 次`],
+          ['近七日活跃访客', sum?.weekUniqueUsers ?? 0, `老访客回访占比 ${sum?.returnVisitorRate ?? 0}%`],
+          ['平均页面停留（秒）', sum?.avgDwellSec ?? 0, '按真实离页心跳计算'],
+          ['工具与互传体验', sum?.toolUses ?? 0, `安装包下载 ${sum?.totalDownloads ?? 0} 次`],
+          ['覆盖省份与地区', sum?.provinceCount ?? 0, '已自动归并省市行政区与运营商']
+        ]
+      }
+    ]);
+    setNotice('已于本地浏览器导出 4 工作表标准 Excel 文件（.xlsx），服务器不保存任何导出数据');
   };
 
   const isPointerOutside = (el: HTMLDialogElement | null, e: React.PointerEvent<HTMLDialogElement>) => {
@@ -378,7 +405,7 @@ export function AnalyticsPanel() {
         text: ['高活跃', '低'],
         textStyle: { color: '#52525b', fontSize: 11 },
         inRange: {
-          color: ['#f1f5f4', '#b7e4dc', '#52b7a8', '#0f766e', '#0a4a45']
+          color: ['#eff6ff', '#bfdbfe', '#60a5fa', '#2563eb', '#1e3a8a']
         }
       },
       series: [
@@ -402,11 +429,11 @@ export function AnalyticsPanel() {
           },
           emphasis: {
             label: { color: '#ffffff', fontWeight: 600 },
-            itemStyle: { areaColor: '#c2410c', borderColor: '#ffffff', borderWidth: 1.2 }
+            itemStyle: { areaColor: '#d97706', borderColor: '#ffffff', borderWidth: 1.2 }
           },
           select: {
             label: { color: '#ffffff', fontWeight: 600 },
-            itemStyle: { areaColor: '#111215', borderColor: '#ffffff', borderWidth: 1.4 }
+            itemStyle: { areaColor: '#1e3a5f', borderColor: '#ffffff', borderWidth: 1.4 }
           },
           data: mapData
         }
@@ -480,8 +507,8 @@ export function AnalyticsPanel() {
           type: 'line',
           smooth: 0.25,
           symbolSize: 7,
-          lineStyle: { width: 2.6, color: '#0f766e' },
-          itemStyle: { color: '#0f766e', borderColor: '#ffffff', borderWidth: 2 },
+          lineStyle: { width: 2.6, color: '#2563eb' },
+          itemStyle: { color: '#2563eb', borderColor: '#ffffff', borderWidth: 2 },
           areaStyle: {
             color: {
               type: 'linear',
@@ -490,8 +517,8 @@ export function AnalyticsPanel() {
               x2: 0,
               y2: 1,
               colorStops: [
-                { offset: 0, color: 'rgba(15, 118, 110, 0.24)' },
-                { offset: 1, color: 'rgba(15, 118, 110, 0.01)' }
+                { offset: 0, color: 'rgba(37, 99, 235, 0.22)' },
+                { offset: 1, color: 'rgba(37, 99, 235, 0.01)' }
               ]
             }
           },
@@ -502,8 +529,8 @@ export function AnalyticsPanel() {
           type: 'line',
           smooth: 0.25,
           symbolSize: 6,
-          lineStyle: { width: 2, color: '#c2410c', type: 'dashed' },
-          itemStyle: { color: '#c2410c', borderColor: '#ffffff', borderWidth: 1.5 },
+          lineStyle: { width: 2, color: '#059669', type: 'dashed' },
+          itemStyle: { color: '#059669', borderColor: '#ffffff', borderWidth: 1.5 },
           data: trend.map((p) => p.downloads)
         }
       ]
@@ -555,9 +582,9 @@ export function AnalyticsPanel() {
             borderRadius: [5, 5, 0, 0],
             color: (params) => {
               const v = Number(params.value || 0);
-              if (v <= 0) return '#efeee9';
-              if (v === maxEv) return '#c2410c';
-              return '#0f766e';
+              if (v <= 0) return '#e2e8f0';
+              if (v === maxEv) return '#d97706';
+              return '#2563eb';
             }
           },
           data: hours.map((h) => h.totalEvents)
@@ -691,11 +718,12 @@ export function AnalyticsPanel() {
           </div>
           <button
             type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={filteredVisits.length === 0}
-            onClick={handleExportCsv}
+            className="btn btn-primary btn-sm"
+            disabled={filteredVisits.length === 0 && (data?.provinceStats || []).length === 0}
+            onClick={handleExportExcel}
           >
-            导出表格
+            <IconSheet size={15} />
+            <span>导出精美 Excel</span>
           </button>
           <button type="button" className="btn btn-outline btn-sm" onClick={() => load(days, selectedProvince)}>
             刷新数据
@@ -714,61 +742,49 @@ export function AnalyticsPanel() {
       {error && <div className="notice-banner notice-banner-danger">{error}</div>}
       {notice && <div className="notice-banner notice-banner-success">{notice}</div>}
 
-      {/* 6 Elevated KPI Cards */}
+      {/* 6 Clean Enterprise KPI Cards (Animated CountUp + Real Deltas, Zero Stripes/Dots) */}
       <div className="admin-kpi-grid admin-kpi-grid-3" role="region" aria-label="访客规模核心指标">
-        <article className="admin-kpi-card" data-tone="obsidian">
-          <div className="admin-kpi-head">
-            <span>累计独立访客</span>
-            <span className="admin-kpi-dot" />
-          </div>
-          <div className="admin-kpi-value">{data?.summary.totalUniqueUsers ?? 0}</div>
+        <article className="admin-kpi-card admin-kpi-card-plain">
+          <div className="admin-kpi-head"><span>累计独立访客</span></div>
+          <div className="admin-kpi-value"><AnimatedNumber value={data?.summary.totalUniqueUsers ?? 0} /></div>
           <div className="admin-kpi-sub">累计产生 {data?.summary.totalEvents ?? 0} 次访问与功能互动</div>
         </article>
 
-        <article className="admin-kpi-card" data-tone="celadon">
+        <article className="admin-kpi-card admin-kpi-card-plain">
           <div className="admin-kpi-head">
             <span>今日活跃访客</span>
-            <span className="status-dot status-dot-live status-dot-pulse" />
+            <DeltaTag current={data?.summary.todayUniqueUsers ?? 0} previous={data?.summary.yesterdayUniqueUsers ?? 0} />
           </div>
-          <div className="admin-kpi-value">{data?.summary.todayUniqueUsers ?? 0}</div>
+          <div className="admin-kpi-value"><AnimatedNumber value={data?.summary.todayUniqueUsers ?? 0} /></div>
           <div className="admin-kpi-sub">今日共产生 {data?.summary.todayEvents ?? 0} 次操作事件</div>
         </article>
 
-        <article className="admin-kpi-card" data-tone="amber">
-          <div className="admin-kpi-head">
-            <span>近七日活跃与回访</span>
-            <span className="admin-kpi-dot" />
-          </div>
-          <div className="admin-kpi-value">{data?.summary.weekUniqueUsers ?? 0}</div>
+        <article className="admin-kpi-card admin-kpi-card-plain">
+          <div className="admin-kpi-head"><span>近七日活跃与回访</span></div>
+          <div className="admin-kpi-value"><AnimatedNumber value={data?.summary.weekUniqueUsers ?? 0} /></div>
           <div className="admin-kpi-sub">多次回访占比 {data?.summary.returnVisitorRate ?? 0}%</div>
         </article>
 
-        <article className="admin-kpi-card" data-tone="celadon">
-          <div className="admin-kpi-head">
-            <span>平均页面停留时长</span>
-            <span className="admin-kpi-dot" />
-          </div>
+        <article className="admin-kpi-card admin-kpi-card-plain">
+          <div className="admin-kpi-head"><span>平均页面停留时长</span></div>
           <div className="admin-kpi-value">{formatDwell(data?.summary.avgDwellSec)}</div>
           <div className="admin-kpi-sub">按访客真实离页心跳自动计算</div>
         </article>
 
-        <article className="admin-kpi-card" data-tone="terracotta">
+        <article className="admin-kpi-card admin-kpi-card-plain">
           <div className="admin-kpi-head">
             <span>工具体验与安装包下载</span>
-            <span className="admin-kpi-dot" />
+            <DeltaTag current={data?.summary.todayDownloads ?? 0} previous={data?.summary.yesterdayDownloads ?? 0} label="今日下载" />
           </div>
-          <div className="admin-kpi-value">{(data?.summary.toolUses ?? 0) + (data?.summary.totalDownloads ?? 0)}</div>
+          <div className="admin-kpi-value"><AnimatedNumber value={(data?.summary.toolUses ?? 0) + (data?.summary.totalDownloads ?? 0)} /></div>
           <div className="admin-kpi-sub">
             工具与互传 {data?.summary.toolUses ?? 0} 次 · 下载 {data?.summary.totalDownloads ?? 0} 次
           </div>
         </article>
 
-        <article className="admin-kpi-card" data-tone="obsidian">
-          <div className="admin-kpi-head">
-            <span>覆盖全国省份与地区</span>
-            <span className="admin-kpi-dot" />
-          </div>
-          <div className="admin-kpi-value">{data?.summary.provinceCount ?? 0}</div>
+        <article className="admin-kpi-card admin-kpi-card-plain">
+          <div className="admin-kpi-head"><span>覆盖全国省份与地区</span></div>
+          <div className="admin-kpi-value"><AnimatedNumber value={data?.summary.provinceCount ?? 0} /></div>
           <div className="admin-kpi-sub">自动归并省市行政区与宽带运营商</div>
         </article>
       </div>

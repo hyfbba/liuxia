@@ -283,4 +283,25 @@ func TestLegacyRawPathsAndEnglishMetadataNormalizedToChinese(t *testing.T) {
 	if got := humanizeActionDetail("signal_connect", "/api/v1/ws/signal", "建立局域网直连信令"); got != "局域网设备互传配对" {
 		t.Fatalf("expected deduplicated 局域网设备互传配对, got %q", got)
 	}
+
+	// 6. Summary must expose real yesterday deltas and 7-day sparkline points
+	yesterdayTS := time.Now().In(cnZone).AddDate(0, 0, -1).UTC().Format(time.RFC3339)
+	_, err = db.SQL().Exec(
+		`INSERT INTO usage_events (visitor_hash, ip, country, province, city, isp, event_type, client_type, app_version, path, created_at)
+		 VALUES ('yest_u1', '113.108.1.9', '中国', '广东省', '深圳市', '中国电信', 'apk_download', 'desktop', '1.3.2', '/dl/latest', ?);`,
+		yesterdayTS,
+	)
+	if err != nil {
+		t.Fatalf("seed yesterday row: %v", err)
+	}
+	sum := svc.Summary(context.Background())
+	if sum.YesterdayUniqueUsers != 1 || sum.YesterdayEvents != 1 || sum.YesterdayDownloads != 1 {
+		t.Fatalf("expected yesterday stats (1/1/1), got %+v", sum)
+	}
+	if sum.TodayDownloads != 4 {
+		t.Fatalf("expected todayDownloads=4, got %d", sum.TodayDownloads)
+	}
+	if len(sum.Sparkline7d) != 7 {
+		t.Fatalf("expected 7 sparkline points, got %d", len(sum.Sparkline7d))
+	}
 }

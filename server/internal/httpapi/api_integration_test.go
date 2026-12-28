@@ -293,6 +293,53 @@ func TestFullAdminAndClientLifecycle(t *testing.T) {
 	if afterOv.Summary.TotalEvents != 0 || len(afterOv.RecentVisits) != 0 {
 		t.Fatalf("expected 0 events after clear, got %+v", afterOv.Summary)
 	}
+
+	// Dashboard must include pre-seeded runtimeHistory ring buffer (>= 1 sample immediately on boot)
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/admin/dashboard", nil)
+	req.AddCookie(cookie)
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dashboard expected 200, got %d", rec.Code)
+	}
+	var dashResp struct {
+		RuntimeHistory []struct {
+			TimeLabel  string  `json:"timeLabel"`
+			HeapMB     float64 `json:"heapMB"`
+			Goroutines int     `json:"goroutines"`
+		} `json:"runtimeHistory"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &dashResp); err != nil {
+		t.Fatalf("decode dashboard: %v", err)
+	}
+	if len(dashResp.RuntimeHistory) == 0 || dashResp.RuntimeHistory[0].TimeLabel == "" {
+		t.Fatalf("expected non-empty pre-seeded runtimeHistory, got %+v", dashResp.RuntimeHistory)
+	}
+
+	// Health checkup endpoint must return score, zero-disk confirmation, and structured Chinese items
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/admin/health-checkup", nil)
+	req.AddCookie(cookie)
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health-checkup expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var chkResp struct {
+		Score           int `json:"score"`
+		StoredUserBytes int `json:"storedUserBytes"`
+		Checks          []struct {
+			Key    string `json:"key"`
+			Title  string `json:"title"`
+			Status string `json:"status"`
+			Detail string `json:"detail"`
+		} `json:"checks"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &chkResp); err != nil {
+		t.Fatalf("decode health-checkup: %v", err)
+	}
+	if chkResp.StoredUserBytes != 0 || len(chkResp.Checks) < 5 || chkResp.Score <= 0 {
+		t.Fatalf("unexpected health-checkup payload: %+v", chkResp)
+	}
 }
 
 func TestSecurityAndRolloutEdgeCases(t *testing.T) {

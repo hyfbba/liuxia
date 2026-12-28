@@ -43,12 +43,84 @@ type Deps struct {
 	StartedAt     time.Time
 }
 
+type runtimeSample struct {
+	TimeLabel   string  `json:"timeLabel"`
+	HeapMB      float64 `json:"heapMB"`
+	Goroutines  int     `json:"goroutines"`
+	OnlinePeers int     `json:"onlinePeers"`
+	RelayMBps   float64 `json:"relayMBps"`
+}
+
+type runtimeSampler struct {
+	mu      sync.RWMutex
+	samples []runtimeSample
+	maxLen  int
+	cnZone  *time.Location
+}
+
+func newRuntimeSampler(maxLen int) *runtimeSampler {
+	return &runtimeSampler{
+		samples: make([]runtimeSample, 0, maxLen),
+		maxLen:  maxLen,
+		cnZone:  time.FixedZone("CST", 8*3600),
+	}
+}
+
+func (rs *runtimeSampler) capture(deps Deps) {
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	onlinePeers := 0
+	if deps.Signaling != nil {
+		onlinePeers = deps.Signaling.Stats().OnlinePeers
+	}
+	var relayBps int64
+	if deps.Relay != nil {
+		relayBps = deps.Relay.Stats().CurrentBytesPerSec
+	}
+	heapMB := float64(int64((float64(mem.HeapAlloc)/(1024*1024))*100+0.5)) / 100
+	relayMBps := float64(int64((float64(relayBps)/(1024*1024))*100+0.5)) / 100
+	sample := runtimeSample{
+		TimeLabel:   time.Now().In(rs.cnZone).Format("15:04:05"),
+		HeapMB:      heapMB,
+		Goroutines:  runtime.NumGoroutine(),
+		OnlinePeers: onlinePeers,
+		RelayMBps:   relayMBps,
+	}
+	rs.mu.Lock()
+	if len(rs.samples) >= rs.maxLen {
+		copy(rs.samples, rs.samples[1:])
+		rs.samples[len(rs.samples)-1] = sample
+	} else {
+		rs.samples = append(rs.samples, sample)
+	}
+	rs.mu.Unlock()
+}
+
+func (rs *runtimeSampler) snapshot() []runtimeSample {
+	rs.mu.RLock()
+	out := make([]runtimeSample, len(rs.samples))
+	copy(out, rs.samples)
+	rs.mu.RUnlock()
+	return out
+}
+
 func NewHandler(deps Deps) http.Handler {
 	mux := http.NewServeMux()
 	startedAt := deps.StartedAt
 	if startedAt.IsZero() {
 		startedAt = time.Now()
 	}
+
+	// Background 30-minute in-memory runtime sampler (180 samples * 10s = 30 min, 0 disk usage)
+	sampler := newRuntimeSampler(180)
+	sampler.capture(deps)
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			sampler.capture(deps)
+		}
+	}()
 
 	recordUsage := func(r *http.Request, eventType, clientType, appVersion, visitorSeed string) {
 		if deps.Analytics == nil {
@@ -556,6 +628,7 @@ func NewHandler(deps Deps) http.Handler {
 			"diagnostics":         diagSummary,
 			"analytics":           analyticsSum,
 			"activeAnnouncements": activeAnnouncements,
+			"runtimeHistory":      sampler.snapshot(),
 			"system": map[string]any{
 				"uptimeSec":          int64(time.Since(startedAt).Seconds()),
 				"goroutines":         runtime.NumGoroutine(),
@@ -566,6 +639,193 @@ func NewHandler(deps Deps) http.Handler {
 				"goVersion":          runtime.Version(),
 			},
 			"serverTime": time.Now().UTC().Format(time.RFC3339),
+		})
+	})))
+
+	// Admin Deep System Health Checkup (read-only live checks, zero disk writes)
+	mux.Handle("GET /api/v1/admin/health-checkup", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		type checkItem struct {
+			Key       string `json:"key"`
+			Title     string `json:"title"`
+			Status    string `json:"status"`
+			Detail    string `json:"detail"`
+			ActionTab string `json:"actionTab"`
+		}
+		checks := make([]checkItem, 0, 6)
+		score := 100
+
+		// 1. Zero-disk user file check
+		var storedUserBytes int64
+		relayEnabled := true
+		var globalCap int64
+		if deps.Relay != nil {
+			st := deps.Relay.Stats()
+			storedUserBytes = st.StoredUserBytes
+			relayEnabled = st.RelayEnabled
+			globalCap = st.GlobalMaxBytesPerSec
+		}
+		if storedUserBytes == 0 {
+			checks = append(checks, checkItem{
+				Key:       "zero_disk",
+				Title:     "用户文件零落盘保障",
+				Status:    "ok",
+				Detail:    "服务端用户传输暂存空间严格为 0 字节，所有直连与流式转发均不写入磁盘",
+				ActionTab: "dashboard",
+			})
+		} else {
+			score -= 30
+			checks = append(checks, checkItem{
+				Key:       "zero_disk",
+				Title:     "用户文件零落盘保障",
+				Status:    "error",
+				Detail:    fmt.Sprintf("检测到非零用户暂存占用：%d 字节，请立即排查", storedUserBytes),
+				ActionTab: "dashboard",
+			})
+		}
+
+		// 2. SQLite database quick_check
+		dbStatus := "ok"
+		dbDetail := "核心数据库完整性校验通过，读写响应正常"
+		if deps.DB != nil {
+			var qc string
+			if err := deps.DB.SQL().QueryRowContext(r.Context(), `PRAGMA quick_check;`).Scan(&qc); err != nil || strings.ToLower(strings.TrimSpace(qc)) != "ok" {
+				dbStatus = "error"
+				dbDetail = fmt.Sprintf("数据库完整性检查异常：%v %s", err, qc)
+				score -= 25
+			}
+		}
+		checks = append(checks, checkItem{
+			Key:       "db_integrity",
+			Title:     "数据库完整性与响应",
+			Status:    dbStatus,
+			Detail:    dbDetail,
+			ActionTab: "dashboard",
+		})
+
+		// 3. Dual-ABI release coverage & on-disk file check
+		arm64OK := false
+		arm32OK := false
+		latestVer := ""
+		if deps.Releases != nil {
+			if rel64, err := deps.Releases.LatestPublic(r.Context(), "arm64-v8a"); err == nil {
+				latestVer = rel64.VersionName
+				if fi, statErr := os.Stat(deps.Releases.FileAbsPath(rel64)); statErr == nil && fi.Size() == rel64.FileSize {
+					arm64OK = true
+				}
+			}
+			if rel32, err := deps.Releases.LatestPublic(r.Context(), "armeabi-v7a"); err == nil {
+				if latestVer == "" {
+					latestVer = rel32.VersionName
+				}
+				if fi, statErr := os.Stat(deps.Releases.FileAbsPath(rel32)); statErr == nil && fi.Size() == rel32.FileSize {
+					arm32OK = true
+				}
+			}
+		}
+		switch {
+		case arm64OK && arm32OK:
+			checks = append(checks, checkItem{
+				Key:       "dual_abi_releases",
+				Title:     "双架构安卓安装包完整度",
+				Status:    "ok",
+				Detail:    fmt.Sprintf("最新正式版 %s 的 64 位与 32 位安装包均在磁盘就绪且体积校验一致", latestVer),
+				ActionTab: "releases",
+			})
+		case arm64OK || arm32OK:
+			score -= 10
+			checks = append(checks, checkItem{
+				Key:       "dual_abi_releases",
+				Title:     "双架构安卓安装包完整度",
+				Status:    "warn",
+				Detail:    fmt.Sprintf("仅检测到单架构发布包（版本 %s），建议补齐双架构以兼容旧机型", latestVer),
+				ActionTab: "releases",
+			})
+		default:
+			score -= 15
+			checks = append(checks, checkItem{
+				Key:       "dual_abi_releases",
+				Title:     "双架构安卓安装包完整度",
+				Status:    "warn",
+				Detail:    "尚未发布正式版安装包或磁盘文件缺失，官网下载入口暂无可用版本",
+				ActionTab: "releases",
+			})
+		}
+
+		// 4. Relay bandwidth guard
+		if !relayEnabled {
+			checks = append(checks, checkItem{
+				Key:       "relay_guard",
+				Title:     "跨网中继流量保护",
+				Status:    "ok",
+				Detail:    "已开启全服硬阻断模式，服务器零文件转发流量消耗",
+				ActionTab: "dashboard",
+			})
+		} else {
+			checks = append(checks, checkItem{
+				Key:       "relay_guard",
+				Title:     "跨网中继流量保护",
+				Status:    "ok",
+				Detail:    fmt.Sprintf("已启用流控保护，全局转发上限 %.1f 兆/秒，同网默认优先零流量直连", float64(globalCap)/(1024*1024)),
+				ActionTab: "dashboard",
+			})
+		}
+
+		// 5. Client diagnostics & fatal crash check
+		var openCount, fatalCount int64
+		if deps.Telemetry != nil {
+			ds := deps.Telemetry.Summary(r.Context())
+			openCount = ds.OpenCount
+			fatalCount = ds.FatalCount
+		}
+		if openCount == 0 {
+			checks = append(checks, checkItem{
+				Key:       "diagnostics_health",
+				Title:     "客户端异常与闪退巡检",
+				Status:    "ok",
+				Detail:    "当前无待处理诊断工单，客户端线上运行平稳",
+				ActionTab: "crashes",
+			})
+		} else {
+			if fatalCount > 0 {
+				score -= 15
+			} else {
+				score -= 8
+			}
+			checks = append(checks, checkItem{
+				Key:       "diagnostics_health",
+				Title:     "客户端异常与闪退巡检",
+				Status:    "warn",
+				Detail:    fmt.Sprintf("存在 %d 条待处理诊断工单（其中致命闪退 %d 条），建议及时排查或下发云控降级", openCount, fatalCount),
+				ActionTab: "crashes",
+			})
+		}
+
+		// 6. Runtime memory & goroutine stability
+		var mem runtime.MemStats
+		runtime.ReadMemStats(&mem)
+		heapMB := float64(mem.HeapAlloc) / (1024 * 1024)
+		goroutines := runtime.NumGoroutine()
+		rtStatus := "ok"
+		if heapMB > 512 || goroutines > 2000 {
+			rtStatus = "warn"
+			score -= 10
+		}
+		checks = append(checks, checkItem{
+			Key:       "runtime_memory",
+			Title:     "服务端进程与内存健康",
+			Status:    rtStatus,
+			Detail:    fmt.Sprintf("当前堆内存占用 %.1f 兆字节，活跃协程 %d 个，已稳定运行 %d 秒", heapMB, goroutines, int64(time.Since(startedAt).Seconds())),
+			ActionTab: "dashboard",
+		})
+
+		if score < 0 {
+			score = 0
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"score":           score,
+			"storedUserBytes": storedUserBytes,
+			"checks":          checks,
+			"checkedAt":       time.Now().UTC().Format(time.RFC3339),
 		})
 	})))
 

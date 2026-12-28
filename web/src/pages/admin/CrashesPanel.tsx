@@ -9,7 +9,9 @@ import {
   type ParsedLogAnalysis
 } from '../../api/client';
 import { FileDropInput } from '../../components/FileDropInput';
-import { IconTerminal } from '../../components/Icons';
+import { IconSheet, IconTerminal } from '../../components/Icons';
+import { downloadXlsxWorkbook } from '../../protocol/excelExport';
+import { AnimatedNumber } from './AdminWidgets';
 
 type DiagTab = 'groups' | 'list' | 'analyzer' | 'audit';
 
@@ -238,14 +240,57 @@ export function CrashesPanel() {
     }
   };
 
-  const handleExportLogs = () => {
-    const blob = new Blob([JSON.stringify(crashes, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `流匣诊断日志_${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  const handleExportExcel = () => {
+    const today = new Date().toISOString().slice(0, 10);
+    downloadXlsxWorkbook(`流匣诊断工单与审计日志_${today}.xlsx`, [
+      {
+        name: '客户端诊断工单',
+        title: `流匣后台 · 客户端诊断与崩溃排查工单（${today} · 本地浏览器生成，不存服务器）`,
+        columns: [
+          { header: '工单号', width: 10 },
+          { header: '上报时间', width: 21 },
+          { header: '级别', width: 12 },
+          { header: '处理状态', width: 12 },
+          { header: '问题分类', width: 18 },
+          { header: '机型与系统', width: 24 },
+          { header: '应用版本', width: 12 },
+          { header: '智能根因摘要', width: 38 },
+          { header: '定位代码', width: 32 },
+          { header: '排查备注', width: 24 }
+        ],
+        rows: crashes.map((c) => [
+          c.id,
+          formatLocalTime(c.createdAt),
+          SEVERITY_BADGE[c.severity]?.label || c.severity,
+          STATUS_BADGE[c.status]?.label || c.status,
+          c.category,
+          `${c.deviceBrand} ${c.deviceModel} (接口 ${c.androidSdk})`,
+          c.appVersion,
+          c.diagnosisSummary || c.errorType,
+          c.rootCauseFrame || MODULE_LABELS[c.module] || c.module,
+          c.adminNote || '—'
+        ])
+      },
+      {
+        name: '后台操作审计日志',
+        title: `流匣后台 · 管理员操作安全审计日志（${today}）`,
+        columns: [
+          { header: '操作时间', width: 21 },
+          { header: '管理员账号', width: 15 },
+          { header: '操作类型', width: 18 },
+          { header: '变更对象', width: 30 },
+          { header: '操作来源地址', width: 18 }
+        ],
+        rows: logs.map((l) => [
+          formatLocalTime(l.createdAt),
+          l.adminUser,
+          AUDIT_ACTION_LABELS[l.action]?.label || l.action,
+          humanizeAuditTarget(l.target),
+          l.ip
+        ])
+      }
+    ]);
+    setActionTip('已在本地浏览器生成排版完整的诊断与审计 Excel 文件（.xlsx），服务器零留存');
   };
 
   const handlePruneResolved = async () => {
@@ -296,8 +341,9 @@ export function CrashesPanel() {
           </div>
         </div>
         <div className="admin-hero-actions">
-          <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportLogs}>
-            导出日志备份
+          <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportExcel}>
+            <IconSheet size={15} />
+            <span>导出 Excel 表格</span>
           </button>
           <button type="button" className="btn btn-outline btn-sm" disabled={busy} onClick={() => void handlePruneResolved()}>
             清理已解决
@@ -311,45 +357,33 @@ export function CrashesPanel() {
       {actionTip && <div className="notice-banner notice-banner-success">{actionTip}</div>}
       {errorTip && <div className="notice-banner notice-banner-danger">{errorTip}</div>}
 
-      {/* 4 Elevated KPI Cards */}
+      {/* 4 Clean Enterprise KPI Cards (Zero Stripes/Dots) */}
       <div className="admin-kpi-grid" role="region" aria-label="诊断指标摘要">
-        <article className="admin-kpi-card" data-tone="obsidian">
-          <div className="admin-kpi-head">
-            <span>累计诊断上报</span>
-            <span className="admin-kpi-dot" />
-          </div>
-          <div className="admin-kpi-value">{summary.totalCount}</div>
+        <article className="admin-kpi-card admin-kpi-card-plain">
+          <div className="admin-kpi-head"><span>累计诊断上报</span></div>
+          <div className="admin-kpi-value"><AnimatedNumber value={summary.totalCount} /></div>
           <div className="admin-kpi-sub">已修复并关闭 {summary.resolvedCount} 条</div>
         </article>
 
-        <article className="admin-kpi-card" data-tone={summary.openCount > 0 ? 'danger' : 'celadon'}>
-          <div className="admin-kpi-head">
-            <span>待处理问题</span>
-            <span className="admin-kpi-dot" />
-          </div>
+        <article className="admin-kpi-card admin-kpi-card-plain">
+          <div className="admin-kpi-head"><span>待处理问题</span></div>
           <div className="admin-kpi-value" style={{ color: summary.openCount > 0 ? 'var(--danger)' : undefined }}>
-            {summary.openCount}
+            <AnimatedNumber value={summary.openCount} />
           </div>
           <div className="admin-kpi-sub">包含排查中与未认领工单</div>
         </article>
 
-        <article className="admin-kpi-card" data-tone={summary.fatalCount > 0 ? 'terracotta' : 'celadon'}>
-          <div className="admin-kpi-head">
-            <span>致命闪退记录</span>
-            <span className="admin-kpi-dot" />
-          </div>
+        <article className="admin-kpi-card admin-kpi-card-plain">
+          <div className="admin-kpi-head"><span>致命闪退记录</span></div>
           <div className="admin-kpi-value" style={{ color: summary.fatalCount > 0 ? 'var(--danger)' : undefined }}>
-            {summary.fatalCount}
+            <AnimatedNumber value={summary.fatalCount} />
           </div>
           <div className="admin-kpi-sub">由客户端异常捕获器自动上报</div>
         </article>
 
-        <article className="admin-kpi-card" data-tone="celadon">
-          <div className="admin-kpi-head">
-            <span>聚合独立问题</span>
-            <span className="admin-kpi-dot" />
-          </div>
-          <div className="admin-kpi-value">{summary.uniqueGroups}</div>
+        <article className="admin-kpi-card admin-kpi-card-plain">
+          <div className="admin-kpi-head"><span>聚合独立问题</span></div>
+          <div className="admin-kpi-value"><AnimatedNumber value={summary.uniqueGroups} /></div>
           <div className="admin-kpi-sub">相同根因自动归并去重</div>
         </article>
       </div>

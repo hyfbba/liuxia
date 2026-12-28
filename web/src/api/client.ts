@@ -160,14 +160,42 @@ export interface AnnouncementInfo {
 export interface AnalyticsSummary {
   totalUniqueUsers: number;
   todayUniqueUsers: number;
+  yesterdayUniqueUsers?: number;
   weekUniqueUsers: number;
   totalEvents: number;
   todayEvents: number;
+  yesterdayEvents?: number;
   provinceCount: number;
   avgDwellSec?: number;
   returnVisitorRate?: number;
   totalDownloads?: number;
+  todayDownloads?: number;
+  yesterdayDownloads?: number;
   toolUses?: number;
+  sparkline7d?: DailyTrendPoint[];
+}
+
+export interface RuntimeSampleInfo {
+  timeLabel: string;
+  heapMB: number;
+  goroutines: number;
+  onlinePeers: number;
+  relayMBps: number;
+}
+
+export interface HealthCheckItem {
+  key: string;
+  title: string;
+  status: 'ok' | 'warn' | 'error';
+  detail: string;
+  actionTab: string;
+}
+
+export interface HealthCheckupInfo {
+  score: number;
+  storedUserBytes: number;
+  checks: HealthCheckItem[];
+  checkedAt: string;
 }
 
 export interface DailyTrendPoint {
@@ -280,6 +308,7 @@ export interface DashboardData {
   diagnostics?: DiagnosticsSummary;
   analytics?: AnalyticsSummary;
   activeAnnouncements?: number;
+  runtimeHistory?: RuntimeSampleInfo[];
   system?: {
     uptimeSec: number;
     goroutines: number;
@@ -424,6 +453,7 @@ export const api = {
       body: JSON.stringify(body)
     }),
   adminDashboard: () => requestJSON<DashboardData>('/api/v1/admin/dashboard'),
+  adminHealthCheckup: () => requestJSON<HealthCheckupInfo>('/api/v1/admin/health-checkup'),
   adminAnalytics: (days = 14, province = '') =>
     requestJSON<AnalyticsOverview>(
       `/api/v1/admin/analytics?days=${days}${province ? `&province=${encodeURIComponent(province)}` : ''}`

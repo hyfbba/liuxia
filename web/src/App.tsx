@@ -201,7 +201,9 @@ export function App() {
   return (
     <div style={{ minBlockSize: '100dvh', display: 'flex', flexDirection: 'column' }}>
       {route !== '/admin' && <div className="scroll-progress-bar" aria-hidden="true" />}
-      <Navbar currentPath={route} onNavigate={navigate} onDownload={() => triggerDownload()} />
+      {route !== '/admin' && (
+        <Navbar currentPath={route} onNavigate={navigate} onDownload={() => triggerDownload()} />
+      )}
 
       {(() => {
         const visibleAnn = announcements.find((a) => !dismissedAnnIds.includes(a.id));
@@ -301,7 +303,7 @@ export function App() {
               </main>
             }
           >
-            <AdminLayout />
+            <AdminLayout onNavigate={navigate} />
           </Suspense>
         )}
       </div>

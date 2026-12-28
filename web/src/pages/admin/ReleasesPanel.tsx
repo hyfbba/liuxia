@@ -2,7 +2,9 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { api, formatLocalTime, uploadFormWithProgress, type ReleaseInfo } from '../../api/client';
 import { formatBytes } from '../../protocol/filename';
 import { FileDropInput } from '../../components/FileDropInput';
-import { IconPackage } from '../../components/Icons';
+import { IconPackage, IconSheet } from '../../components/Icons';
+import { downloadXlsxWorkbook } from '../../protocol/excelExport';
+import { AnimatedNumber } from './AdminWidgets';
 
 const STATUS_META: Record<string, { label: string; cls: string }> = {
   published: { label: '已发布', cls: 'badge-success' },
@@ -207,11 +209,46 @@ export function ReleasesPanel() {
     }
   };
 
+  const handleExportReleasesExcel = () => {
+    const today = new Date().toISOString().slice(0, 10);
+    downloadXlsxWorkbook(`流匣版本发布台账_${today}.xlsx`, [
+      {
+        name: '安卓版本台账',
+        title: `流匣后台 · 安卓版本发布与灰度台账（${today} · 纯本地浏览器生成，不存服务器）`,
+        columns: [
+          { header: '版本名称', width: 14 },
+          { header: '版本编码', width: 12 },
+          { header: '目标架构', width: 18 },
+          { header: '发布渠道', width: 12 },
+          { header: '体积', width: 14 },
+          { header: '灰度比例（%）', width: 15 },
+          { header: '累计下载', width: 12 },
+          { header: '状态', width: 12 },
+          { header: '发布时间', width: 21 },
+          { header: '更新说明', width: 42 }
+        ],
+        rows: list.map((rel) => [
+          rel.versionName,
+          rel.versionCode,
+          ABI_LABELS[rel.abi] || rel.abi,
+          CHANNEL_LABELS[rel.channel || 'stable'] || rel.channel,
+          formatBytes(rel.fileSize),
+          rel.rolloutPercent,
+          rel.downloadCount,
+          STATUS_META[rel.status]?.label || rel.status,
+          formatLocalTime(rel.createdAt),
+          rel.changelog || '—'
+        ])
+      }
+    ]);
+    setNotice('已在本地浏览器生成版本发布台账 Excel 文件（.xlsx），未在服务器留存');
+  };
+
   return (
     <div className="admin-stack">
       <header className="admin-page-hero">
         <div className="admin-hero-title-group">
-          <span className="admin-hero-icon" data-tone="celadon">
+          <span className="admin-hero-icon">
             <IconPackage size={20} />
           </span>
           <div>
@@ -223,31 +260,31 @@ export function ReleasesPanel() {
         </div>
         <div className="admin-hero-actions">
           <span className="admin-card-pill admin-card-pill-celadon">当前最新：版本 {stats.latestVersion}</span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={list.length === 0}
+            onClick={handleExportReleasesExcel}
+          >
+            <IconSheet size={15} />
+            <span>导出版本台账</span>
+          </button>
         </div>
       </header>
 
       <div className="admin-kpi-grid admin-kpi-grid-3">
-        <article className="admin-kpi-card" data-tone="celadon">
-          <div className="admin-kpi-head">
-            <span>在线生效安装包</span>
-            <span className="admin-kpi-dot" />
-          </div>
-          <div className="admin-kpi-value">{stats.publishedCount}</div>
+        <article className="admin-kpi-card admin-kpi-card-plain">
+          <div className="admin-kpi-head"><span>在线生效安装包</span></div>
+          <div className="admin-kpi-value"><AnimatedNumber value={stats.publishedCount} /></div>
           <div className="admin-kpi-sub">仓储共保存 {list.length} 个架构版本</div>
         </article>
-        <article className="admin-kpi-card" data-tone="terracotta">
-          <div className="admin-kpi-head">
-            <span>安装包累计下载</span>
-            <span className="admin-kpi-dot" />
-          </div>
-          <div className="admin-kpi-value">{stats.totalDownloads}</div>
+        <article className="admin-kpi-card admin-kpi-card-plain">
+          <div className="admin-kpi-head"><span>安装包累计下载</span></div>
+          <div className="admin-kpi-value"><AnimatedNumber value={stats.totalDownloads} /></div>
           <div className="admin-kpi-sub">官网直链与客户端内自动更新合计</div>
         </article>
-        <article className="admin-kpi-card" data-tone="obsidian">
-          <div className="admin-kpi-head">
-            <span>仓储磁盘占用</span>
-            <span className="admin-kpi-dot" />
-          </div>
+        <article className="admin-kpi-card admin-kpi-card-plain">
+          <div className="admin-kpi-head"><span>仓储磁盘占用</span></div>
           <div className="admin-kpi-value">{formatBytes(stats.totalBytes)}</div>
           <div className="admin-kpi-sub">旧版可随时删除以自动回收空间</div>
         </article>

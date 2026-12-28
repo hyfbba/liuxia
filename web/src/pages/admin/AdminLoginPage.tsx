@@ -31,7 +31,7 @@ export function AdminLoginPage({ onSuccess }: AdminLoginPageProps) {
     <main className="admin-login-stage">
       <div className="admin-login-card">
         <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-          <span className="admin-hero-icon" data-tone="celadon">
+          <span className="admin-hero-icon">
             <IconLock size={20} />
           </span>
           <div>
