@@ -12,6 +12,7 @@ import { downloadXlsxWorkbook } from '../../protocol/excelExport';
 import { copyTextReliable } from '../../protocol/clipboard';
 import { IconCopy, IconHeartPulse, IconRefresh, IconSheet } from '../../components/Icons';
 import type { AdminTab } from './AdminLayout';
+import { useAdminLive } from './AdminLiveContext';
 
 const STATUS_META: Record<string, { label: string; cls: string }> = {
   ok: { label: '状态良好', cls: 'badge-success' },
@@ -20,6 +21,7 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
 };
 
 export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) => void }) {
+  const live = useAdminLive();
   const [checkup, setCheckup] = useState<HealthCheckupInfo | null>(null);
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [analytics, setAnalytics] = useState<AnalyticsOverview | null>(null);
@@ -28,10 +30,12 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  const runCheckup = () => {
-    setLoading(true);
-    setError('');
-    setNotice('');
+  const runCheckup = (silent = false) => {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+      setNotice('');
+    }
     Promise.all([
       api.adminHealthCheckup(),
       api.adminDashboard(),
@@ -43,14 +47,24 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
         setDashboard(dash);
         setAnalytics(an);
         setReleases(rels.releases || []);
+        setError('');
       })
-      .catch((err) => setError(err instanceof Error ? err.message : '执行系统体检失败'))
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (!silent) setError(err instanceof Error ? err.message : '执行系统体检失败');
+      })
+      .finally(() => {
+        if (!silent) setLoading(false);
+      });
   };
 
   useEffect(() => {
-    runCheckup();
+    runCheckup(false);
   }, []);
+
+  useEffect(() => {
+    if (live.ticks.all === 0) return;
+    runCheckup(true);
+  }, [live.ticks.all]);
 
   const score = checkup?.score ?? null;
   const ringColor =
@@ -191,7 +205,7 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
           </div>
         </div>
         <div className="admin-hero-actions">
-          <button type="button" className="btn btn-secondary btn-sm" onClick={runCheckup} disabled={loading}>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => runCheckup(false)} disabled={loading}>
             <IconRefresh size={14} />
             <span>{loading ? '正在巡检...' : '重新执行体检'}</span>
           </button>

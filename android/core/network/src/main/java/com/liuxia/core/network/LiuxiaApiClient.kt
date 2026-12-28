@@ -77,6 +77,25 @@ data class DiagnosticUploadResult(
     val suggestedFix: String
 )
 
+data class DevicePresencePayload(
+    val deviceId: String,
+    val status: String = "online",
+    val deviceName: String = "",
+    val brand: String = "",
+    val model: String = "",
+    val osVersion: String = "",
+    val androidSdk: Int = 0,
+    val appVersion: String = "",
+    val versionCode: Int = 0,
+    val abi: String = "",
+    val screenRes: String = "",
+    val hardwareSpec: String = "",
+    val networkType: String = "",
+    val batteryLevel: Int? = null,
+    val isCharging: Boolean = false,
+    val currentView: String = ""
+)
+
 data class DownloadProgress(
     val progress: Float,
     val downloadedBytes: Long,
@@ -509,6 +528,40 @@ class LiuxiaApiClient(
         }
     }
 
+    suspend fun sendDevicePresence(payload: DevicePresencePayload): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val origin = trustBoundaryProvider().resolveUpdateOrigin()
+            val body = JSONObject().apply {
+                put("deviceId", payload.deviceId)
+                put("status", payload.status)
+                put("deviceName", payload.deviceName)
+                put("clientType", "android")
+                put("brand", payload.brand)
+                put("model", payload.model)
+                put("osVersion", payload.osVersion)
+                put("androidSdk", payload.androidSdk)
+                put("appVersion", payload.appVersion)
+                put("versionCode", payload.versionCode)
+                put("abi", payload.abi)
+                put("screenRes", payload.screenRes)
+                put("hardwareSpec", payload.hardwareSpec)
+                put("networkType", payload.networkType)
+                if (payload.batteryLevel != null) {
+                    put("batteryLevel", payload.batteryLevel)
+                }
+                put("isCharging", payload.isCharging)
+                put("currentView", payload.currentView)
+            }.toString()
+            val req = Request.Builder()
+                .url("$origin/api/v1/public/presence")
+                .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            http.newCall(req).awaitResponse().use { resp ->
+                if (!resp.isSuccessful) error("在线心跳上报失败（${resp.code}）")
+            }
+        }
+    }
+
     suspend fun submitOptInTelemetry(
         appVersion: String,
         versionCode: Int,
@@ -520,11 +573,13 @@ class LiuxiaApiClient(
         rawStackTrace: String,
         durationMs: Long,
         severity: String = "error",
-        userNote: String = ""
+        userNote: String = "",
+        deviceHash: String = ""
     ): Result<DiagnosticUploadResult> = withContext(Dispatchers.IO) {
         runCatching {
             val origin = trustBoundaryProvider().resolveUpdateOrigin()
             val payload = JSONObject().apply {
+                if (deviceHash.isNotBlank()) put("deviceHash", deviceHash)
                 put("appVersion", appVersion)
                 put("versionCode", versionCode)
                 put("deviceBrand", brand)

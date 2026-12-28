@@ -20,6 +20,7 @@ var (
 
 type Report struct {
 	ID                 int64        `json:"id"`
+	DeviceHash         string       `json:"deviceHash,omitempty"`
 	AppVersion         string       `json:"appVersion"`
 	VersionCode        int          `json:"versionCode"`
 	DeviceBrand        string       `json:"deviceBrand"`

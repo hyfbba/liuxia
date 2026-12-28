@@ -28,7 +28,7 @@ export const ADMIN_THEME_PRESETS: Record<AdminThemePresetKey, AdminThemeSpec> = 
   },
   'zinc-mono': {
     id: 'zinc-mono',
-    label: '极简冷墨（Shadcn）',
+    label: '极简冷墨',
     desc: '极浅冷白画布 + 纯黑白灰无色相干扰',
     swatches: ['#fafafa', '#18181b', '#71717a'],
     series: ['#18181b', '#52525b', '#71717a', '#a1a1aa', '#3f3f46'],
@@ -84,6 +84,9 @@ export function useDialogLightDismiss(
   open: boolean,
   onClose: () => void
 ) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog || !open) return;
@@ -97,7 +100,7 @@ export function useDialogLightDismiss(
     };
     const onUp = (e: PointerEvent) => {
       if (pressedOutside && isOutside(e)) {
-        onClose();
+        onCloseRef.current();
       }
       pressedOutside = false;
     };
@@ -107,7 +110,7 @@ export function useDialogLightDismiss(
       dialog.removeEventListener('pointerdown', onDown);
       dialog.removeEventListener('pointerup', onUp);
     };
-  }, [dialogRef, open, onClose]);
+  }, [dialogRef, open]);
 }
 
 export interface AnimatedNumberProps {

@@ -124,11 +124,72 @@ export interface AuditLogInfo {
 
 export interface LiveEventInfo {
   id: number;
-  kind: 'visit' | 'download' | 'signal' | 'relay' | 'diagnostic' | 'admin' | string;
+  kind: 'visit' | 'download' | 'signal' | 'relay' | 'diagnostic' | 'admin' | 'presence' | string;
   level: 'info' | 'success' | 'warn' | string;
   title: string;
   detail: string;
   createdAt: string;
+}
+
+export interface OnlineDeviceInfo {
+  deviceId: string;
+  deviceName: string;
+  clientType: 'android' | 'desktop' | 'mobile' | string;
+  brand?: string;
+  model?: string;
+  osName?: string;
+  browserName?: string;
+  appVersion?: string;
+  versionCode?: number;
+  abi?: string;
+  screenRes?: string;
+  hardwareSpec?: string;
+  networkType?: string;
+  batteryLevel: number;
+  isCharging: boolean;
+  currentView: string;
+  ip: string;
+  province: string;
+  city?: string;
+  isp?: string;
+  signalOnline: boolean;
+  paired: boolean;
+  pairedWithName?: string;
+  peerId?: string;
+  lanRoomTag?: string;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  onlineSec: number;
+  source: 'presence' | 'signal' | 'both' | string;
+}
+
+export interface OnlineSummaryInfo {
+  totalOnline: number;
+  androidOnline: number;
+  desktopOnline: number;
+  mobileOnline: number;
+  signalOnline: number;
+  pairedCount: number;
+}
+
+export interface OnlineDevicesResponse {
+  summary: OnlineSummaryInfo;
+  devices: OnlineDeviceInfo[];
+  serverTime: string;
+}
+
+export interface PresenceHeartbeatPayload {
+  deviceId?: string;
+  status?: 'online' | 'offline';
+  deviceName?: string;
+  clientType?: 'android' | 'desktop' | 'mobile' | string;
+  brand?: string;
+  model?: string;
+  osName?: string;
+  screenRes?: string;
+  hardwareSpec?: string;
+  networkType?: string;
+  currentView?: string;
 }
 
 export interface AdminSessionEntry {
@@ -144,6 +205,7 @@ export interface AdminSessionSummary {
   tokenVersion: number;
   lastLoginAt: string;
   activeCount: number;
+  currentSessionId?: string;
   sessions: AdminSessionEntry[];
 }
 
@@ -164,11 +226,18 @@ export interface ActiveRelaySessionInfo {
 
 export interface LivePeerInfo {
   peerId: string;
+  clientId?: string;
+  visitorId?: string;
   name: string;
   deviceType: string;
+  ip?: string;
+  appVersion?: string;
+  deviceModel?: string;
+  osName?: string;
   lanRoomTag: string;
   connectedSec: number;
   paired: boolean;
+  pairedWithName?: string;
 }
 
 export interface AnnouncementInfo {
@@ -316,6 +385,8 @@ export interface DashboardData {
     pairedSessions: number;
   };
   livePeers: LivePeerInfo[];
+  onlineDevices?: OnlineDeviceInfo[];
+  onlineSummary?: OnlineSummaryInfo;
   relay: {
     relayEnabled?: boolean;
     activeSessions: number;
@@ -447,6 +518,15 @@ export const api = {
     }).catch(() => {});
   },
 
+  sendPresence: (payload: PresenceHeartbeatPayload) => {
+    return fetch('/api/v1/public/presence', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      keepalive: payload.status === 'offline'
+    }).catch(() => {});
+  },
+
   getLatestRelease: (abi = 'arm64-v8a') =>
     requestJSON<ReleaseInfo>(`/api/v1/public/latest?abi=${encodeURIComponent(abi)}`),
   getPublicReleases: () => requestJSON<{ releases: ReleaseInfo[] }>('/api/v1/public/releases'),
@@ -478,6 +558,11 @@ export const api = {
       body: JSON.stringify(body)
     }),
   adminDashboard: () => requestJSON<DashboardData>('/api/v1/admin/dashboard'),
+  adminOnlineDevices: () => requestJSON<OnlineDevicesResponse>('/api/v1/admin/devices/online'),
+  adminDisconnectSignalingPeer: (peerId: string) =>
+    requestJSON<{ status: string }>(`/api/v1/admin/signaling/peers/${encodeURIComponent(peerId)}`, {
+      method: 'DELETE'
+    }),
   adminHealthCheckup: () => requestJSON<HealthCheckupInfo>('/api/v1/admin/health-checkup'),
   adminAnalytics: (days = 14, province = '') =>
     requestJSON<AnalyticsOverview>(

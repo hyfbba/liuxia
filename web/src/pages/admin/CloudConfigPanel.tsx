@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { api, type CloudConfigRule } from '../../api/client';
 import { IconSliders } from '../../components/Icons';
+import { useAdminLive } from './AdminLiveContext';
 
 const PRESET_TEMPLATES = [
   {
@@ -101,14 +102,24 @@ export function CloudConfigPanel() {
   const hevcSwitchId = useId();
   const glassSwitchId = useId();
 
-  const load = () => {
+  const live = useAdminLive();
+  const load = (silent = false) => {
     api
       .adminListCloudConfigs()
       .then((res) => setRules(res.rules || []))
-      .catch((e) => setError(e instanceof Error ? e.message : '加载云控规则失败'));
+      .catch((e) => {
+        if (!silent) setError(e instanceof Error ? e.message : '加载云控规则失败');
+      });
   };
 
-  useEffect(load, []);
+  useEffect(() => {
+    load(false);
+  }, []);
+
+  useEffect(() => {
+    if (live.ticks.cloud === 0) return;
+    load(true);
+  }, [live.ticks.cloud]);
 
   const syncVisualToJson = (nextHevc: boolean, nextHeight: number, nextGlass: boolean) => {
     setDisableHevc(nextHevc);
@@ -284,6 +295,9 @@ export function CloudConfigPanel() {
         </div>
       </header>
 
+      {notice && <div className="notice-banner notice-banner-success">{notice}</div>}
+      {error && <div className="notice-banner notice-banner-danger">{error}</div>}
+
       <section ref={formCardRef} className="admin-card">
         <div className="admin-card-head">
           <div>
@@ -412,8 +426,6 @@ export function CloudConfigPanel() {
               </button>
             )}
           </div>
-          {notice && <div className="notice-banner notice-banner-success">{notice}</div>}
-          {error && <div className="notice-banner notice-banner-danger">{error}</div>}
         </form>
       </section>
 

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api, formatLocalTime, type AdminSessionSummary, type AuditLogInfo } from '../../api/client';
 import { IconLock, IconShield } from '../../components/Icons';
+import { useAdminLive } from './AdminLiveContext';
 
 interface AccountSecurityPanelProps {
   currentUsername: string;
@@ -42,22 +43,34 @@ export function AccountSecurityPanel({
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
+  const live = useAdminLive();
   const [sessionInfo, setSessionInfo] = useState<AdminSessionSummary | null>(null);
+  const [sessionsLoading, setSessionsLoading] = useState(true);
   const [secLogs, setSecLogs] = useState<AuditLogInfo[]>([]);
 
-  const loadSecurityState = () => {
-    Promise.allSettled([api.adminSessions(), api.adminListAuditLogs()]).then(([sRes, lRes]) => {
-      if (sRes.status === 'fulfilled') setSessionInfo(sRes.value);
-      if (lRes.status === 'fulfilled') {
-        const list = (lRes.value.logs || []).filter((l) => l.action.startsWith('admin.')).slice(0, 10);
-        setSecLogs(list);
-      }
-    });
+  const loadSecurityState = (silent = false) => {
+    if (!silent) setSessionsLoading(true);
+    Promise.allSettled([api.adminSessions(), api.adminListAuditLogs()])
+      .then(([sRes, lRes]) => {
+        if (sRes.status === 'fulfilled') setSessionInfo(sRes.value);
+        if (lRes.status === 'fulfilled') {
+          const list = (lRes.value.logs || []).filter((l) => l.action.startsWith('admin.')).slice(0, 10);
+          setSecLogs(list);
+        }
+      })
+      .finally(() => {
+        if (!silent) setSessionsLoading(false);
+      });
   };
 
   useEffect(() => {
-    loadSecurityState();
+    loadSecurityState(false);
   }, [currentUsername]);
+
+  useEffect(() => {
+    if (live.ticks.security === 0) return;
+    loadSecurityState(true);
+  }, [live.ticks.security]);
 
   const strength = useMemo(() => evalPasswordStrength(newPassword), [newPassword]);
 
@@ -110,8 +123,8 @@ export function AccountSecurityPanel({
     setNotice('');
     try {
       const res = await api.adminRevokeOtherSessions();
-      setNotice(`已成功吊销其他所有设备的登录会话（当前凭证版本已升级为 v${res.tokenVersion}）`);
-      loadSecurityState();
+      setNotice(`已成功吊销其他所有设备的登录会话（安全凭证已升级至第 ${res.tokenVersion} 代）`);
+      loadSecurityState(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : '吊销其他会话失败');
     } finally {
@@ -138,7 +151,7 @@ export function AccountSecurityPanel({
         <div className="admin-hero-actions">
           <span className="admin-card-pill admin-card-pill-celadon">当前账号：{currentUsername}</span>
           {sessionInfo && (
-            <span className="admin-card-pill">凭证版本 v{sessionInfo.tokenVersion}</span>
+            <span className="admin-card-pill">安全凭证 第 {sessionInfo.tokenVersion} 代</span>
           )}
         </div>
       </header>
@@ -173,7 +186,7 @@ export function AccountSecurityPanel({
             </div>
 
             <div className="field">
-              <label htmlFor="sec-new-user">新登录账号（3~32 位字母、数字、点或下划线）</label>
+              <label htmlFor="sec-new-user">新登录账号（3~32 位字母、数字、点、下划线或短横线）</label>
               <input
                 id="sec-new-user"
                 type="text"
@@ -261,7 +274,7 @@ export function AccountSecurityPanel({
               </p>
             </div>
             <span className="admin-card-pill admin-card-pill-celadon">
-              在线 {sessionInfo?.activeCount ?? 1} 个会话
+              {sessionsLoading ? '正在读取会话...' : `在线 ${sessionInfo?.activeCount ?? 0} 个会话`}
             </span>
           </div>
 
@@ -277,10 +290,10 @@ export function AccountSecurityPanel({
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13.5, fontWeight: 600 }}>
               <IconShield size={16} />
-              <span>全局凭证版本保护（HMAC-SHA256 + HttpOnly）</span>
+              <span>全局安全凭证版本保护（防跨站窃取与服务端签名校验）</span>
             </div>
             <p style={{ margin: 0, fontSize: 12.5, color: 'var(--adm-ink-2)', lineHeight: 1.6 }}>
-              若曾在公共电脑登录后台，点击下方按钮可立即升级服务端凭证版本，让其他所有设备的登录态瞬间失效（本机保持登录）。
+              若曾在公共电脑登录后台，点击下方按钮可立即升级服务端凭证代次，让其他所有设备的登录态瞬间失效（本机保持登录）。
             </p>
             <div>
               <button
@@ -295,19 +308,31 @@ export function AccountSecurityPanel({
           </div>
 
           <div className="admin-feed-list">
-            {(sessionInfo?.sessions || []).map((s) => (
-              <div key={s.id} className="admin-channel-row">
-                <div style={{ display: 'grid', gap: 2 }}>
-                  <span className="mono" style={{ fontSize: 12.5, fontWeight: 600 }}>
-                    会话 #{s.id} · {s.ip}
-                  </span>
-                  <span style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>
-                    最近活跃：{formatLocalTime(s.lastSeenAt)}
-                  </span>
-                </div>
-                <span className="badge badge-success">有效</span>
+            {sessionsLoading && !sessionInfo ? (
+              <div className="admin-empty-state" style={{ padding: 18 }}>
+                正在读取当前活跃会话...
               </div>
-            ))}
+            ) : (
+              (sessionInfo?.sessions || []).map((s) => {
+                const isCurrent = Boolean(sessionInfo?.currentSessionId && s.id === sessionInfo.currentSessionId);
+                return (
+                  <div key={s.id} className="admin-channel-row">
+                    <div style={{ display: 'grid', gap: 2 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span className="mono" style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          会话 #{s.id} · {s.ip}
+                        </span>
+                        {isCurrent && <span className="badge badge-accent">当前浏览器</span>}
+                      </div>
+                      <span style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>
+                        最近活跃：{formatLocalTime(s.lastSeenAt)}
+                      </span>
+                    </div>
+                    <span className="badge badge-success">有效</span>
+                  </div>
+                );
+              })
+            )}
           </div>
         </section>
       </div>

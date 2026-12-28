@@ -211,6 +211,49 @@ fun LiuxiaAppShell(
     var requestedTab by rememberSaveable { mutableIntStateOf(0) }
     var pagerScrollJob by remember { mutableStateOf<Job?>(null) }
     var processingSubTab by rememberSaveable { mutableIntStateOf(0) } // 0 = 文档与水印, 1 = 视频工坊
+
+    val activeModuleLabel = when (requestedTab) {
+        0 -> "局域网互传"
+        1 -> if (processingSubTab == 0) "文档与水印工坊" else "硬件视频工坊"
+        2 -> "保险箱与工具"
+        else -> "我的与设置"
+    }
+
+    // Lifecycle-aware foreground device presence heartbeat (every 25s in foreground, instant offline on ON_STOP)
+    LaunchedEffect(lifecycleOwner, activeModuleLabel) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (isActive) {
+                val payload = DevicePresenceCollector.collect(
+                    context = context,
+                    endpointStore = endpointStore,
+                    currentView = activeModuleLabel,
+                    status = "online"
+                )
+                apiClient.sendDevicePresence(payload)
+                delay(25_000L)
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                    val offlinePayload = DevicePresenceCollector.collect(
+                        context = context,
+                        endpointStore = endpointStore,
+                        currentView = "后台运行",
+                        status = "offline"
+                    )
+                    apiClient.sendDevicePresence(offlinePayload)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
     var pendingShareUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var pendingWatermarkUri by remember { mutableStateOf<Uri?>(null) }
     var pendingEncryptUri by remember { mutableStateOf<Uri?>(null) }

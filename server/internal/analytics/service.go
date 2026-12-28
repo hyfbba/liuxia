@@ -216,7 +216,7 @@ func (s *Service) RecordEventWithMeta(ip, userAgent, eventType, clientType, appV
 			 SET dwell_sec = CASE WHEN dwell_sec < ? THEN ? ELSE dwell_sec END
 			 WHERE id = (
 				SELECT id FROM usage_events
-				WHERE visitor_hash = ? AND event_type = 'web_visit' AND created_at >= ?
+				WHERE visitor_hash = ? AND event_type IN ('web_visit', 'transfer_enter') AND created_at >= ?
 				ORDER BY id DESC LIMIT 1
 			 );`,
 			dwell, dwell, visitorHash, cutoff,
@@ -796,6 +796,34 @@ func (s *Service) ClearVisits(ctx context.Context, opts ClearOptions) (int64, er
 		}
 	}
 	return deleted, nil
+}
+
+// LookupGeo returns normalized province/city/ISP for an IP from cache, triggering async lookup on cache miss.
+func (s *Service) LookupGeo(ip string) GeoInfo {
+	if s == nil {
+		return GeoInfo{}
+	}
+	cleanIP := strings.TrimSpace(ip)
+	if cleanIP == "" {
+		return GeoInfo{}
+	}
+	if g, ok := s.lookupCachedGeo(cleanIP); ok {
+		prov := normalizeDisplayProvince(g.Country, g.Province)
+		return GeoInfo{
+			Country:  g.Country,
+			Province: prov,
+			City:     normalizeDisplayCity(prov, g.City),
+			ISP:      normalizeISP(g.ISP),
+		}
+	}
+	s.resolveGeoAsync(cleanIP)
+	return GeoInfo{Country: "中国", Province: "解析中"}
+}
+
+// ParseUserAgentSummary extracts normalized Chinese OS, browser, and device model from a User-Agent string.
+func ParseUserAgentSummary(userAgent string) (osName, browserName, deviceModel string) {
+	osRaw, brRaw, modRaw := parseUserAgentMeta(userAgent)
+	return normalizeOSName(osRaw), normalizeBrowserName(brRaw), normalizeDeviceModel(modRaw)
 }
 
 func (s *Service) lookupCachedGeo(ip string) (GeoInfo, bool) {

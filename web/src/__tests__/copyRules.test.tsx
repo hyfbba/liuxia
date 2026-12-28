@@ -186,7 +186,10 @@ describe('website visual copy compliance and mandatory UX safeguards', () => {
       'JSON 语法',
       'APK 文件',
       'Redmi K80',
-      'Xiaomi 15'
+      'Xiaomi 15',
+      'Shadcn',
+      'HMAC-SHA256',
+      '5GHz Wi-Fi'
     ];
 
     for (const file of adminFiles) {

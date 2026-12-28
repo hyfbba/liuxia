@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -317,7 +318,19 @@ func sessionHashID(token string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
+// SessionID returns the stable masked identifier for a session token so UI can highlight the current browser.
+func SessionID(token string) string {
+	if strings.TrimSpace(token) == "" {
+		return ""
+	}
+	return sessionHashID(token)
+}
+
 func (m *Manager) trackActiveSession(token, username, ip string, tokenVer int64) {
+	m.trackActiveSessionWithExp(token, username, ip, tokenVer, time.Now().UTC().Add(sessionTTL))
+}
+
+func (m *Manager) trackActiveSessionWithExp(token, username, ip string, tokenVer int64, expAt time.Time) {
 	if token == "" {
 		return
 	}
@@ -331,12 +344,15 @@ func (m *Manager) trackActiveSession(token, username, ip string, tokenVer int64)
 			}
 		}
 	}
+	if prev, ok := m.active[id]; ok && !prev.expiresAt.IsZero() && prev.expiresAt.Before(expAt) {
+		expAt = prev.expiresAt
+	}
 	m.active[id] = activeSessionEntry{
 		username:  username,
 		ip:        ip,
 		tokenVer:  tokenVer,
 		lastSeen:  now,
-		expiresAt: now.Add(sessionTTL),
+		expiresAt: expAt,
 	}
 	m.mu.Unlock()
 }
@@ -362,53 +378,59 @@ func (m *Manager) issueToken(username string, tokenVersion int64) (string, error
 	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + sig, nil
 }
 
-func (m *Manager) VerifySession(token string) (string, error) {
+func (m *Manager) verifySessionDetails(token string) (string, int64, time.Time, error) {
 	if token == "" {
-		return "", ErrInvalidSession
+		return "", 0, time.Time{}, ErrInvalidSession
 	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 2 {
-		return "", ErrInvalidSession
+		return "", 0, time.Time{}, ErrInvalidSession
 	}
 	rawPayload, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", ErrInvalidSession
+		return "", 0, time.Time{}, ErrInvalidSession
 	}
 	payload := string(rawPayload)
 	expectedSig := m.sign(payload)
 	if !hmac.Equal([]byte(parts[1]), []byte(expectedSig)) {
-		return "", ErrInvalidSession
+		return "", 0, time.Time{}, ErrInvalidSession
 	}
 	fields := strings.Split(payload, "|")
 	if len(fields) != 3 && len(fields) != 4 {
-		return "", ErrInvalidSession
+		return "", 0, time.Time{}, ErrInvalidSession
 	}
 	expUnix, err := strconv.ParseInt(fields[1], 10, 64)
 	if err != nil || time.Now().UTC().Unix() > expUnix {
-		return "", ErrInvalidSession
+		return "", 0, time.Time{}, ErrInvalidSession
 	}
+	expAt := time.Unix(expUnix, 0).UTC()
 
 	m.mu.Lock()
 	if _, isRevoked := m.revoked[token]; isRevoked {
 		m.mu.Unlock()
-		return "", ErrInvalidSession
+		return "", 0, time.Time{}, ErrInvalidSession
 	}
 	m.mu.Unlock()
 
 	username := fields[0]
 	var dbVer int64
 	if err := m.db.SQL().QueryRow(`SELECT token_version FROM admin_users WHERE username = ?;`, username).Scan(&dbVer); err != nil {
-		return "", ErrInvalidSession
+		return "", 0, time.Time{}, ErrInvalidSession
 	}
 	if len(fields) == 4 {
 		tokVer, err := strconv.ParseInt(fields[3], 10, 64)
 		if err != nil || tokVer != dbVer {
-			return "", ErrInvalidSession
+			return "", 0, time.Time{}, ErrInvalidSession
 		}
 	} else if dbVer > 1 {
-		return "", ErrInvalidSession
+		return "", 0, time.Time{}, ErrInvalidSession
 	}
-	return username, nil
+	return username, dbVer, expAt, nil
+}
+
+func (m *Manager) VerifySession(token string) (string, error) {
+	user, _, _, err := m.verifySessionDetails(token)
+	return user, err
 }
 
 func (m *Manager) RevokeSession(token string) {
@@ -441,35 +463,43 @@ func (m *Manager) RecordAudit(ctx context.Context, adminUser, action, target str
 }
 
 func (m *Manager) Middleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cookie, err := r.Cookie(SessionCookieName)
-		if err != nil {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":"未登录或会话已过期"}`))
-			return
-		}
-		user, err := m.VerifySession(cookie.Value)
-		if err != nil {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":"未登录或会话已过期"}`))
-			return
-		}
-		// Refresh in-memory active session lastSeen for this valid token
-		var dbVer int64
-		if qErr := m.db.SQL().QueryRow(`SELECT token_version FROM admin_users WHERE username = ?;`, user).Scan(&dbVer); qErr == nil {
-			ip := r.RemoteAddr
-			if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-				ip = strings.TrimSpace(strings.Split(xff, ",")[0])
-			} else if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-				ip = xri
+	return m.MiddlewareWithIP(nil)(next)
+}
+
+func (m *Manager) MiddlewareWithIP(ipExtractor func(*http.Request) string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cookie, err := r.Cookie(SessionCookieName)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"未登录或会话已过期"}`))
+				return
 			}
-			m.trackActiveSession(cookie.Value, user, ip, dbVer)
-		}
-		ctx := context.WithValue(r.Context(), adminUserKey, user)
-		next.ServeHTTP(w, r.WithContext(ctx))
-	})
+			user, dbVer, expAt, err := m.verifySessionDetails(cookie.Value)
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"未登录或会话已过期"}`))
+				return
+			}
+			var ip string
+			if ipExtractor != nil {
+				ip = strings.TrimSpace(ipExtractor(r))
+			}
+			if ip == "" {
+				host, _, splitErr := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+				if splitErr == nil && host != "" {
+					ip = host
+				} else {
+					ip = strings.TrimSpace(r.RemoteAddr)
+				}
+			}
+			m.trackActiveSessionWithExp(cookie.Value, user, ip, dbVer, expAt)
+			ctx := context.WithValue(r.Context(), adminUserKey, user)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
 }
 
 func AdminUserFromContext(ctx context.Context) string {

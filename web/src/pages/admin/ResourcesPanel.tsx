@@ -3,6 +3,7 @@ import { api, uploadFormWithProgress, type ResourcePackInfo } from '../../api/cl
 import { formatBytes } from '../../protocol/filename';
 import { FileDropInput } from '../../components/FileDropInput';
 import { IconLayers } from '../../components/Icons';
+import { useAdminLive } from './AdminLiveContext';
 import { AnimatedNumber } from './AdminWidgets';
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -12,6 +13,7 @@ const CATEGORY_LABELS: Record<string, string> = {
 };
 
 export function ResourcesPanel() {
+  const live = useAdminLive();
   const [packs, setPacks] = useState<ResourcePackInfo[]>([]);
   const [packKey, setPackKey] = useState('ocr-chi-sim');
   const [name, setName] = useState('中文简体离线识别语言包');
@@ -26,14 +28,23 @@ export function ResourcesPanel() {
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
-  const load = () => {
+  const load = (silent = false) => {
     api
       .adminListResources()
       .then((res) => setPacks(res.resources || []))
-      .catch((e) => setError(e instanceof Error ? e.message : '加载资源包失败'));
+      .catch((e) => {
+        if (!silent) setError(e instanceof Error ? e.message : '加载资源包失败');
+      });
   };
 
-  useEffect(load, []);
+  useEffect(() => {
+    load(false);
+  }, []);
+
+  useEffect(() => {
+    if (live.ticks.resources === 0) return;
+    load(true);
+  }, [live.ticks.resources]);
 
   useEffect(() => {
     return () => {
@@ -143,6 +154,9 @@ export function ResourcesPanel() {
         </div>
       </header>
 
+      {notice && <div className="notice-banner notice-banner-success">{notice}</div>}
+      {error && <div className="notice-banner notice-banner-danger">{error}</div>}
+
       <div className="admin-kpi-grid admin-kpi-grid-3">
         <article className="admin-kpi-card admin-kpi-card-plain">
           <div className="admin-kpi-head"><span>启用中资源包</span></div>
@@ -217,8 +231,6 @@ export function ResourcesPanel() {
             </div>
           )}
         </form>
-        {notice && <div className="notice-banner notice-banner-success">{notice}</div>}
-        {error && <div className="notice-banner notice-banner-danger">{error}</div>}
       </section>
 
       <section className="admin-card admin-card-flush">

@@ -126,6 +126,21 @@ func NewHandler(deps Deps) http.Handler {
 	liveHub := NewLiveEventHub(100)
 	liveHub.Publish("admin", "服务端进程就绪", "零落盘实时事件流已启动", "success")
 
+	// Pure in-memory live online device presence registry (0 disk bytes, 75s TTL)
+	presenceHub := NewOnlinePresenceHub(presenceDefaultTTL)
+	if deps.Signaling != nil {
+		deps.Signaling.SetOnStateChange(func(ev, peerName, devType, ip string) {
+			switch ev {
+			case "online":
+				liveHub.Publish("signal", "互传设备上线", fmt.Sprintf("%s（%s）· %s", peerName, devType, ip), "info")
+			case "paired":
+				liveHub.Publish("signal", "设备配对成功", peerName, "success")
+			case "offline":
+				liveHub.Publish("signal", "互传设备离线", fmt.Sprintf("%s · %s", peerName, ip), "info")
+			}
+		})
+	}
+
 	recordUsage := func(r *http.Request, eventType, clientType, appVersion, visitorSeed string) {
 		if deps.Analytics == nil {
 			return
@@ -145,6 +160,41 @@ func NewHandler(deps Deps) http.Handler {
 	})
 
 	pingLimiter := newSimpleIPRateLimiter(120, time.Minute)
+	presenceLimiter := newSimpleIPRateLimiter(240, time.Minute)
+
+	// Pure in-memory foreground device presence heartbeat (Android app & Web clients, 0 disk bytes)
+	mux.HandleFunc("POST /api/v1/public/presence", func(w http.ResponseWriter, r *http.Request) {
+		ip := extractClientIP(r, deps.Config.TrustProxy)
+		if !presenceLimiter.allow(ip) {
+			writeError(w, http.StatusTooManyRequests, "请求过于频繁")
+			return
+		}
+		var in PresenceInput
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&in); err != nil {
+			writeError(w, http.StatusBadRequest, "设备心跳格式无效")
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(in.Status), "offline") {
+			if dev, removed := presenceHub.MarkOffline(in.DeviceID, ip, r.UserAgent()); removed {
+				liveHub.Publish("presence", "在线设备离线", fmt.Sprintf("%s · %s", dev.DeviceName, dev.Province), "info")
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "offline"})
+			return
+		}
+		var geo analytics.GeoInfo
+		if deps.Analytics != nil {
+			geo = deps.Analytics.LookupGeo(ip)
+		}
+		dev, changed := presenceHub.Upsert(in, ip, r.UserAgent(), geo)
+		if changed {
+			loc := dev.Province
+			if dev.City != "" && dev.City != dev.Province {
+				loc = dev.Province + " · " + dev.City
+			}
+			liveHub.Publish("presence", "在线设备活跃", fmt.Sprintf("%s · %s · %s", dev.DeviceName, dev.CurrentView, loc), "info")
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "online", "deviceId": dev.DeviceID})
+	})
 
 	// Rich privacy-respecting visitor usage & dwell beacon (web/mobile)
 	mux.HandleFunc("POST /api/v1/public/ping", func(w http.ResponseWriter, r *http.Request) {
@@ -230,9 +280,13 @@ func NewHandler(deps Deps) http.Handler {
 	if deps.Signaling != nil {
 		mux.HandleFunc("GET /api/v1/ws/signal", func(w http.ResponseWriter, r *http.Request) {
 			if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-				devType := r.URL.Query().Get("deviceType")
-				recordUsage(r, "signal_connect", devType, "", strings.TrimSpace(r.URL.Query().Get("clientId")))
-				liveHub.Publish("signal", "局域网设备上线", fmt.Sprintf("终端类型 %s · %s", devType, extractClientIP(r, deps.Config.TrustProxy)), "info")
+				q := r.URL.Query()
+				devType := q.Get("deviceType")
+				visitorSeed := strings.TrimSpace(q.Get("visitorId"))
+				if visitorSeed == "" {
+					visitorSeed = strings.TrimSpace(q.Get("clientId"))
+				}
+				recordUsage(r, "signal_connect", devType, strings.TrimSpace(q.Get("appVersion")), visitorSeed)
 			}
 			deps.Signaling.ServeWS(w, r)
 		})
@@ -354,6 +408,7 @@ func NewHandler(deps Deps) http.Handler {
 						ActionDetail: "安卓端启动更新检测",
 					},
 				)
+				liveHub.Publish("visit", "安卓端启动检查更新", fmt.Sprintf("%s · %s", strings.TrimSpace(q.Get("model")), extractClientIP(r, deps.Config.TrustProxy)), "info")
 			}
 			matched, err := deps.Releases.CheckUpdate(r.Context(), release.CheckQuery{
 				CurrentVersionCode: curVer,
@@ -412,6 +467,8 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			if isInitialDownloadRequest(r) {
 				deps.Resources.IncrementDownload(r.Context(), pack.PackKey)
+				recordUsage(r, "apk_download", "android", pack.Version, "")
+				liveHub.Publish("download", "下载离线资源包", fmt.Sprintf("%s (%s) · %s", pack.Name, pack.Version, extractClientIP(r, deps.Config.TrustProxy)), "success")
 			}
 			w.Header().Set("X-Checksum-SHA256", pack.SHA256)
 			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(pack.FilePath)))
@@ -479,7 +536,7 @@ func NewHandler(deps Deps) http.Handler {
 				writeError(w, http.StatusInternalServerError, "保存诊断日志失败")
 				return
 			}
-			recordUsage(r, "diagnostic_upload", "android", rep.AppVersion, "")
+			recordUsage(r, "diagnostic_upload", "android", rep.AppVersion, strings.TrimSpace(rep.DeviceHash))
 			liveHub.Publish("diagnostic", "收到客户端诊断上报", fmt.Sprintf("%s · %s (%s)", saved.Category, saved.ErrorType, rep.AppVersion), "warn")
 			writeJSON(w, http.StatusAccepted, map[string]any{
 				"status":           "accepted",
@@ -532,7 +589,9 @@ func NewHandler(deps Deps) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"username": strings.TrimSpace(body.Username)})
 	})
 
-	requireAdmin := deps.Auth.Middleware
+	requireAdmin := deps.Auth.MiddlewareWithIP(func(r *http.Request) string {
+		return extractClientIP(r, deps.Config.TrustProxy)
+	})
 
 	mux.Handle("POST /api/v1/admin/logout", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if cookie, err := r.Cookie(auth.SessionCookieName); err == nil {
@@ -564,8 +623,50 @@ func NewHandler(deps Deps) http.Handler {
 			writeError(w, http.StatusInternalServerError, "查询会话状态失败")
 			return
 		}
-		writeJSON(w, http.StatusOK, info)
+		curID := ""
+		if c, err := r.Cookie(auth.SessionCookieName); err == nil {
+			curID = auth.SessionID(c.Value)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"username":         info.Username,
+			"tokenVersion":     info.TokenVersion,
+			"activeCount":      info.ActiveCount,
+			"sessions":         info.Sessions,
+			"currentSessionId": curID,
+		})
 	})))
+
+	// Live online devices center (merges Android foreground presence, Web active visitors & WebSocket signaling peers)
+	mux.Handle("GET /api/v1/admin/devices/online", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var peers []signaling.LivePeerSnapshot
+		if deps.Signaling != nil {
+			peers = deps.Signaling.ListLivePeers()
+		}
+		var geoFn func(string) analytics.GeoInfo
+		if deps.Analytics != nil {
+			geoFn = deps.Analytics.LookupGeo
+		}
+		devices, summary := presenceHub.Snapshot(peers, geoFn)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"summary":    summary,
+			"devices":    devices,
+			"serverTime": time.Now().UTC().Format(time.RFC3339),
+		})
+	})))
+
+	if deps.Signaling != nil {
+		mux.Handle("DELETE /api/v1/admin/signaling/peers/{peerId}", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			peerID := strings.TrimSpace(r.PathValue("peerId"))
+			if peerID == "" || !deps.Signaling.DisconnectPeer(peerID) {
+				writeError(w, http.StatusNotFound, "该信令连接不存在或已离线")
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "signal.peer.disconnect", peerID, map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "强制断开信令设备", "节点 "+peerID, "warn")
+			writeJSON(w, http.StatusOK, map[string]string{"status": "disconnected"})
+		})))
+	}
 
 	mux.Handle("POST /api/v1/admin/sessions/revoke-others", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user := auth.AdminUserFromContext(r.Context())
@@ -684,6 +785,7 @@ func NewHandler(deps Deps) http.Handler {
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   86400,
 		})
+		liveHub.Publish("admin", "更新管理员登录凭据", finalUser, "warn")
 		writeJSON(w, http.StatusOK, map[string]any{"username": finalUser, "status": "updated"})
 	})))
 
@@ -730,9 +832,17 @@ func NewHandler(deps Deps) http.Handler {
 			fileSizeBytes(filepath.Join(dataDir, "liuxia.db-wal")) +
 			fileSizeBytes(filepath.Join(dataDir, "liuxia.db-shm"))
 
+		var geoFn func(string) analytics.GeoInfo
+		if deps.Analytics != nil {
+			geoFn = deps.Analytics.LookupGeo
+		}
+		onlineDevices, onlineSummary := presenceHub.Snapshot(livePeers, geoFn)
+
 		writeJSON(w, http.StatusOK, map[string]any{
 			"signaling":           sigStats,
 			"livePeers":           livePeers,
+			"onlineDevices":       onlineDevices,
+			"onlineSummary":       onlineSummary,
 			"relay":               relayStats,
 			"totalDownloads":      totalDownloads,
 			"crashCount":          crashCount,
@@ -1004,6 +1114,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "analytics.visit.delete", fmt.Sprintf("%d", id), map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "删除单条访客记录", fmt.Sprintf("记录 #%d", id), "info")
 			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 		})))
 
@@ -1037,6 +1148,7 @@ func NewHandler(deps Deps) http.Handler {
 				"clearGeoCache": opts.ClearGeoCache,
 				"deleted":       deleted,
 			}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "清理访客统计记录", fmt.Sprintf("清理 %d 条", deleted), "warn")
 			writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "deleted": deleted})
 		})))
 	}
@@ -1065,6 +1177,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "announcement.create", created.Title, created, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "发布全局公告", created.Title, "success")
 			writeJSON(w, http.StatusCreated, created)
 		})))
 
@@ -1090,6 +1203,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "announcement.update", updated.Title, updated, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "更新全局公告", updated.Title, "info")
 			writeJSON(w, http.StatusOK, updated)
 		})))
 
@@ -1109,6 +1223,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "announcement.delete", fmt.Sprintf("%d", id), map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "删除全局公告", fmt.Sprintf("公告 #%d", id), "info")
 			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 		})))
 	}
@@ -1161,6 +1276,7 @@ func NewHandler(deps Deps) http.Handler {
 		}
 		user := auth.AdminUserFromContext(r.Context())
 		_ = deps.Auth.RecordAudit(r.Context(), user, "relay.settings.update", "relay_settings", updated, extractClientIP(r, deps.Config.TrustProxy))
+		liveHub.Publish("admin", "调整跨网流控策略", "配置已实时生效", "info")
 		writeJSON(w, http.StatusOK, updated)
 	})))
 
@@ -1173,6 +1289,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "relay.session.disconnect", sid, map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("relay", "已强制断开中继会话", sid, "warn")
 			writeJSON(w, http.StatusOK, map[string]string{"status": "disconnected"})
 		})))
 	}
@@ -1240,6 +1357,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "release.create", created.VersionName+"-"+created.ABI, map[string]any{"versionCode": created.VersionCode, "sha256": created.SHA256}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "发布新版安装包", fmt.Sprintf("v%s (%s)", created.VersionName, created.ABI), "success")
 			writeJSON(w, http.StatusCreated, created)
 		})))
 
@@ -1265,6 +1383,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "release.update", fmt.Sprintf("%d", id), in, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "调整版本灰度策略", fmt.Sprintf("版本 #%d", id), "info")
 			writeJSON(w, http.StatusOK, updated)
 		})))
 
@@ -1284,6 +1403,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "release.delete", fmt.Sprintf("%d", id), map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "删除历史安装包", fmt.Sprintf("版本 #%d", id), "info")
 			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 		})))
 	}
@@ -1334,6 +1454,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "resource.upsert", pack.PackKey, map[string]any{"version": pack.Version, "sha256": pack.SHA256}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "更新离线资源包", pack.Name, "success")
 			writeJSON(w, http.StatusCreated, pack)
 		})))
 
@@ -1356,6 +1477,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "resource.toggle", pack.PackKey, body, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "切换资源包状态", pack.Name, "info")
 			writeJSON(w, http.StatusOK, pack)
 		})))
 
@@ -1371,6 +1493,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "resource.delete", key, map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "删除离线资源包", key, "info")
 			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 		})))
 	}
@@ -1399,6 +1522,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "cloudcfg.create", created.RuleName, created, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "新增机型云控规则", created.RuleName, "success")
 			writeJSON(w, http.StatusCreated, created)
 		})))
 
@@ -1424,6 +1548,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "cloudcfg.update", updated.RuleName, updated, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "更新机型云控规则", updated.RuleName, "info")
 			writeJSON(w, http.StatusOK, updated)
 		})))
 
@@ -1443,6 +1568,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "cloudcfg.delete", fmt.Sprintf("%d", id), map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "删除机型云控规则", fmt.Sprintf("规则 #%d", id), "info")
 			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 		})))
 	}
@@ -1541,6 +1667,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "crash.status.update", fmt.Sprintf("%d", id), body, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "更新异常工单状态", fmt.Sprintf("记录 #%d", id), "info")
 			writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 		})))
 
@@ -1561,6 +1688,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "crash.group.update", fp, map[string]any{"status": body.Status, "affected": affected}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "批量处置聚合问题组", fmt.Sprintf("共 %d 条记录", affected), "success")
 			writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "affected": affected})
 		})))
 
@@ -1580,6 +1708,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "crash.delete", fmt.Sprintf("%d", id), map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "删除客户端诊断记录", fmt.Sprintf("记录 #%d", id), "info")
 			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 		})))
 
@@ -1591,6 +1720,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "crash.prune", "resolved", map[string]any{"deleted": deleted}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "清理已解决诊断记录", fmt.Sprintf("清理 %d 条", deleted), "info")
 			writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
 		})))
 

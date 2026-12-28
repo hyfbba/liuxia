@@ -11,7 +11,7 @@ interface NavigatorWithExtras extends Navigator {
 
 const VISITOR_STORAGE_KEY = 'liuxia_visitor_uid_v1';
 
-function getOrCreateVisitorId(): string {
+export function getOrCreateVisitorId(): string {
   if (typeof window === 'undefined') return '';
   try {
     const existing = window.localStorage.getItem(VISITOR_STORAGE_KEY);
@@ -99,4 +99,29 @@ export function sendDwellBeacon(path: string, dwellSec: number): void {
     }
   }
   void api.pingVisit(payload);
+}
+
+export function sendPresenceHeartbeat(currentView: string, status: 'online' | 'offline' = 'online'): void {
+  if (typeof window === 'undefined') return;
+  const ctx = collectBrowserContext();
+  const payload = {
+    deviceId: ctx.visitorId || getOrCreateVisitorId(),
+    status,
+    clientType: ctx.clientType || 'desktop',
+    screenRes: ctx.screenRes,
+    hardwareSpec: ctx.hardwareSpec,
+    networkType: ctx.networkType,
+    currentView
+  };
+  if (status === 'offline' && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+    try {
+      const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+      if (navigator.sendBeacon('/api/v1/public/presence', blob)) {
+        return;
+      }
+    } catch {
+      // fall through to keepalive fetch
+    }
+  }
+  void api.sendPresence(payload);
 }

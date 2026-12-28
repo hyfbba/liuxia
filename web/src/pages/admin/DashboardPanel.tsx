@@ -7,7 +7,6 @@ import {
   type AnnouncementInfo,
   type AuditLogInfo,
   type DashboardData,
-  type LiveEventInfo,
   type RuntimeSampleInfo
 } from '../../api/client';
 import { formatBytes } from '../../protocol/filename';
@@ -20,8 +19,8 @@ import {
   IconGlobe,
   IconHeartPulse,
   IconLayers,
-  IconLock,
   IconPackage,
+  IconPhone,
   IconSheet,
   IconSliders,
   IconTerminal,
@@ -29,6 +28,7 @@ import {
   IconUsers
 } from '../../components/Icons';
 import type { AdminTab } from './AdminLayout';
+import { useAdminLive } from './AdminLiveContext';
 import { AnimatedNumber, DeltaTag, MiniSparkline, useAdminTheme } from './AdminWidgets';
 
 const AUDIT_SHORT: Record<string, string> = {
@@ -50,6 +50,7 @@ const AUDIT_SHORT: Record<string, string> = {
   'resource.delete': '删除离线资源包',
   'relay.settings.update': '更新跨网转发流控',
   'relay.session.disconnect': '强制断开中继会话',
+  'signal.peer.disconnect': '强制断开信令设备',
   'cloudcfg.create': '新增机型云控规则',
   'cloudcfg.update': '更新机型云控规则',
   'cloudcfg.delete': '删除机型云控规则',
@@ -61,9 +62,10 @@ const AUDIT_SHORT: Record<string, string> = {
 };
 
 const LIVE_KIND_LABEL: Record<string, string> = {
+  presence: '在线',
   visit: '访问',
   download: '下载',
-  signal: '设备',
+  signal: '互传',
   relay: '中继',
   diagnostic: '诊断',
   admin: '运维'
@@ -98,15 +100,13 @@ export function DashboardPanel({
   onOpenTransfer?: () => void;
 }) {
   const theme = useAdminTheme();
-  const [data, setData] = useState<DashboardData | null>(null);
+  const live = useAdminLive();
+  const [data, setData] = useState<DashboardData | null>(live.dashboard);
   const [analytics, setAnalytics] = useState<AnalyticsOverview | null>(null);
   const [announcements, setAnnouncements] = useState<AnnouncementInfo[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogInfo[]>([]);
   const [feedTab, setFeedTab] = useState<'live' | 'announcements' | 'audit'>('live');
-  const [liveEvents, setLiveEvents] = useState<LiveEventInfo[]>([]);
-  const [livePaused, setLivePaused] = useState(false);
   const [liveFilter, setLiveFilter] = useState<string>('all');
-  const [liveConnected, setLiveConnected] = useState(false);
   const [samples, setSamples] = useState<RuntimeSampleInfo[]>([]);
 
   const [relayEnabled, setRelayEnabled] = useState(true);
@@ -119,37 +119,41 @@ export function DashboardPanel({
   const [savedTip, setSavedTip] = useState('');
   const [error, setError] = useState('');
   const formInitializedRef = useRef(false);
-  const livePausedRef = useRef(false);
   const relaySwitchId = useId();
-
-  useEffect(() => {
-    livePausedRef.current = livePaused;
-  }, [livePaused]);
 
   const jump = (tab: AdminTab) => {
     onJumpTab?.(tab);
   };
 
+  const applyDashboardSnapshot = (d: DashboardData, syncForm = false) => {
+    setData(d);
+    setError('');
+    if (d.runtimeHistory && d.runtimeHistory.length > 0) {
+      setSamples(d.runtimeHistory.slice(-180));
+    }
+    if (syncForm || !formInitializedRef.current) {
+      formInitializedRef.current = true;
+      setRelayEnabled(d.relay.relayEnabled !== false);
+      setMaxSessions(d.relay.maxConcurrentSessions);
+      setMaxRateMB(Math.max(1, Math.round(d.relay.maxBytesPerSec / (1024 * 1024))));
+      setGlobalMaxRateMB(
+        Math.max(1, Math.round((d.relay.globalMaxBytesPerSec ?? 16 * 1024 * 1024) / (1024 * 1024)))
+      );
+      setIdleSec(d.relay.idleTimeoutSec);
+    }
+  };
+
+  // Sync automatically whenever shared AdminLiveProvider receives a fresh dashboard push
+  useEffect(() => {
+    if (live.dashboard) {
+      applyDashboardSnapshot(live.dashboard, false);
+    }
+  }, [live.dashboard]);
+
   const loadLive = (syncForm = false) => {
     api
       .adminDashboard()
-      .then((d) => {
-        setData(d);
-        setError('');
-        if (d.runtimeHistory && d.runtimeHistory.length > 0) {
-          setSamples(d.runtimeHistory.slice(-48));
-        }
-        if (syncForm || !formInitializedRef.current) {
-          formInitializedRef.current = true;
-          setRelayEnabled(d.relay.relayEnabled !== false);
-          setMaxSessions(d.relay.maxConcurrentSessions);
-          setMaxRateMB(Math.max(1, Math.round(d.relay.maxBytesPerSec / (1024 * 1024))));
-          setGlobalMaxRateMB(
-            Math.max(1, Math.round((d.relay.globalMaxBytesPerSec ?? 16 * 1024 * 1024) / (1024 * 1024)))
-          );
-          setIdleSec(d.relay.idleTimeoutSec);
-        }
-      })
+      .then((d) => applyDashboardSnapshot(d, syncForm))
       .catch((e) => setError(e instanceof Error ? e.message : '读取运行数据失败'));
   };
 
@@ -157,54 +161,21 @@ export function DashboardPanel({
     Promise.allSettled([
       api.adminAnalytics(14),
       api.adminListAnnouncements(),
-      api.adminListAuditLogs(),
-      api.adminRecentEvents()
-    ]).then(([anRes, annRes, logRes, evRes]) => {
+      api.adminListAuditLogs()
+    ]).then(([anRes, annRes, logRes]) => {
       if (anRes.status === 'fulfilled') setAnalytics(anRes.value);
       if (annRes.status === 'fulfilled') setAnnouncements(annRes.value.announcements || []);
-      if (logRes.status === 'fulfilled') setAuditLogs((logRes.value.logs || []).slice(0, 6));
-      if (evRes.status === 'fulfilled') setLiveEvents((evRes.value.events || []).slice().reverse());
+      if (logRes.status === 'fulfilled') setAuditLogs((logRes.value.logs || []).slice(0, 8));
     });
   };
 
   useEffect(() => {
-    loadLive(true);
     loadWorkbenchData();
-    const timer = window.setInterval(() => loadLive(false), 5000);
-    return () => window.clearInterval(timer);
-  }, []);
+  }, [live.ticks.analytics, live.ticks.announcements, live.ticks.crashes]);
 
-  // Pure in-memory SSE live server activity stream
-  useEffect(() => {
-    if (typeof EventSource === 'undefined') return;
-    const es = new EventSource('/api/v1/admin/events/stream', { withCredentials: true });
-    es.onopen = () => setLiveConnected(true);
-    es.onerror = () => setLiveConnected(false);
-    es.addEventListener('snapshot', (ev) => {
-      if (livePausedRef.current) return;
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data) as { events?: LiveEventInfo[] };
-        if (Array.isArray(parsed.events)) {
-          setLiveEvents(parsed.events.slice().reverse().slice(0, 80));
-        }
-      } catch {
-        // ignore malformed frame
-      }
-    });
-    es.addEventListener('activity', (ev) => {
-      if (livePausedRef.current) return;
-      try {
-        const item = JSON.parse((ev as MessageEvent).data) as LiveEventInfo;
-        setLiveEvents((prev) => [item, ...prev.filter((p) => p.id !== item.id)].slice(0, 80));
-      } catch {
-        // ignore malformed frame
-      }
-    });
-    return () => {
-      es.close();
-      setLiveConnected(false);
-    };
-  }, []);
+  const liveEvents = live.events;
+  const liveConnected = live.connected;
+  const livePaused = live.paused;
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -552,6 +523,7 @@ export function DashboardPanel({
   }, [liveEvents, liveFilter]);
 
   const shortcuts: Array<{ label: string; icon: typeof IconGlobe; onClick: () => void }> = [
+    { label: '在线设备', icon: IconPhone, onClick: () => jump('devices') },
     { label: '访客大屏', icon: IconGlobe, onClick: () => jump('analytics') },
     { label: '版本发布', icon: IconPackage, onClick: () => jump('releases') },
     { label: '公告通知', icon: IconBell, onClick: () => jump('announcements') },
@@ -559,7 +531,6 @@ export function DashboardPanel({
     { label: '按需资源', icon: IconLayers, onClick: () => jump('resources') },
     { label: '机型云控', icon: IconSliders, onClick: () => jump('cloud') },
     { label: '系统体检', icon: IconHeartPulse, onClick: () => jump('checkup') },
-    { label: '账号安全', icon: IconLock, onClick: () => jump('account') },
     { label: '网页互传', icon: IconTransfer, onClick: () => onOpenTransfer?.() }
   ];
 
@@ -655,20 +626,25 @@ export function DashboardPanel({
           </div>
         </article>
 
-        <article className="admin-kpi-card">
+        <article
+          className="admin-kpi-card"
+          style={{ cursor: 'pointer' }}
+          onClick={() => jump('devices')}
+        >
           <span className="admin-kpi-squircle" data-color={openDiag > 0 ? 'red' : undefined}>
-            <IconTransfer size={19} />
+            <IconPhone size={19} />
           </span>
           <div className="admin-kpi-body">
             <div className="admin-kpi-head">
-              <span>在线设备与待办</span>
+              <span>当前全端在线设备</span>
+              <span className="admin-live-dot" data-paused={live.onlineSummary.totalOnline === 0 ? 'true' : 'false'} />
             </div>
             <div className="admin-kpi-value">
-              <AnimatedNumber value={data?.signaling.onlinePeers ?? 0} suffix=" 台" />
+              <AnimatedNumber value={live.onlineSummary.totalOnline} suffix=" 台" />
             </div>
             <div className="admin-kpi-foot">
               <span className="admin-kpi-sub">
-                中继 {data?.relay.activeSessions ?? 0} 路 · 待处理工单{' '}
+                安卓 {live.onlineSummary.androidOnline} · 网页 {live.onlineSummary.desktopOnline + live.onlineSummary.mobileOnline} · 工单{' '}
                 <strong style={{ color: openDiag > 0 ? 'var(--adm-danger-fg)' : 'var(--adm-success-fg)' }}>{openDiag}</strong>
               </span>
             </div>
@@ -752,17 +728,22 @@ export function DashboardPanel({
             </section>
           </div>
 
-          {/* Online Peers & Relay Sessions */}
+          {/* Online Devices & Relay Sessions */}
           <section className="admin-card">
             <div className="admin-card-head">
               <div>
-                <h2 className="admin-card-title">在线信令设备与跨网中继</h2>
+                <h2 className="admin-card-title">实时在线设备与跨网中继</h2>
                 <p className="admin-card-sub">
-                  在线 {data?.livePeers?.length ?? 0} 台 · 活跃中继 {relaySessions.length} 路 · 实时转发{' '}
+                  全端在线 {live.onlineSummary.totalOnline} 台（安卓 {live.onlineSummary.androidOnline} · 网页 {live.onlineSummary.desktopOnline + live.onlineSummary.mobileOnline}）· 活跃中继 {relaySessions.length} 路 · 转发{' '}
                   {formatBytes(data?.relay.currentBytesPerSec ?? 0)}/秒
                 </p>
               </div>
-              <span className="admin-card-pill">累计中继 {formatBytes(data?.relay.totalForwardedBytes ?? 0)}</span>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <span className="admin-card-pill">累计中继 {formatBytes(data?.relay.totalForwardedBytes ?? 0)}</span>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => jump('devices')}>
+                  完整设备监控
+                </button>
+              </div>
             </div>
 
             {relaySessions.length > 0 && (
@@ -792,33 +773,49 @@ export function DashboardPanel({
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th scope="col">设备名称</th>
-                    <th scope="col">终端</th>
-                    <th scope="col">同网分组</th>
-                    <th scope="col">状态</th>
+                    <th scope="col">设备名称与当前模块</th>
+                    <th scope="col">终端与版本</th>
+                    <th scope="col">归属地区</th>
+                    <th scope="col">在线时长与状态</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {(data?.livePeers || []).map((peer) => (
-                    <tr key={peer.peerId}>
-                      <th>{peer.name}</th>
-                      <td data-label="终端">
-                        {peer.deviceType === 'android' ? '安卓端' : peer.deviceType === 'mobile' ? '手机网页' : '电脑网页'}
+                  {live.onlineDevices.slice(0, 6).map((dev) => (
+                    <tr key={`${dev.deviceId}_${dev.peerId || ''}`} style={{ cursor: 'pointer' }} onClick={() => jump('devices')}>
+                      <th>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span className="admin-live-dot" />
+                          <span>{dev.deviceName}</span>
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--adm-ink-3)', fontWeight: 400 }}>
+                          {dev.currentView || '活跃中'}
+                          {dev.batteryLevel >= 0 ? ` · 电量 ${dev.batteryLevel}%` : ''}
+                        </div>
+                      </th>
+                      <td data-label="终端与版本">
+                        <div>{dev.clientType === 'android' ? '安卓客户端' : dev.clientType === 'mobile' ? '手机网页' : '电脑网页'}</div>
+                        <div style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>
+                          {dev.appVersion ? `流匣 ${dev.appVersion}` : dev.osName || '网页终端'}
+                        </div>
                       </td>
-                      <td data-label="同网分组" className="mono" style={{ fontSize: 12 }}>
-                        分组-{peer.lanRoomTag}
+                      <td data-label="归属地区">
+                        <div style={{ fontSize: 12.5 }}>
+                          {dev.province}{dev.city && dev.city !== dev.province ? ` · ${dev.city}` : ''}
+                        </div>
+                        <div className="mono" style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>{dev.ip || '—'}</div>
                       </td>
-                      <td data-label="状态">
-                        <span className={`badge ${peer.paired ? 'badge-success' : ''}`}>
-                          {peer.paired ? '已配对' : '待配对'}
+                      <td data-label="在线时长与状态">
+                        <div className="tabular" style={{ fontSize: 12 }}>{formatUptime(dev.onlineSec)}</div>
+                        <span className={`badge ${dev.paired ? 'badge-success' : ''}`}>
+                          {dev.paired ? `已配对${dev.pairedWithName ? ` · ${dev.pairedWithName}` : ''}` : dev.signalOnline ? '互传待命' : '前台在线'}
                         </span>
                       </td>
                     </tr>
                   ))}
-                  {(data?.livePeers || []).length === 0 && (
+                  {live.onlineDevices.length === 0 && (
                     <tr>
                       <td colSpan={4} style={{ textAlign: 'center', color: 'var(--adm-ink-3)', padding: 18 }}>
-                        当前暂无在线信令设备（服务器转发流量消耗为 0）
+                        当前暂无在线终端（打开流匣手机端或访问官网后将实时出现在此处）
                       </td>
                     </tr>
                   )}
@@ -997,9 +994,12 @@ export function DashboardPanel({
                     {(
                       [
                         ['all', '全部'],
+                        ['presence', '在线'],
                         ['visit', '访问'],
                         ['download', '下载'],
-                        ['signal', '设备'],
+                        ['signal', '互传'],
+                        ['relay', '中继'],
+                        ['diagnostic', '诊断'],
                         ['admin', '运维']
                       ] as const
                     ).map(([k, label]) => (
@@ -1018,7 +1018,7 @@ export function DashboardPanel({
                     type="button"
                     className="btn btn-secondary btn-sm"
                     style={{ minBlockSize: 25, padding: '0 9px', fontSize: 11.5 }}
-                    onClick={() => setLivePaused((v) => !v)}
+                    onClick={live.togglePaused}
                   >
                     {livePaused ? '恢复滚动' : '暂停'}
                   </button>

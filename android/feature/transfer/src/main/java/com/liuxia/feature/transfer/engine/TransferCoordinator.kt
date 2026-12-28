@@ -281,10 +281,16 @@ class TransferCoordinator(
             return
         }
         val devName = resolveDeviceName()
+        val appVer = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+        }.getOrDefault("")
         signalClient.connect(
             origin = activeOrigin,
             deviceName = devName,
             clientId = endpointStore.getDeviceHash(),
+            appVersion = appVer,
+            model = android.os.Build.MODEL.orEmpty(),
+            sdk = android.os.Build.VERSION.SDK_INT,
             listener = object : SignalListener {
                 override fun onMessage(json: JSONObject) = handleSignalMessage(json)
                 override fun onClosed(reason: String) {

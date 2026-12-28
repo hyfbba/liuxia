@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   api,
   formatLocalTime,
@@ -11,6 +11,7 @@ import {
 import { FileDropInput } from '../../components/FileDropInput';
 import { IconSheet, IconTerminal } from '../../components/Icons';
 import { downloadXlsxWorkbook } from '../../protocol/excelExport';
+import { useAdminLive } from './AdminLiveContext';
 import { AdminSlideDrawer, AnimatedNumber } from './AdminWidgets';
 
 type DiagTab = 'groups' | 'list' | 'analyzer' | 'audit';
@@ -143,6 +144,8 @@ function sliceToMaxUtf8Bytes(input: string, maxBytes: number): string {
 }
 
 export function CrashesPanel() {
+  const live = useAdminLive();
+  const reqSeqRef = useRef(0);
   const [tab, setTab] = useState<DiagTab>('groups');
   const [crashes, setCrashes] = useState<CrashReportInfo[]>([]);
   const [groups, setGroups] = useState<IssueGroupInfo[]>([]);
@@ -178,7 +181,8 @@ export function CrashesPanel() {
   const [analyzing, setAnalyzing] = useState(false);
   const [liveAnalysis, setLiveAnalysis] = useState<ParsedLogAnalysis | null>(null);
 
-  const loadData = (qOverride?: string) => {
+  const loadData = (qOverride?: string, silent = false) => {
+    const seq = ++reqSeqRef.current;
     const q = qOverride !== undefined ? qOverride : searchQuery;
     api
       .adminListCrashes({
@@ -189,23 +193,46 @@ export function CrashesPanel() {
         limit: 100
       })
       .then((res) => {
-        setCrashes(res.crashes || []);
+        if (seq !== reqSeqRef.current) return;
+        const nextList = res.crashes || [];
+        setCrashes(nextList);
         setGroups(res.groups || []);
-        setSelectedIds([]);
+        if (!silent) {
+          setSelectedIds([]);
+        } else {
+          const valid = new Set(nextList.map((c) => c.id));
+          setSelectedIds((prev) => prev.filter((id) => valid.has(id)));
+        }
         if (res.summary) setSummary(res.summary);
         setSelectedCrash((prev) => {
           if (!prev) return null;
-          return (res.crashes || []).find((c) => c.id === prev.id) || null;
+          const fresh = nextList.find((c) => c.id === prev.id);
+          // Keep drawer open safely even if new records push an older item past page limit
+          return fresh || prev;
         });
       })
-      .catch((err) => setErrorTip(err instanceof Error ? err.message : '读取诊断日志失败'));
-    api.adminListAuditLogs().then((res) => setLogs(res.logs || [])).catch(() => {});
+      .catch((err) => {
+        if (seq === reqSeqRef.current && !silent) {
+          setErrorTip(err instanceof Error ? err.message : '读取诊断日志失败');
+        }
+      });
+    api
+      .adminListAuditLogs()
+      .then((res) => {
+        if (seq === reqSeqRef.current) setLogs(res.logs || []);
+      })
+      .catch(() => {});
   };
 
   useEffect(() => {
-    const t = window.setTimeout(() => loadData(searchQuery), 220);
+    const t = window.setTimeout(() => loadData(searchQuery, false), 220);
     return () => window.clearTimeout(t);
   }, [severityFilter, statusFilter, fpFilter, searchQuery]);
+
+  useEffect(() => {
+    if (live.ticks.crashes === 0) return;
+    loadData(searchQuery, true);
+  }, [live.ticks.crashes]);
 
   const openCrashDetail = (c: CrashReportInfo) => {
     setSelectedCrash(c);
@@ -858,7 +885,7 @@ export function CrashesPanel() {
                 type="search"
                 className="input"
                 style={{ inlineSize: 210 }}
-                placeholder="搜索账号、对象或 IP..."
+                placeholder="搜索账号、对象或来源地址..."
                 value={auditQuery}
                 onChange={(e) => setAuditQuery(e.target.value)}
               />
@@ -898,9 +925,18 @@ export function CrashesPanel() {
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                           <span>{humanizeAuditTarget(l.target)}</span>
                           {details.length > 0 && (
-                            <span style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              aria-expanded={expanded}
+                              style={{ minBlockSize: 24, padding: '0 7px', fontSize: 11.5, color: 'var(--adm-ink-2)' }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setExpandedAuditId(expanded ? null : l.id);
+                              }}
+                            >
                               {expanded ? '收起参数 ▲' : `查看 ${details.length} 项变更明细 ▼`}
-                            </span>
+                            </button>
                           )}
                         </div>
                         {expanded && details.length > 0 && (
@@ -1048,7 +1084,7 @@ export function CrashesPanel() {
                   id="crash-drawer-note"
                   rows={2}
                   className="textarea"
-                  placeholder="例如：已在 v1.3.3 修复并验证通过"
+                  placeholder="例如：已完成根因定位并下发版本修复"
                   value={editNote}
                   onChange={(e) => setEditNote(e.target.value)}
                 />

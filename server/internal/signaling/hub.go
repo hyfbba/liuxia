@@ -30,8 +30,14 @@ const (
 type peerConn struct {
 	id          string
 	clientID    string
+	visitorID   string
 	name        string
 	deviceType  string
+	clientIP    string
+	userAgent   string
+	appVersion  string
+	deviceModel string
+	osName      string
 	lanGroup    string
 	pairCode    string
 	pairExp     time.Time
@@ -42,12 +48,20 @@ type peerConn struct {
 }
 
 type LivePeerSnapshot struct {
-	PeerID       string `json:"peerId"`
-	Name         string `json:"name"`
-	DeviceType   string `json:"deviceType"`
-	LanRoomTag   string `json:"lanRoomTag"`
-	ConnectedSec int64  `json:"connectedSec"`
-	Paired       bool   `json:"paired"`
+	PeerID         string `json:"peerId"`
+	ClientID       string `json:"clientId,omitempty"`
+	VisitorID      string `json:"visitorId,omitempty"`
+	Name           string `json:"name"`
+	DeviceType     string `json:"deviceType"`
+	IP             string `json:"ip,omitempty"`
+	UserAgent      string `json:"userAgent,omitempty"`
+	AppVersion     string `json:"appVersion,omitempty"`
+	DeviceModel    string `json:"deviceModel,omitempty"`
+	OSName         string `json:"osName,omitempty"`
+	LanRoomTag     string `json:"lanRoomTag"`
+	ConnectedSec   int64  `json:"connectedSec"`
+	Paired         bool   `json:"paired"`
+	PairedWithName string `json:"pairedWithName,omitempty"`
 }
 
 func (p *peerConn) send(m Message) error {
@@ -73,9 +87,10 @@ type sessionRecord struct {
 }
 
 type Hub struct {
-	salt       []byte
-	trustProxy bool
-	upgrader   websocket.Upgrader
+	salt          []byte
+	trustProxy    bool
+	upgrader      websocket.Upgrader
+	onStateChange func(event, peerName, devType, ip string)
 
 	mu           sync.RWMutex
 	peers        map[string]*peerConn
@@ -83,6 +98,21 @@ type Hub struct {
 	pairCodes    map[string]string // 6-digit code -> peerId
 	pendingPairs map[string]time.Time
 	sessions     map[string]*sessionRecord
+}
+
+func (h *Hub) SetOnStateChange(fn func(event, peerName, devType, ip string)) {
+	h.mu.Lock()
+	h.onStateChange = fn
+	h.mu.Unlock()
+}
+
+func (h *Hub) emitStateChange(event, peerName, devType, ip string) {
+	h.mu.RLock()
+	fn := h.onStateChange
+	h.mu.RUnlock()
+	if fn != nil {
+		fn(event, peerName, devType, ip)
+	}
 }
 
 func NewHub(salt []byte, trustProxy bool) *Hub {
@@ -137,6 +167,27 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	if len(clientID) > 64 {
 		clientID = clientID[:64]
 	}
+	visitorID := strings.TrimSpace(r.URL.Query().Get("visitorId"))
+	if len(visitorID) > 64 {
+		visitorID = visitorID[:64]
+	}
+	appVersion := strings.TrimSpace(r.URL.Query().Get("appVersion"))
+	if len(appVersion) > 32 {
+		appVersion = appVersion[:32]
+	}
+	deviceModel := strings.TrimSpace(r.URL.Query().Get("model"))
+	if len(deviceModel) > 64 {
+		deviceModel = deviceModel[:64]
+	}
+	osName := strings.TrimSpace(r.URL.Query().Get("osName"))
+	if osName == "" {
+		if sdk := strings.TrimSpace(r.URL.Query().Get("sdk")); sdk != "" {
+			osName = "安卓系统（SDK " + sdk + "）"
+		}
+	}
+	if len(osName) > 48 {
+		osName = osName[:48]
+	}
 
 	clientIP := h.extractIP(r)
 	lanGroup := h.hashLAN(clientIP)
@@ -144,14 +195,21 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	peer := &peerConn{
 		id:          randomHex(8),
 		clientID:    clientID,
+		visitorID:   visitorID,
 		name:        name,
 		deviceType:  devType,
+		clientIP:    clientIP,
+		userAgent:   strings.TrimSpace(r.UserAgent()),
+		appVersion:  appVersion,
+		deviceModel: deviceModel,
+		osName:      osName,
 		lanGroup:    lanGroup,
 		connectedAt: time.Now(),
 		ws:          conn,
 	}
 
 	evicted := h.register(peer)
+	h.emitStateChange("online", peer.name, peer.deviceType, peer.clientIP)
 	staleGroups := make(map[string]struct{})
 	for _, old := range evicted {
 		if old.lanGroup != "" && old.lanGroup != lanGroup {
@@ -288,6 +346,7 @@ func (h *Hub) unregister(p *peerConn) {
 	}
 	h.mu.Unlock()
 	h.broadcastLANPeers(p.lanGroup)
+	h.emitStateChange("offline", p.name, p.deviceType, p.clientIP)
 }
 
 func (h *Hub) broadcastLANPeers(lanGroup string) {
@@ -431,6 +490,7 @@ func (h *Hub) handleMessage(sender *peerConn, msg Message) {
 			FromDeviceType: requester.deviceType,
 			Initiator:      false,
 		})
+		h.emitStateChange("paired", requester.name+" ⇄ "+sender.name, sender.deviceType, sender.clientIP)
 
 	case "SDP_OFFER", "SDP_ANSWER", "ICE_CANDIDATE", "RELAY_FALLBACK", "ECDH_PUBKEY":
 		target := h.resolveSessionPeer(msg.SessionID, sender.id, msg.TargetPeer)
@@ -531,15 +591,41 @@ func (h *Hub) Stats() SignalStats {
 	return stats
 }
 
+func (h *Hub) DisconnectPeer(peerID string) bool {
+	h.mu.RLock()
+	p := h.peers[peerID]
+	h.mu.RUnlock()
+	if p == nil {
+		return false
+	}
+	p.writeMu.Lock()
+	_ = p.ws.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(4003, "admin_disconnected"),
+		time.Now().Add(time.Second),
+	)
+	p.writeMu.Unlock()
+	_ = p.ws.Close()
+	return true
+}
+
 func (h *Hub) ListLivePeers() []LivePeerSnapshot {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	now := time.Now()
-	pairedSet := make(map[string]bool, len(h.sessions)*2)
+	pairedPartner := make(map[string]string, len(h.sessions)*2)
 	for _, s := range h.sessions {
 		if now.Before(s.expiresAt) {
-			pairedSet[s.peerA] = true
-			pairedSet[s.peerB] = true
+			nameA := ""
+			nameB := ""
+			if pa := h.peers[s.peerA]; pa != nil {
+				nameA = pa.name
+			}
+			if pb := h.peers[s.peerB]; pb != nil {
+				nameB = pb.name
+			}
+			pairedPartner[s.peerA] = nameB
+			pairedPartner[s.peerB] = nameA
 		}
 	}
 	out := make([]LivePeerSnapshot, 0, len(h.peers))
@@ -552,13 +638,22 @@ func (h *Hub) ListLivePeers() []LivePeerSnapshot {
 		if sec < 0 {
 			sec = 0
 		}
+		partnerName, isPaired := pairedPartner[p.id]
 		out = append(out, LivePeerSnapshot{
-			PeerID:       p.id,
-			Name:         p.name,
-			DeviceType:   p.deviceType,
-			LanRoomTag:   roomTag,
-			ConnectedSec: sec,
-			Paired:       pairedSet[p.id],
+			PeerID:         p.id,
+			ClientID:       p.clientID,
+			VisitorID:      p.visitorID,
+			Name:           p.name,
+			DeviceType:     p.deviceType,
+			IP:             p.clientIP,
+			UserAgent:      p.userAgent,
+			AppVersion:     p.appVersion,
+			DeviceModel:    p.deviceModel,
+			OSName:         p.osName,
+			LanRoomTag:     roomTag,
+			ConnectedSec:   sec,
+			Paired:         isPaired,
+			PairedWithName: partnerName,
 		})
 	}
 	return out

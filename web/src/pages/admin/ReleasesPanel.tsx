@@ -6,6 +6,7 @@ import { copyTextReliable } from '../../protocol/clipboard';
 import { FileDropInput } from '../../components/FileDropInput';
 import { IconCopy, IconPackage, IconQr, IconSheet } from '../../components/Icons';
 import { downloadXlsxWorkbook } from '../../protocol/excelExport';
+import { useAdminLive } from './AdminLiveContext';
 import { AnimatedNumber, useDialogLightDismiss } from './AdminWidgets';
 
 const STATUS_META: Record<string, { label: string; cls: string }> = {
@@ -79,7 +80,8 @@ export function ReleasesPanel() {
   const qrTitleId = useId();
   useDialogLightDismiss(qrDialogRef, Boolean(qrRelease), () => setQrRelease(null));
 
-  const load = () => {
+  const live = useAdminLive();
+  const load = (silent = false) => {
     api
       .adminListReleases()
       .then((res) => {
@@ -93,10 +95,19 @@ export function ReleasesPanel() {
           setVersionName(bumpPatchVersion(latest.versionName));
         }
       })
-      .catch((e) => setError(e instanceof Error ? e.message : '加载版本列表失败'));
+      .catch((e) => {
+        if (!silent) setError(e instanceof Error ? e.message : '加载版本列表失败');
+      });
   };
 
-  useEffect(load, []);
+  useEffect(() => {
+    load(false);
+  }, []);
+
+  useEffect(() => {
+    if (live.ticks.releases === 0) return;
+    load(true);
+  }, [live.ticks.releases]);
 
   useEffect(() => {
     return () => {
@@ -211,7 +222,9 @@ export function ReleasesPanel() {
         `已发布版本 ${created.versionName}（${ABI_LABELS[created.abi] || created.abi} / ${CHANNEL_LABELS[created.channel] || created.channel}），完整性校验值已自动入库`
       );
       setFile(null);
-      load();
+      setVersionCode(String((created.versionCode || Number(versionCode) || 100) + 1));
+      setVersionName(bumpPatchVersion(created.versionName));
+      load(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : '发布失败');
     } finally {
@@ -344,6 +357,9 @@ export function ReleasesPanel() {
         </div>
       </header>
 
+      {notice && <div className="notice-banner notice-banner-success">{notice}</div>}
+      {error && <div className="notice-banner notice-banner-danger">{error}</div>}
+
       <div className="admin-kpi-grid admin-kpi-grid-3">
         <article className="admin-kpi-card admin-kpi-card-plain">
           <div className="admin-kpi-head"><span>在线生效安装包</span></div>
@@ -463,9 +479,6 @@ export function ReleasesPanel() {
             </div>
           </div>
         </form>
-
-        {notice && <div className="notice-banner notice-banner-success">{notice}</div>}
-        {error && <div className="notice-banner notice-banner-danger">{error}</div>}
       </section>
 
       <section className="admin-card admin-card-flush">
@@ -638,7 +651,7 @@ export function ReleasesPanel() {
                 <div className="mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>
                   {buildDownloadAbsUrl(qrRelease)}
                 </div>
-                <div style={{ fontSize: 11.5, color: 'var(--adm-ink-3)', marginBlockStart: 4 }}>SHA-256 完整性校验码</div>
+                <div style={{ fontSize: 11.5, color: 'var(--adm-ink-3)', marginBlockStart: 4 }}>完整性校验码</div>
                 <div className="mono" style={{ fontSize: 11.5, wordBreak: 'break-all', color: 'var(--adm-ink-2)' }}>
                   {qrRelease.sha256}
                 </div>
@@ -656,7 +669,7 @@ export function ReleasesPanel() {
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
-                  onClick={() => void handleCopy(qrRelease.sha256, 'SHA-256 校验码')}
+                  onClick={() => void handleCopy(qrRelease.sha256, '完整性校验码')}
                 >
                   <IconCopy size={13} />
                   <span>复制校验码</span>
@@ -703,7 +716,7 @@ export function ReleasesPanel() {
               </p>
             </div>
             <div className="modal-body">
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12 }}>
                 <div className="field">
                   <label htmlFor="edit-rollout">灰度放量比例（0~100%）</label>
                   <input

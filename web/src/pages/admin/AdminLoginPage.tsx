@@ -61,6 +61,7 @@ export function AdminLoginPage({ onSuccess }: AdminLoginPageProps) {
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
+                aria-pressed={showPwd}
                 style={{ minBlockSize: 24, padding: '0 6px', fontSize: 12 }}
                 onClick={() => setShowPwd((v) => !v)}
               >
@@ -90,6 +91,8 @@ export function AdminLoginPage({ onSuccess }: AdminLoginPageProps) {
           style={{
             display: 'flex',
             alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
             gap: 8,
             paddingTop: 14,
             borderBlockStart: '1px solid rgba(17, 18, 21, 0.07)',
@@ -97,8 +100,13 @@ export function AdminLoginPage({ onSuccess }: AdminLoginPageProps) {
             color: 'var(--ink-tertiary)'
           }}
         >
-          <IconShield size={15} />
-          <span>管理会话全程加密保护，所有后台变更均自动写入操作审计日志</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <IconShield size={15} />
+            <span>管理会话全程加密保护并写入审计日志</span>
+          </span>
+          <a href="/" style={{ color: 'var(--ink-secondary)', textDecoration: 'underline', textUnderlineOffset: 3 }}>
+            返回流匣官网
+          </a>
         </div>
       </div>
     </main>

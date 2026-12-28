@@ -133,6 +133,7 @@ export function EChartCanvas({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const instanceRef = useRef<echarts.ECharts | null>(null);
   const clickHandlerRef = useRef(onChartClick);
+  const prevResetRef = useRef(resetTrigger);
   clickHandlerRef.current = onChartClick;
 
   useEffect(() => {
@@ -180,7 +181,14 @@ export function EChartCanvas({
   useEffect(() => {
     const chart = instanceRef.current;
     if (!chart) return;
-    chart.setOption(option, { notMerge: true });
+    const isExplicitReset = prevResetRef.current !== resetTrigger;
+    prevResetRef.current = resetTrigger;
+    if (isExplicitReset) {
+      chart.setOption(option, { notMerge: true });
+    } else {
+      // Smooth partial update preserves map zoom/pan, dataZoom slider, and active tooltips during live auto-refresh
+      chart.setOption(option, { notMerge: false, replaceMerge: ['series'], lazyUpdate: true });
+    }
   }, [option, resetTrigger]);
 
   return (

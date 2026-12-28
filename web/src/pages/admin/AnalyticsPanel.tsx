@@ -17,6 +17,7 @@ import {
   useAdminTheme,
   useDialogLightDismiss
 } from './AdminWidgets';
+import { useAdminLive } from './AdminLiveContext';
 
 const EVENT_LABELS: Record<string, string> = {
   web_visit: '官网与网页访问',
@@ -77,6 +78,7 @@ function formatGeoLocation(v: RecentVisitInfo): string {
 
 export function AnalyticsPanel() {
   const theme = useAdminTheme();
+  const live = useAdminLive();
   const [days, setDays] = useState<number>(14);
   const [data, setData] = useState<AnalyticsOverview | null>(null);
   const [loading, setLoading] = useState(true);
@@ -107,28 +109,51 @@ export function AnalyticsPanel() {
   const [dialogError, setDialogError] = useState('');
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const reqSeqRef = useRef(0);
   const dialogTitleId = useId();
   const clearGeoSwitchId = useId();
   const targetIpInputId = useId();
 
   useDialogLightDismiss(dialogRef, clearDialogOpen, () => setClearDialogOpen(false));
 
-  const load = (d = days, prov = selectedProvince) => {
-    setLoading(true);
-    setError('');
+  const load = (d = days, prov = selectedProvince, silent = false) => {
+    const seq = ++reqSeqRef.current;
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     api
       .adminAnalytics(d, prov)
       .then((res) => {
+        if (seq !== reqSeqRef.current) return;
         setData(res);
-        setSelectedIds([]);
+        setError('');
+        if (!silent) {
+          setSelectedIds([]);
+        } else {
+          // Preserve checked boxes on live auto-refresh; prune only deleted rows
+          const validIds = new Set((res.recentVisits || []).map((v) => v.id));
+          setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
+        }
       })
-      .catch((err) => setError(err instanceof Error ? err.message : '加载访客与地域数据失败'))
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (seq !== reqSeqRef.current) return;
+        if (!silent) setError(err instanceof Error ? err.message : '加载访客与地域数据失败');
+      })
+      .finally(() => {
+        if (seq === reqSeqRef.current && !silent) setLoading(false);
+      });
   };
 
   useEffect(() => {
-    load(days, selectedProvince);
+    load(days, selectedProvince, false);
   }, [days, selectedProvince]);
+
+  // Automatic silent real-time refresh whenever SSE / heartbeat signals new visit, download, or GeoIP update
+  useEffect(() => {
+    if (live.ticks.analytics === 0) return;
+    load(days, selectedProvince, true);
+  }, [live.ticks.analytics]);
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -162,7 +187,7 @@ export function AnalyticsPanel() {
     return () => {
       cancelled = true;
     };
-  }, [detailVisit]);
+  }, [detailVisit?.id, detailVisit?.visitorHash, detailVisit?.ip]);
 
   const distinctRecentIps = useMemo(() => {
     const seen = new Set<string>();
@@ -786,7 +811,6 @@ export function AnalyticsPanel() {
       geo: {
         map: 'china',
         roam: true,
-        zoom: 1,
         scaleLimit: { min: 0.85, max: 5 },
         aspectScale: 0.78,
         layoutCenter: ['53%', '52.5%'],
@@ -1839,7 +1863,7 @@ export function AnalyticsPanel() {
                           type="button"
                           className="btn btn-ghost btn-sm"
                           style={{ minBlockSize: 22, padding: '0 6px', fontSize: 11 }}
-                          title="按此 IP 筛选"
+                          title="按此来源地址筛选"
                           onClick={(e) => {
                             e.stopPropagation();
                             setSearchQuery(v.ip);
@@ -1934,7 +1958,7 @@ export function AnalyticsPanel() {
                 className="btn btn-secondary btn-sm"
                 onClick={() => void handleCopyIP(detailVisit.ip)}
               >
-                复制 IP
+                复制来源地址
               </button>
               <button
                 type="button"
@@ -1944,7 +1968,7 @@ export function AnalyticsPanel() {
                   setDetailVisit(null);
                 }}
               >
-                按此 IP 筛选列表
+                按此地址筛选列表
               </button>
               <button
                 type="button"
@@ -1955,7 +1979,7 @@ export function AnalyticsPanel() {
                   openClearDialog('ip', ipToClear);
                 }}
               >
-                清理该 IP 全部记录
+                清理该地址全部记录
               </button>
               <button type="button" className="btn btn-primary btn-sm" onClick={() => setDetailVisit(null)}>
                 关闭

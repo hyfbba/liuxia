@@ -121,6 +121,7 @@ export function EditorialFooter({ onNavigate, onTriggerDownload }: EditorialFoot
           {downloadQrSvg && (
             <div className="footer-qr-card">
               <div
+                role="img"
                 dangerouslySetInnerHTML={{ __html: downloadQrSvg }}
                 aria-label="手机扫码下载流匣安卓客户端"
               />

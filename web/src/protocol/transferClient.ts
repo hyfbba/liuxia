@@ -17,6 +17,7 @@ import {
   generateRelayKeyPair
 } from './relayCrypto';
 import { StreamingSha256 } from './sha256';
+import { getOrCreateVisitorId } from './telemetryBeacon';
 
 export type ChannelMode = 'idle' | 'connecting' | 'lan_webrtc' | 'lan_failed' | 'relay_encrypted';
 
@@ -297,9 +298,11 @@ export class TransferClient {
     this.ws = null;
 
     const wsOrigin = baseOrigin.replace(/^http/i, 'ws');
+    const visitorId = getOrCreateVisitorId();
+    const visitorPart = visitorId ? `&visitorId=${encodeURIComponent(visitorId)}` : '';
     const url = `${wsOrigin}/api/v1/ws/signal?name=${encodeURIComponent(
       this.deviceName
-    )}&deviceType=${encodeURIComponent(this.deviceType)}&clientId=${encodeURIComponent(this.clientId)}`;
+    )}&deviceType=${encodeURIComponent(this.deviceType)}&clientId=${encodeURIComponent(this.clientId)}${visitorPart}`;
 
     const ws = new WebSocket(url);
     this.ws = ws;
@@ -757,11 +760,11 @@ export class TransferClient {
       const rType = String(rem?.candidateType || '');
       const rIp = String(rem?.address || rem?.ip || '');
       if (lType === 'srflx' || rType === 'srflx') {
-        this.icePathSummary = '路由器回环 srflx（建议用千兆原生直连提速）';
+        this.icePathSummary = '路由器回环通道（建议用千兆原生直连提速）';
       } else if (lType === 'host' && rType === 'host') {
-        this.icePathSummary = rIp ? `物理局域网 ${rIp}` : '物理局域网 host';
+        this.icePathSummary = rIp ? `物理局域网 ${rIp}` : '物理局域网直连';
       } else if (lType || rType) {
-        this.icePathSummary = `${lType || 'p2p'} ↔ ${rType || 'p2p'}`;
+        this.icePathSummary = '点对点局域网通道';
       }
       if (this.channelMode === 'lan_webrtc') {
         this.emitSessionState(true);

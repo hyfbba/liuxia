@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, formatLocalTime, type AnnouncementInfo } from '../../api/client';
 import { IconBell } from '../../components/Icons';
+import { useAdminLive } from './AdminLiveContext';
 
 const LEVEL_META = {
   info: { label: '常规通知', cls: 'badge-accent', bg: '#f3f2ee', border: '#d4d1c7', fg: '#18181b' },
@@ -23,8 +24,8 @@ const QUICK_TEMPLATES: Array<{
   {
     name: '传输提速提示',
     level: 'warning',
-    title: '同网极速互传建议连接 5GHz Wi-Fi 频段',
-    content: '电脑与手机处于同一局域网时文件点对点直传，不经过服务器、零流量消耗；关闭路由 AP 隔离即可跑满千兆内网速率。'
+    title: '同网极速互传建议连接 5 千兆高速无线频段',
+    content: '电脑与手机处于同一局域网时文件点对点直传，不经过服务器、零流量消耗；关闭路由器客户端隔离即可跑满千兆内网速率。'
   },
   {
     name: '系统维护公告',
@@ -35,6 +36,7 @@ const QUICK_TEMPLATES: Array<{
 ];
 
 export function AnnouncementsPanel() {
+  const live = useAdminLive();
   const [list, setList] = useState<AnnouncementInfo[]>([]);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [title, setTitle] = useState('');
@@ -48,16 +50,23 @@ export function AnnouncementsPanel() {
   const [error, setError] = useState('');
   const formCardRef = useRef<HTMLElement | null>(null);
 
-  const load = () => {
+  const load = (silent = false) => {
     api
       .adminListAnnouncements()
       .then((res) => setList(res.announcements || []))
-      .catch((e) => setError(e instanceof Error ? e.message : '读取公告失败'));
+      .catch((e) => {
+        if (!silent) setError(e instanceof Error ? e.message : '读取公告失败');
+      });
   };
 
   useEffect(() => {
-    load();
+    load(false);
   }, []);
+
+  useEffect(() => {
+    if (live.ticks.announcements === 0) return;
+    load(true);
+  }, [live.ticks.announcements]);
 
   const resetForm = () => {
     setEditingId(null);
@@ -183,6 +192,9 @@ export function AnnouncementsPanel() {
         </div>
       </header>
 
+      {tip && <div className="notice-banner notice-banner-success">{tip}</div>}
+      {error && <div className="notice-banner notice-banner-danger">{error}</div>}
+
       {/* Form + Dual-End Live Preview Split */}
       <div className="admin-workbench-grid">
         <section ref={formCardRef} className="admin-card">
@@ -270,8 +282,6 @@ export function AnnouncementsPanel() {
                 </button>
               )}
             </div>
-            {tip && <div className="notice-banner notice-banner-success">{tip}</div>}
-            {error && <div className="notice-banner notice-banner-danger">{error}</div>}
           </form>
         </section>
 
@@ -319,7 +329,7 @@ export function AnnouncementsPanel() {
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                   <span className={`badge ${previewMeta.cls}`}>{previewMeta.label}</span>
                   <span style={{ fontSize: 11, color: 'var(--adm-ink-3)' }}>
-                    {targetVersion.trim() ? `定向 v${targetVersion.trim()}` : '全版本推送'}
+                    {targetVersion.trim() ? `定向版本 ${targetVersion.trim().replace(/^v/i, '')}` : '全版本推送'}
                   </span>
                 </div>
                 <strong style={{ fontSize: 14, color: 'var(--adm-ink)' }}>{previewTitle}</strong>

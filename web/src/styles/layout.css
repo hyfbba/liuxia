@@ -332,7 +332,8 @@
 .admin-shell[data-collapsed="true"] .admin-nav-label,
 .admin-shell[data-collapsed="true"] .admin-nav-badge,
 .admin-shell[data-collapsed="true"] .admin-brand-text,
-.admin-shell[data-collapsed="true"] .admin-sidebar-foot-text {
+.admin-shell[data-collapsed="true"] .admin-sidebar-foot-text,
+.admin-shell[data-collapsed="true"] .admin-sidebar-zero-card {
   display: none;
 }
 
@@ -461,6 +462,71 @@
   align-items: center;
   gap: 7px;
   flex-shrink: 0;
+}
+
+.admin-live-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  background: var(--adm-surface-soft);
+  border: 1px solid var(--adm-border);
+  overflow: hidden;
+  min-block-size: 30px;
+}
+
+.admin-live-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 9px 0 10px;
+  min-block-size: 28px;
+  border: none;
+  background: transparent;
+  color: var(--adm-ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.admin-live-pill-btn:hover {
+  background: var(--adm-tile);
+  color: var(--adm-ink);
+}
+
+.admin-live-pill-sep {
+  opacity: 0.45;
+}
+
+.admin-live-pill-refresh {
+  display: inline-grid;
+  place-items: center;
+  inline-size: 28px;
+  block-size: 28px;
+  min-block-size: 28px;
+  border: none;
+  border-inline-start: 1px solid var(--adm-border);
+  background: transparent;
+  color: var(--adm-ink-2);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.admin-live-pill-refresh:hover {
+  background: var(--adm-tile);
+  color: var(--adm-ink);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .admin-spin {
+    animation: admin-spin-kf 700ms linear infinite;
+  }
+  @keyframes admin-spin-kf {
+    to {
+      transform: rotate(360deg);
+    }
+  }
 }
 
 .admin-search-trigger {
@@ -684,6 +750,13 @@
   }
   .admin-search-trigger {
     min-inline-size: 150px;
+  }
+}
+
+@media (max-width: 980px) {
+  .admin-live-pill-sep,
+  .admin-live-pill .tabular {
+    display: none;
   }
 }
 
@@ -1190,7 +1263,17 @@
   }
 
   .admin-sidebar-section,
-  .admin-sidebar-zero-card {
+  .admin-sidebar-zero-card,
+  .admin-sidebar-footer {
+    display: none;
+  }
+
+  .admin-topbar {
+    padding: 0 12px;
+    gap: 8px;
+  }
+
+  .admin-breadcrumb > span {
     display: none;
   }
 

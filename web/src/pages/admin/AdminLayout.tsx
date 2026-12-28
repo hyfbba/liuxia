@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { api, onAdminUnauthorized, type AnnouncementInfo } from '../../api/client';
+import { api, onAdminUnauthorized } from '../../api/client';
 import {
   IconActivity,
   IconBell,
@@ -12,6 +12,8 @@ import {
   IconMaximize,
   IconPackage,
   IconPalette,
+  IconPhone,
+  IconRefresh,
   IconSearch,
   IconShield,
   IconSidebarToggle,
@@ -21,7 +23,9 @@ import {
 } from '../../components/Icons';
 import type { RoutePath } from '../../components/Navbar';
 import { AdminLoginPage } from './AdminLoginPage';
+import { AdminLiveProvider, useAdminLive } from './AdminLiveContext';
 import { DashboardPanel } from './DashboardPanel';
+import { OnlineDevicesPanel } from './OnlineDevicesPanel';
 import { AnalyticsPanel } from './AnalyticsPanel';
 import { ReleasesPanel } from './ReleasesPanel';
 import { ResourcesPanel } from './ResourcesPanel';
@@ -42,6 +46,7 @@ import {
 
 export type AdminTab =
   | 'dashboard'
+  | 'devices'
   | 'analytics'
   | 'crashes'
   | 'announcements'
@@ -70,6 +75,15 @@ const TAB_ITEMS: TabMeta[] = [
     group: '观测与分析',
     keywords: '首页 概览 工作台 监控 趋势 中继 实时 事件',
     icon: IconActivity
+  },
+  {
+    id: 'devices',
+    label: '实时在线设备',
+    shortLabel: '在线设备',
+    desc: '毫秒级监控在线安卓客户端、网页终端硬件画像、电量与互传状态',
+    group: '观测与分析',
+    keywords: '在线 设备 手机 型号 电量 实时 监控 信令 配对',
+    icon: IconPhone
   },
   {
     id: 'analytics',
@@ -200,33 +214,9 @@ function loadPrefs(): AdminPreferences {
   }
 }
 
-interface SidebarStats {
-  onlinePeers: number;
-  openDiagnostics: number;
-  activeAnnouncements: number;
-  recentAnnouncements: AnnouncementInfo[];
-}
-
 export function AdminLayout({ onNavigate }: { onNavigate?: (path: RoutePath) => void }) {
-  const initialTab = useMemo(readTabFromUrl, []);
   const [adminUser, setAdminUser] = useState<string | null>(null);
   const [checking, setChecking] = useState(true);
-  const [activeTab, setActiveTab] = useState<AdminTab>(initialTab);
-  const [openTabs, setOpenTabs] = useState<AdminTab[]>(
-    initialTab === 'dashboard' ? ['dashboard'] : ['dashboard', initialTab]
-  );
-  const [collapsed, setCollapsed] = useState(false);
-  const [prefs, setPrefs] = useState<AdminPreferences>(loadPrefs);
-  const [cmdOpen, setCmdOpen] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [notifOpen, setNotifOpen] = useState(false);
-  const [stats, setStats] = useState<SidebarStats>({
-    onlinePeers: 0,
-    openDiagnostics: 0,
-    activeAnnouncements: 0,
-    recentAnnouncements: []
-  });
-  const notifRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const unsub = onAdminUnauthorized(() => {
@@ -240,46 +230,88 @@ export function AdminLayout({ onNavigate }: { onNavigate?: (path: RoutePath) => 
     return unsub;
   }, []);
 
+  if (checking) {
+    return (
+      <main className="admin-login-stage">
+        <div className="admin-card" style={{ padding: '24px 32px', textAlign: 'center' }}>
+          <p style={{ margin: 0, color: 'var(--ink-secondary)', fontSize: 14 }}>正在校验管理员登录状态...</p>
+        </div>
+      </main>
+    );
+  }
+
+  if (!adminUser) {
+    return <AdminLoginPage onSuccess={setAdminUser} />;
+  }
+
+  return (
+    <AdminLiveProvider enabled={true} onAuthExpired={() => setAdminUser(null)}>
+      <AdminShellInner
+        adminUser={adminUser}
+        onSetAdminUser={setAdminUser}
+        onNavigate={onNavigate}
+      />
+    </AdminLiveProvider>
+  );
+}
+
+function AdminShellInner({
+  adminUser,
+  onSetAdminUser,
+  onNavigate
+}: {
+  adminUser: string;
+  onSetAdminUser: (next: string | null) => void;
+  onNavigate?: (path: RoutePath) => void;
+}) {
+  const live = useAdminLive();
+  const initialTab = useMemo(readTabFromUrl, []);
+  const [activeTab, setActiveTab] = useState<AdminTab>(initialTab);
+  const [openTabs, setOpenTabs] = useState<AdminTab[]>(
+    initialTab === 'dashboard' ? ['dashboard'] : ['dashboard', initialTab]
+  );
+  const [collapsed, setCollapsed] = useState(false);
+  const [prefs, setPrefs] = useState<AdminPreferences>(loadPrefs);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [syncAgoLabel, setSyncAgoLabel] = useState('刚刚同步');
+  const notifRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
     writeTabToUrl(activeTab);
   }, [activeTab]);
 
+  // Live relative sync indicator ("刚刚同步" / "8 秒前")
   useEffect(() => {
-    if (!adminUser) return;
-    let disposed = false;
-    const pullStats = () => {
-      Promise.allSettled([api.adminDashboard(), api.adminListAnnouncements()]).then(([dashRes, annRes]) => {
-        if (disposed) return;
-        const d = dashRes.status === 'fulfilled' ? dashRes.value : null;
-        const anns = annRes.status === 'fulfilled' ? annRes.value.announcements || [] : [];
-        setStats({
-          onlinePeers: d?.signaling?.onlinePeers ?? 0,
-          openDiagnostics: d?.diagnostics?.openCount ?? d?.crashCount ?? 0,
-          activeAnnouncements: d?.activeAnnouncements ?? anns.filter((a) => a.enabled).length,
-          recentAnnouncements: anns.slice(0, 4)
-        });
-      });
+    const updateLabel = () => {
+      if (live.paused) {
+        setSyncAgoLabel('已暂停同步');
+        return;
+      }
+      const sec = Math.max(0, Math.floor((Date.now() - live.lastSyncAt) / 1000));
+      if (sec < 5) setSyncAgoLabel('刚刚同步');
+      else if (sec < 60) setSyncAgoLabel(`${sec} 秒前`);
+      else setSyncAgoLabel(`${Math.floor(sec / 60)} 分钟前`);
     };
-    pullStats();
-    const timer = window.setInterval(pullStats, 25000);
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-    };
-  }, [adminUser]);
+    updateLabel();
+    const t = window.setInterval(updateLabel, 2000);
+    return () => window.clearInterval(t);
+  }, [live.lastSyncAt, live.paused]);
 
   // Global Ctrl+K / Cmd+K shortcut
   useEffect(() => {
-    if (!adminUser) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCmdOpen((v) => !v);
+      } else if (e.key === 'Escape' && notifOpen) {
+        setNotifOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [adminUser]);
+  }, [notifOpen]);
 
   // Close notification popover on outside click
   useEffect(() => {
@@ -344,7 +376,7 @@ export function AdminLayout({ onNavigate }: { onNavigate?: (path: RoutePath) => 
     try {
       await api.adminLogout();
     } finally {
-      setAdminUser(null);
+      onSetAdminUser(null);
     }
   };
 
@@ -363,6 +395,14 @@ export function AdminLayout({ onNavigate }: { onNavigate?: (path: RoutePath) => 
         keywords: item.keywords,
         onSelect: () => openTab(item.id)
       })),
+      {
+        id: 'act:refresh',
+        title: '立即同步全部实时数据',
+        desc: '手动触发全控制台数据刷新与在线设备核验',
+        group: '快捷操作',
+        keywords: '刷新 同步 实时 更新',
+        onSelect: () => live.refreshNow()
+      },
       {
         id: 'act:appearance',
         title: '切换高定配色与界面布局',
@@ -388,35 +428,24 @@ export function AdminLayout({ onNavigate }: { onNavigate?: (path: RoutePath) => 
         onSelect: () => goPublic('/')
       }
     ];
-  }, []);
-
-  if (checking) {
-    return (
-      <main className="admin-login-stage">
-        <div className="admin-card" style={{ padding: '24px 32px', textAlign: 'center' }}>
-          <p style={{ margin: 0, color: 'var(--ink-secondary)', fontSize: 14 }}>正在校验管理员登录状态...</p>
-        </div>
-      </main>
-    );
-  }
-
-  if (!adminUser) {
-    return <AdminLoginPage onSuccess={setAdminUser} />;
-  }
+  }, [live.refreshNow]);
 
   const avatarGlyph = (adminUser.trim().slice(0, 1) || '管').toUpperCase();
-  // Only show actionable alert badge when there are open diagnostics (never fake alarm for 0 issues)
-  const alertCount = stats.openDiagnostics;
+  const totalOnline = live.onlineSummary.totalOnline;
+  const openDiagnostics = live.dashboard?.diagnostics?.openCount ?? live.dashboard?.crashCount ?? 0;
+  const activeAnnouncements =
+    live.dashboard?.activeAnnouncements ?? live.recentAnnouncements.filter((a) => a.enabled).length;
+  const alertCount = openDiagnostics;
 
   const renderBadge = (id: AdminTab) => {
-    if (id === 'dashboard' && stats.onlinePeers > 0) {
-      return <span className="admin-nav-badge admin-nav-badge-live">{stats.onlinePeers}</span>;
+    if (id === 'devices' && totalOnline > 0) {
+      return <span className="admin-nav-badge admin-nav-badge-live">{totalOnline}</span>;
     }
-    if (id === 'crashes' && stats.openDiagnostics > 0) {
-      return <span className="admin-nav-badge admin-nav-badge-danger">{stats.openDiagnostics}</span>;
+    if (id === 'crashes' && openDiagnostics > 0) {
+      return <span className="admin-nav-badge admin-nav-badge-danger">{openDiagnostics}</span>;
     }
-    if (id === 'announcements' && stats.activeAnnouncements > 0) {
-      return <span className="admin-nav-badge">{stats.activeAnnouncements}</span>;
+    if (id === 'announcements' && activeAnnouncements > 0) {
+      return <span className="admin-nav-badge">{activeAnnouncements}</span>;
     }
     return null;
   };
@@ -516,6 +545,32 @@ export function AdminLayout({ onNavigate }: { onNavigate?: (path: RoutePath) => 
             </div>
 
             <div className="admin-topbar-right">
+              <div className="admin-live-pill" role="status" aria-live="polite">
+                <button
+                  type="button"
+                  className="admin-live-pill-btn"
+                  title={live.paused ? '点击恢复全站数据实时自动同步' : '点击暂停实时自动同步'}
+                  onClick={live.togglePaused}
+                >
+                  <span
+                    className="admin-live-dot"
+                    data-paused={live.paused || !live.connected ? 'true' : 'false'}
+                  />
+                  <span>{live.paused ? '已暂停' : live.connected ? '实时推送' : '自动同步'}</span>
+                  <span className="admin-live-pill-sep" aria-hidden="true">·</span>
+                  <span className="tabular">{syncAgoLabel}</span>
+                </button>
+                <button
+                  type="button"
+                  className="admin-live-pill-refresh"
+                  aria-label="立即同步全部实时数据"
+                  title="立即同步全部实时数据"
+                  onClick={live.refreshNow}
+                >
+                  <IconRefresh size={13} className={live.syncing ? 'admin-spin' : undefined} />
+                </button>
+              </div>
+
               <button
                 type="button"
                 className="admin-search-trigger"
@@ -553,19 +608,29 @@ export function AdminLayout({ onNavigate }: { onNavigate?: (path: RoutePath) => 
                     </div>
 
                     <div className="admin-feed-list">
+                      <button type="button" className="admin-feed-row" onClick={() => openTab('devices')}>
+                        <div style={{ display: 'grid', gap: 2 }}>
+                          <span style={{ fontSize: 13, fontWeight: 600 }}>当前全端在线设备</span>
+                          <span style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>
+                            安卓端 {live.onlineSummary.androidOnline} 台 · 网页端 {live.onlineSummary.desktopOnline + live.onlineSummary.mobileOnline} 台
+                          </span>
+                        </div>
+                        <span className={`badge ${totalOnline > 0 ? 'badge-success' : ''}`}>{totalOnline}</span>
+                      </button>
+
                       <button type="button" className="admin-feed-row" onClick={() => openTab('crashes')}>
                         <div style={{ display: 'grid', gap: 2 }}>
                           <span style={{ fontSize: 13, fontWeight: 600 }}>待处理客户端诊断工单</span>
                           <span style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>
-                            {stats.openDiagnostics > 0 ? `当前有 ${stats.openDiagnostics} 条待排查` : '运行平稳，暂无待处理异常'}
+                            {openDiagnostics > 0 ? `当前有 ${openDiagnostics} 条待排查` : '运行平稳，暂无待处理异常'}
                           </span>
                         </div>
-                        <span className={`badge ${stats.openDiagnostics > 0 ? 'badge-danger' : 'badge-success'}`}>
-                          {stats.openDiagnostics}
+                        <span className={`badge ${openDiagnostics > 0 ? 'badge-danger' : 'badge-success'}`}>
+                          {openDiagnostics}
                         </span>
                       </button>
 
-                      {stats.recentAnnouncements.slice(0, 2).map((ann) => (
+                      {live.recentAnnouncements.slice(0, 4).map((ann) => (
                         <button
                           key={ann.id}
                           type="button"
@@ -643,7 +708,12 @@ export function AdminLayout({ onNavigate }: { onNavigate?: (path: RoutePath) => 
                   if (!meta) return null;
                   const active = tabId === activeTab;
                   return (
-                    <div key={tabId} className="admin-work-tab-wrap" data-active={active ? 'true' : 'false'}>
+                    <div
+                      key={tabId}
+                      role="presentation"
+                      className="admin-work-tab-wrap"
+                      data-active={active ? 'true' : 'false'}
+                    >
                       <button
                         type="button"
                         role="tab"
@@ -681,28 +751,38 @@ export function AdminLayout({ onNavigate }: { onNavigate?: (path: RoutePath) => 
           )}
 
           <main className="admin-main">
-            <div key={activeTab} className="admin-view-enter">
-              {activeTab === 'dashboard' && (
-                <DashboardPanel
-                  adminUser={adminUser}
-                  onJumpTab={openTab}
-                  onOpenTransfer={() => goPublic('/transfer')}
-                />
-              )}
-              {activeTab === 'analytics' && <AnalyticsPanel />}
-              {activeTab === 'crashes' && <CrashesPanel />}
-              {activeTab === 'announcements' && <AnnouncementsPanel />}
-              {activeTab === 'releases' && <ReleasesPanel />}
-              {activeTab === 'resources' && <ResourcesPanel />}
-              {activeTab === 'cloud' && <CloudConfigPanel />}
-              {activeTab === 'checkup' && <HealthCheckupPanel onJumpTab={openTab} />}
-              {activeTab === 'account' && (
-                <AccountSecurityPanel
-                  currentUsername={adminUser}
-                  onUsernameUpdated={(next) => setAdminUser(next)}
-                />
-              )}
-            </div>
+            {openTabs.map((tabId) => {
+              const isActive = tabId === activeTab;
+              return (
+                <div
+                  key={tabId}
+                  hidden={!isActive}
+                  className={isActive ? 'admin-view-enter' : undefined}
+                >
+                  {tabId === 'dashboard' && (
+                    <DashboardPanel
+                      adminUser={adminUser}
+                      onJumpTab={openTab}
+                      onOpenTransfer={() => goPublic('/transfer')}
+                    />
+                  )}
+                  {tabId === 'devices' && <OnlineDevicesPanel />}
+                  {tabId === 'analytics' && <AnalyticsPanel />}
+                  {tabId === 'crashes' && <CrashesPanel />}
+                  {tabId === 'announcements' && <AnnouncementsPanel />}
+                  {tabId === 'releases' && <ReleasesPanel />}
+                  {tabId === 'resources' && <ResourcesPanel />}
+                  {tabId === 'cloud' && <CloudConfigPanel />}
+                  {tabId === 'checkup' && <HealthCheckupPanel onJumpTab={openTab} />}
+                  {tabId === 'account' && (
+                    <AccountSecurityPanel
+                      currentUsername={adminUser}
+                      onUsernameUpdated={(next) => onSetAdminUser(next)}
+                    />
+                  )}
+                </div>
+              );
+            })}
           </main>
         </div>
 

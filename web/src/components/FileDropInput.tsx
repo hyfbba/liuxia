@@ -61,6 +61,7 @@ export function FileDropInput({
           type="file"
           accept={accept}
           className="visually-hidden"
+          onClick={(e) => e.stopPropagation()}
           onChange={(e) => onChange(e.target.files?.[0] || null)}
         />
 

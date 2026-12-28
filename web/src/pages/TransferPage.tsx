@@ -12,6 +12,7 @@ import {
 } from '../protocol/transferClient';
 import { formatBytes } from '../protocol/filename';
 import { copyTextReliable } from '../protocol/clipboard';
+import { sendVisitBeacon } from '../protocol/telemetryBeacon';
 import { ConfirmSaveModal } from '../components/ConfirmSaveModal';
 import { ImageCompressModal } from '../components/ImageCompressModal';
 import { VaultDrawer } from '../components/VaultDrawer';
@@ -415,7 +416,7 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
       : '浏览器默认下载目录';
 
   return (
-    <main className="band" style={{ paddingBlock: '36px 80px' }}>
+    <main id="main-content" tabIndex={-1} className="band" style={{ paddingBlock: '36px 80px' }}>
       <div className="container">
         <div
           className="hero-enter"
@@ -438,15 +439,36 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
           </div>
 
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setWatermarkOpen(true)}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => {
+                setWatermarkOpen(true);
+                sendVisitBeacon('/transfer', 'tool_use', '使用证件加水印工具');
+              }}
+            >
               <IconShield size={15} />
               <span>证件加水印 / 存本地</span>
             </button>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setCompressOpen(true)}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => {
+                setCompressOpen(true);
+                sendVisitBeacon('/transfer', 'tool_use', '使用图片隐私清理与压缩');
+              }}
+            >
               <IconShield size={15} />
               <span>图片去 EXIF / 压缩</span>
             </button>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setVaultOpen(true)}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => {
+                setVaultOpen(true);
+                sendVisitBeacon('/transfer', 'tool_use', '使用网页离线加密箱');
+              }}
+            >
               <IconLock size={15} />
               <span>离线加解密</span>
             </button>
@@ -574,6 +596,7 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
 
                 {qrSvg && (
                   <div
+                    role="img"
                     style={{
                       padding: 10,
                       borderRadius: 16,
@@ -891,6 +914,7 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
                   type="file"
                   multiple
                   className="visually-hidden"
+                  onClick={(e) => e.stopPropagation()}
                   onChange={(e) => void handleFilesSelected(e.target.files)}
                 />
                 <div style={{ display: 'grid', justifyItems: 'center', gap: 10 }}>
@@ -911,6 +935,7 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
                 <input
                   type="text"
                   name="liuxia_clipboard_draft"
+                  aria-label="发送链接、验证码或一段文字到对方设备"
                   autoComplete="off"
                   className="input"
                   placeholder="发送链接、验证码或一段文字到对方设备..."

@@ -68,7 +68,8 @@ class LiuxiaApplication : Application() {
                         rawStackTrace = bundle,
                         durationMs = 0L,
                         severity = "fatal",
-                        userNote = "应用上次异常退出后自动脱敏上报"
+                        userNote = "应用上次异常退出后自动脱敏上报",
+                        deviceHash = endpointStore.getDeviceHash()
                     ).onSuccess {
                         CrashLogStore.clear(this@LiuxiaApplication)
                     }

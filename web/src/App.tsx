@@ -5,7 +5,7 @@ import { Navbar, type RoutePath } from './components/Navbar';
 import { EditorialFooter } from './components/EditorialFooter';
 import { WeChatGuideOverlay } from './components/WeChatGuideOverlay';
 import { detectCurrentInAppBrowser } from './protocol/ua';
-import { sendDwellBeacon, sendVisitBeacon } from './protocol/telemetryBeacon';
+import { sendDwellBeacon, sendPresenceHeartbeat, sendVisitBeacon } from './protocol/telemetryBeacon';
 import { HomePage } from './pages/HomePage';
 import { TransferPage } from './pages/TransferPage';
 
@@ -25,7 +25,14 @@ export function App() {
   const [navTick, setNavTick] = useState(0);
   const [latestRelease, setLatestRelease] = useState<ReleaseInfo | null>(null);
   const [announcements, setAnnouncements] = useState<AnnouncementInfo[]>([]);
-  const [dismissedAnnIds, setDismissedAnnIds] = useState<number[]>([]);
+  const [dismissedAnnIds, setDismissedAnnIds] = useState<number[]>(() => {
+    try {
+      const raw = window.sessionStorage.getItem('liuxia_dismissed_anns_v1');
+      return raw ? (JSON.parse(raw) as number[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [releaseChecked, setReleaseChecked] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
   const [wechatGuideUrl, setWechatGuideUrl] = useState<string | null>(null);
@@ -58,30 +65,50 @@ export function App() {
       .catch(() => setAnnouncements([]));
   }, []);
 
-  // Rich visitor beacon on page enter + genuine dwell time beacon on leave/hide
+  // Rich visitor beacon on page enter + foreground online presence heartbeat + deduplicated dwell beacon
   useEffect(() => {
     if (route === '/admin') return;
+    const viewLabel = route === '/transfer' ? '网页互传工作台' : '官网首页';
     routeEnteredAtRef.current = Date.now();
     sendVisitBeacon(
       route,
       route === '/transfer' ? 'transfer_enter' : 'web_visit',
       route === '/transfer' ? '进入网页互传工作台' : '访问流匣官网首页'
     );
+    sendPresenceHeartbeat(viewLabel, 'online');
+
+    const hbTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        sendPresenceHeartbeat(viewLabel, 'online');
+      }
+    }, 25000);
 
     const flushDwell = () => {
       const elapsedSec = Math.round((Date.now() - routeEnteredAtRef.current) / 1000);
       if (elapsedSec >= 2) {
+        routeEnteredAtRef.current = Date.now();
         sendDwellBeacon(route, elapsedSec);
       }
     };
     const onVisChange = () => {
-      if (document.visibilityState === 'hidden') flushDwell();
+      if (document.visibilityState === 'hidden') {
+        flushDwell();
+        sendPresenceHeartbeat(viewLabel, 'offline');
+      } else {
+        routeEnteredAtRef.current = Date.now();
+        sendPresenceHeartbeat(viewLabel, 'online');
+      }
     };
-    window.addEventListener('pagehide', flushDwell);
+    const onPageHide = () => {
+      flushDwell();
+      sendPresenceHeartbeat(viewLabel, 'offline');
+    };
+    window.addEventListener('pagehide', onPageHide);
     document.addEventListener('visibilitychange', onVisChange);
     return () => {
+      window.clearInterval(hbTimer);
       flushDwell();
-      window.removeEventListener('pagehide', flushDwell);
+      window.removeEventListener('pagehide', onPageHide);
       document.removeEventListener('visibilitychange', onVisChange);
     };
   }, [route]);
@@ -150,13 +177,30 @@ export function App() {
   };
 
   const triggerDownload = (url = '/dl/latest?abi=arm64-v8a') => {
-    if (!releaseChecked && url.startsWith('/dl/latest')) {
-      setDownloadNotice('正在检测最新官方正式版，请稍候 1 秒后再次点击下载。');
-      return;
-    }
     if (url.startsWith('/dl/latest')) {
       const targetAbi = new URLSearchParams(url.split('?')[1] || '').get('abi') || 'arm64-v8a';
-      if (targetAbi === 'arm64-v8a' && releaseChecked && !latestRelease) {
+      if (!releaseChecked) {
+        void api
+          .getLatestRelease(targetAbi)
+          .then((rel) => {
+            if (targetAbi === 'arm64-v8a') setLatestRelease(rel);
+            setReleaseChecked(true);
+            setDownloadNotice(null);
+            sendVisitBeacon(route, 'download_click', targetAbi === 'arm64-v8a' ? '下载 64 位主流安装包' : '下载 32 位兼容安装包');
+            const absUrl = `${window.location.origin}${url}`;
+            if (inAppKind !== 'none') {
+              setWechatGuideUrl(absUrl);
+              return;
+            }
+            window.location.href = url;
+          })
+          .catch(() => {
+            setReleaseChecked(true);
+            setDownloadNotice('暂未发布该架构安装包，请稍候重试或先使用「打开网页互传」。');
+          });
+        return;
+      }
+      if (targetAbi === 'arm64-v8a' && !latestRelease) {
         setDownloadNotice('首版安卓安装包正在发布上架中，请稍候刷新重试，或先点击「打开网页互传」体验。');
         return;
       }
@@ -240,7 +284,17 @@ export function App() {
               type="button"
               className="btn btn-ghost btn-sm"
               style={{ minBlockSize: 28, padding: '2px 10px' }}
-              onClick={() => setDismissedAnnIds((prev) => [...prev, visibleAnn.id])}
+              onClick={() =>
+                setDismissedAnnIds((prev) => {
+                  const next = prev.includes(visibleAnn.id) ? prev : [...prev, visibleAnn.id];
+                  try {
+                    window.sessionStorage.setItem('liuxia_dismissed_anns_v1', JSON.stringify(next));
+                  } catch {
+                    // ignore
+                  }
+                  return next;
+                })
+              }
             >
               收起
             </button>

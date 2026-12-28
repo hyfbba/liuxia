@@ -23,13 +23,24 @@ class SignalWsClient {
     @Volatile
     private var socket: WebSocket? = null
 
-    fun connect(origin: String, deviceName: String, clientId: String = "", listener: SignalListener) {
+    fun connect(
+        origin: String,
+        deviceName: String,
+        clientId: String = "",
+        appVersion: String = "",
+        model: String = "",
+        sdk: Int = 0,
+        listener: SignalListener
+    ) {
         disconnect()
         val myGen = generation.incrementAndGet()
         val req = runCatching {
             val wsOrigin = origin.replaceFirst(Regex("^http", RegexOption.IGNORE_CASE), "ws").trimEnd('/')
             val cidPart = if (clientId.isNotBlank()) "&clientId=${URLEncoder.encode(clientId, "UTF-8")}" else ""
-            val url = "$wsOrigin/api/v1/ws/signal?name=${URLEncoder.encode(deviceName, "UTF-8")}&deviceType=android$cidPart"
+            val verPart = if (appVersion.isNotBlank()) "&appVersion=${URLEncoder.encode(appVersion, "UTF-8")}" else ""
+            val modPart = if (model.isNotBlank()) "&model=${URLEncoder.encode(model, "UTF-8")}" else ""
+            val sdkPart = if (sdk > 0) "&sdk=$sdk" else ""
+            val url = "$wsOrigin/api/v1/ws/signal?name=${URLEncoder.encode(deviceName, "UTF-8")}&deviceType=android$cidPart$verPart$modPart$sdkPart"
             Request.Builder().url(url).build()
         }.getOrElse { err ->
             runCatching { listener.onFailure(err.message ?: "信令地址格式无效") }
