@@ -82,12 +82,16 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kyant.shapes.Capsule
+import com.kyant.shapes.RoundedCornerStyle
+import com.kyant.shapes.RoundedRectangle
 
 object LiuxiaCardDefaults {
-    val CardShape = RoundedCornerShape(22.dp)
-    val InnerTileShape = RoundedCornerShape(16.dp)
-    val InputShape = RoundedCornerShape(14.dp)
-    val PillShape = CircleShape
+    // Authentic Apple G2 curvature-continuous superellipse & capsule shapes (io.github.kyant0:shapes)
+    val CardShape = RoundedRectangle(22.dp, RoundedCornerStyle.Continuous)
+    val InnerTileShape = RoundedRectangle(16.dp, RoundedCornerStyle.Continuous)
+    val InputShape = RoundedRectangle(14.dp, RoundedCornerStyle.Continuous)
+    val PillShape = Capsule(RoundedCornerStyle.Continuous)
 }
 
 enum class LiuxiaHeroTone {

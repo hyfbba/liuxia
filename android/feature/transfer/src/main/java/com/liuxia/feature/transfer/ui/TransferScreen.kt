@@ -74,6 +74,8 @@ import androidx.core.content.FileProvider
 import com.liuxia.core.common.LocalMediaSaver
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.network.AnnouncementDto
+import com.liuxia.core.ui.LiuxiaAnnouncementBanner
+import com.liuxia.core.ui.LiuxiaAnnouncementItem
 import com.liuxia.core.ui.LiuxiaCardDefaults
 import com.liuxia.core.ui.LiuxiaColors
 import com.liuxia.core.ui.LiuxiaFeedbackBanner
@@ -97,6 +99,7 @@ fun TransferScreen(
     onOpenQrScanner: () -> Unit,
     contentPadding: PaddingValues,
     announcements: List<AnnouncementDto> = emptyList(),
+    onOpenAnnouncements: () -> Unit = {},
     isActiveTab: Boolean = true,
     modifier: Modifier = Modifier
 ) {
@@ -243,59 +246,22 @@ fun TransferScreen(
             )
         }
 
-        // Live Global Announcements pushed from Admin Console (auto-refreshed on resume & foreground)
+        // Redesigned Editorial Live Global Announcement Banner (sub-second WS synced; tap to open sheet)
         if (announcements.isNotEmpty()) {
             item {
-                val top = announcements.first()
-                val levelLabel = when (top.level.lowercase()) {
-                    "urgent" -> "紧急通知"
-                    "warning" -> "重要提醒"
-                    else -> "官方公告"
-                }
-                LiuxiaSectionCard(
-                    title = top.title.ifBlank { levelLabel },
-                    subtitle = top.content,
-                    leadingIcon = Icons.Rounded.Campaign,
-                    iconTint = when (top.level.lowercase()) {
-                        "urgent" -> MaterialTheme.colorScheme.error
-                        "warning" -> MaterialTheme.colorScheme.tertiary
-                        else -> MaterialTheme.colorScheme.primary
-                    },
-                    trailing = {
-                        LiuxiaStatusPill(
-                            text = if (announcements.size > 1) "$levelLabel · 共 ${announcements.size} 条" else levelLabel,
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                LiuxiaAnnouncementBanner(
+                    announcements = announcements.map { ann ->
+                        LiuxiaAnnouncementItem(
+                            id = ann.id,
+                            title = ann.title,
+                            content = ann.content,
+                            level = ann.level,
+                            targetVersion = ann.targetVersion,
+                            updatedAt = ann.updatedAt
                         )
-                    }
-                ) {
-                    if (announcements.size > 1) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            announcements.drop(1).take(3).forEach { extra ->
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainer
-                                ) {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                                    ) {
-                                        if (extra.title.isNotBlank()) {
-                                            Text(extra.title, style = MaterialTheme.typography.labelLarge)
-                                        }
-                                        Text(
-                                            extra.content,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                    },
+                    onClick = onOpenAnnouncements
+                )
             }
         }
 

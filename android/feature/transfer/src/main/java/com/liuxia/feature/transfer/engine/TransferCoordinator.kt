@@ -15,7 +15,11 @@ import com.liuxia.core.common.CacheGovernance
 import com.liuxia.core.common.CrashLogStore
 import com.liuxia.core.common.LocalMediaSaver
 import com.liuxia.core.common.SafeFileNames
+import com.liuxia.core.network.AnnouncementDto
+import com.liuxia.core.network.DevicePresencePayload
 import com.liuxia.core.network.EndpointStore
+import com.liuxia.core.network.RealtimePushParser
+import com.liuxia.core.network.RemoteDeviceCommand
 import com.liuxia.core.network.SignalListener
 import com.liuxia.core.network.SignalWsClient
 import com.liuxia.feature.transfer.picker.PickerCategory
@@ -36,8 +40,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -255,6 +262,58 @@ class TransferCoordinator(
     )
     val uiState: StateFlow<TransferUiState> = _uiState.asStateFlow()
 
+    // Sub-second live push channels driven directly by the open signaling WebSocket (zero polling lag!)
+    private val _liveAnnouncements = MutableStateFlow<List<AnnouncementDto>?>(null)
+    val liveAnnouncements: StateFlow<List<AnnouncementDto>?> = _liveAnnouncements.asStateFlow()
+
+    private val _releaseUpdateTick = MutableStateFlow(0L)
+    val releaseUpdateTick: StateFlow<Long> = _releaseUpdateTick.asStateFlow()
+
+    private val _wsConnectedTick = MutableStateFlow(0L)
+    val wsConnectedTick: StateFlow<Long> = _wsConnectedTick.asStateFlow()
+
+    private val _remoteCommands = MutableSharedFlow<RemoteDeviceCommand>(extraBufferCapacity = 16)
+    val remoteCommands: SharedFlow<RemoteDeviceCommand> = _remoteCommands.asSharedFlow()
+
+    private val appVersionName: String by lazy {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+        }.getOrDefault("")
+    }
+
+    fun sendPresenceOverWs(payload: DevicePresencePayload): Boolean {
+        if (!signalingConnected.get()) return false
+        return signalClient.send(RealtimePushParser.encodePresenceUpdateFrame(payload))
+    }
+
+    fun hasActiveBackgroundTransfer(): Boolean {
+        val hasOffline = _uiState.value.offlineLanUrl != null
+        val hasSend = activeSendJob?.isActive == true
+        val hasRecv = synchronized(rxWriteLock) { rxStreams.isNotEmpty() }
+        return hasOffline || hasSend || hasRecv
+    }
+
+    /**
+     * Immediately sends CLIENT_OFFLINE and closes the signaling WebSocket when the user exits/backgrounds
+     * the app without an active file transfer — guaranteeing sub-second offline status in Admin Console.
+     * Returns true if signaling was disconnected; false if kept alive for an active background transfer.
+     */
+    fun sendOfflineAndPauseSignaling(): Boolean {
+        foregroundActive.set(false)
+        autoReconnectJob?.cancel()
+        autoReconnectJob = null
+        if (hasActiveBackgroundTransfer()) {
+            return false
+        }
+        val devId = endpointStore.getDeviceHash()
+        runCatching {
+            signalClient.send(RealtimePushParser.encodeClientOfflineFrame(devId))
+        }
+        signalingConnected.set(false)
+        signalClient.disconnect()
+        return true
+    }
+
     init {
         scope.launch {
             val label = resolveSaveLocationLabel()
@@ -411,6 +470,7 @@ class TransferCoordinator(
             origin = activeOrigin,
             deviceName = devName,
             clientId = endpointStore.getDeviceHash(),
+            visitorId = endpointStore.getDeviceHash(),
             appVersion = appVer,
             model = android.os.Build.MODEL.orEmpty(),
             sdk = android.os.Build.VERSION.SDK_INT,
@@ -1036,6 +1096,10 @@ class TransferCoordinator(
         val hasRecv = synchronized(rxWriteLock) { rxStreams.isNotEmpty() }
         if (!hasOffline && !hasSend && !hasRecv) {
             TransferForegroundService.stop(context)
+            // If a background transfer just finished while app is not in foreground, release WS so Admin shows offline immediately
+            if (!foregroundActive.get() && signalingConnected.get()) {
+                sendOfflineAndPauseSignaling()
+            }
         } else if (hasOffline && !hasSend && !hasRecv) {
             TransferForegroundService.update(context, "流匣纯内网直连保活中（0 流量）", 0)
         }
@@ -1128,7 +1192,23 @@ class TransferCoordinator(
                 autoReconnectJob?.cancel()
                 autoReconnectJob = null
                 _uiState.update { it.copy(myPairCode = msg.optString("pairCode", "")) }
+                _wsConnectedTick.update { it + 1L }
                 welcomeSignal.complete(Unit)
+            }
+            "ANNOUNCEMENTS_SYNC" -> {
+                val parsed = RealtimePushParser.parseAnnouncementsPayload(
+                    payload = msg.optJSONObject("payload"),
+                    appVersion = appVersionName
+                )
+                _liveAnnouncements.value = parsed
+            }
+            "RELEASE_SYNC" -> {
+                _releaseUpdateTick.update { it + 1L }
+            }
+            "REMOTE_COMMAND" -> {
+                RealtimePushParser.parseRemoteCommand(msg.optJSONObject("payload"))?.let { cmd ->
+                    _remoteCommands.tryEmit(cmd)
+                }
             }
             "PAIR_REJECT" -> {
                 _uiState.update { it.copy(statusMessage = msg.optString("message", "对方拒绝了配对请求")) }

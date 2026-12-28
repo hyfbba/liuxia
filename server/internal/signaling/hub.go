@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"net"
@@ -23,8 +24,8 @@ const (
 	sessionTTL       = 2 * time.Hour
 	maxSignalSize    = 64 * 1024
 	pairReqMaxPerMin = 10
-	wsPongWait       = 35 * time.Second
-	wsPingPeriod     = 15 * time.Second
+	wsPongWait       = 15 * time.Second
+	wsPingPeriod     = 6 * time.Second
 )
 
 type peerConn struct {
@@ -87,10 +88,13 @@ type sessionRecord struct {
 }
 
 type Hub struct {
-	salt          []byte
-	trustProxy    bool
-	upgrader      websocket.Upgrader
-	onStateChange func(event, peerName, devType, ip string)
+	salt            []byte
+	trustProxy      bool
+	upgrader        websocket.Upgrader
+	onStateChange   func(event, peerName, devType, ip string)
+	onPeerLifecycle func(event string, peer LivePeerSnapshot)
+	onPresenceFrame func(peer LivePeerSnapshot, payload json.RawMessage, offline bool)
+	onWelcome       func(peer LivePeerSnapshot)
 
 	mu           sync.RWMutex
 	peers        map[string]*peerConn
@@ -106,6 +110,51 @@ func (h *Hub) SetOnStateChange(fn func(event, peerName, devType, ip string)) {
 	h.mu.Unlock()
 }
 
+func (h *Hub) SetOnPeerLifecycle(fn func(event string, peer LivePeerSnapshot)) {
+	h.mu.Lock()
+	h.onPeerLifecycle = fn
+	h.mu.Unlock()
+}
+
+func (h *Hub) SetOnPresenceFrame(fn func(peer LivePeerSnapshot, payload json.RawMessage, offline bool)) {
+	h.mu.Lock()
+	h.onPresenceFrame = fn
+	h.mu.Unlock()
+}
+
+func (h *Hub) SetOnWelcome(fn func(peer LivePeerSnapshot)) {
+	h.mu.Lock()
+	h.onWelcome = fn
+	h.mu.Unlock()
+}
+
+func (p *peerConn) snapshot(paired bool, pairedWith string) LivePeerSnapshot {
+	roomTag := p.lanGroup
+	if len(roomTag) > 8 {
+		roomTag = roomTag[:8]
+	}
+	sec := int64(time.Since(p.connectedAt).Seconds())
+	if sec < 0 {
+		sec = 0
+	}
+	return LivePeerSnapshot{
+		PeerID:         p.id,
+		ClientID:       p.clientID,
+		VisitorID:      p.visitorID,
+		Name:           p.name,
+		DeviceType:     p.deviceType,
+		IP:             p.clientIP,
+		UserAgent:      p.userAgent,
+		AppVersion:     p.appVersion,
+		DeviceModel:    p.deviceModel,
+		OSName:         p.osName,
+		LanRoomTag:     roomTag,
+		ConnectedSec:   sec,
+		Paired:         paired,
+		PairedWithName: pairedWith,
+	}
+}
+
 func (h *Hub) emitStateChange(event, peerName, devType, ip string) {
 	h.mu.RLock()
 	fn := h.onStateChange
@@ -113,6 +162,102 @@ func (h *Hub) emitStateChange(event, peerName, devType, ip string) {
 	if fn != nil {
 		fn(event, peerName, devType, ip)
 	}
+}
+
+func (h *Hub) emitPeerLifecycle(event string, snap LivePeerSnapshot) {
+	h.mu.RLock()
+	fn := h.onPeerLifecycle
+	h.mu.RUnlock()
+	if fn != nil {
+		fn(event, snap)
+	}
+}
+
+// BroadcastSystemEvent pushes a real-time system message (e.g. ANNOUNCEMENTS_SYNC, RELEASE_SYNC)
+// to every currently connected WebSocket client without holding Hub locks during network writes.
+func (h *Hub) BroadcastSystemEvent(msgType string, payload any) int {
+	if h == nil || msgType == "" {
+		return 0
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return 0
+	}
+	h.mu.RLock()
+	targets := make([]*peerConn, 0, len(h.peers))
+	for _, p := range h.peers {
+		targets = append(targets, p)
+	}
+	h.mu.RUnlock()
+
+	msg := Message{Type: msgType, Payload: raw}
+	delivered := 0
+	for _, p := range targets {
+		if err := p.send(msg); err == nil {
+			delivered++
+		}
+	}
+	return delivered
+}
+
+// SendSystemEventToPeer sends a real-time system message directly to one WebSocket peer ID.
+func (h *Hub) SendSystemEventToPeer(peerID, msgType string, payload any) bool {
+	if h == nil || peerID == "" || msgType == "" {
+		return false
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return false
+	}
+	p := h.getPeer(peerID)
+	if p == nil {
+		return false
+	}
+	return p.send(Message{Type: msgType, Payload: raw}) == nil
+}
+
+// SendSystemEventToDevice sends a real-time system message (e.g. REMOTE_COMMAND) to all live WS sockets
+// associated with deviceID (matching visitorID or clientID).
+func (h *Hub) SendSystemEventToDevice(deviceID, msgType string, payload any) bool {
+	if h == nil || deviceID == "" || msgType == "" {
+		return false
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return false
+	}
+	h.mu.RLock()
+	var targets []*peerConn
+	for _, p := range h.peers {
+		if p.visitorID == deviceID || p.clientID == deviceID {
+			targets = append(targets, p)
+		}
+	}
+	h.mu.RUnlock()
+
+	msg := Message{Type: msgType, Payload: raw}
+	sent := false
+	for _, p := range targets {
+		if err := p.send(msg); err == nil {
+			sent = true
+		}
+	}
+	return sent
+}
+
+// HasActiveDevice reports whether deviceID currently holds at least one open signaling WebSocket.
+func (h *Hub) HasActiveDevice(deviceID string) bool {
+	if h == nil || deviceID == "" {
+		return false
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, p := range h.peers {
+		if p.visitorID == deviceID || p.clientID == deviceID {
+			return true
+		}
+	}
+	return false
 }
 
 func NewHub(salt []byte, trustProxy bool) *Hub {
@@ -209,7 +354,9 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	evicted := h.register(peer)
+	peerSnap := peer.snapshot(false, "")
 	h.emitStateChange("online", peer.name, peer.deviceType, peer.clientIP)
+	h.emitPeerLifecycle("online", peerSnap)
 	staleGroups := make(map[string]struct{})
 	for _, old := range evicted {
 		if old.lanGroup != "" && old.lanGroup != lanGroup {
@@ -263,6 +410,12 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		PairCode:      peer.pairCode,
 		PairExpiresAt: peer.pairExp.UnixMilli(),
 	})
+	h.mu.RLock()
+	welcomeFn := h.onWelcome
+	h.mu.RUnlock()
+	if welcomeFn != nil {
+		go welcomeFn(peer.snapshot(false, ""))
+	}
 	h.broadcastLANPeers(lanGroup)
 
 	for {
@@ -347,6 +500,7 @@ func (h *Hub) unregister(p *peerConn) {
 	h.mu.Unlock()
 	h.broadcastLANPeers(p.lanGroup)
 	h.emitStateChange("offline", p.name, p.deviceType, p.clientIP)
+	h.emitPeerLifecycle("offline", p.snapshot(false, ""))
 }
 
 func (h *Hub) broadcastLANPeers(lanGroup string) {
@@ -498,6 +652,7 @@ func (h *Hub) handleMessage(sender *peerConn, msg Message) {
 			Initiator:      false,
 		})
 		h.emitStateChange("paired", requester.name+" ⇄ "+sender.name, sender.deviceType, sender.clientIP)
+		h.emitPeerLifecycle("paired", sender.snapshot(true, requester.name))
 
 	case "SDP_OFFER", "SDP_ANSWER", "ICE_CANDIDATE", "RELAY_FALLBACK", "ECDH_PUBKEY":
 		target := h.resolveSessionPeer(msg.SessionID, sender.id, msg.TargetPeer)
@@ -511,6 +666,14 @@ func (h *Hub) handleMessage(sender *peerConn, msg Message) {
 			FromPeerID: sender.id,
 			Payload:    msg.Payload,
 		})
+
+	case "PRESENCE_UPDATE", "CLIENT_OFFLINE":
+		h.mu.RLock()
+		presenceFn := h.onPresenceFrame
+		h.mu.RUnlock()
+		if presenceFn != nil {
+			presenceFn(sender.snapshot(false, ""), msg.Payload, msg.Type == "CLIENT_OFFLINE")
+		}
 
 	case "PING":
 		_ = sender.send(Message{Type: "PONG"})

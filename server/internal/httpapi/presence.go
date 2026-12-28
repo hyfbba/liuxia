@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	presenceDefaultTTL = 120 * time.Second
+	presenceDefaultTTL = 40 * time.Second
 	presenceMaxDevices = 2048
 	commandDefaultTTL  = 5 * time.Minute
 )
@@ -277,7 +277,11 @@ func (h *OnlinePresenceHub) Upsert(in PresenceInput, ip, userAgent string, geo a
 	changed := !exists
 	if exists {
 		firstSeen = prev.firstSeen
-		if prev.device.CurrentView != currentView || prev.device.DeviceName != deviceName {
+		if prev.device.CurrentView != currentView ||
+			prev.device.DeviceName != deviceName ||
+			(in.BatteryLevel != nil && prev.device.BatteryLevel != battery) ||
+			(in.BatteryLevel != nil && prev.device.IsCharging != in.IsCharging) ||
+			(strings.TrimSpace(in.NetworkType) != "" && prev.device.NetworkType != clipRunes(in.NetworkType, 24)) {
 			changed = true
 		}
 		if brand == "" {
@@ -371,6 +375,55 @@ func (h *OnlinePresenceHub) MarkOffline(rawID, ip, userAgent string) (OnlineDevi
 	}
 	delete(h.entries, devID)
 	return entry.device, true
+}
+
+// MarkOfflineByID removes a device directly by its device ID when its live WS or SSE connection drops.
+func (h *OnlinePresenceHub) MarkOfflineByID(rawID string) (OnlineDevice, bool) {
+	devID := clipRunes(rawID, 64)
+	if devID == "" {
+		return OnlineDevice{}, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry, ok := h.entries[devID]
+	if !ok {
+		return OnlineDevice{}, false
+	}
+	delete(h.entries, devID)
+	return entry.device, true
+}
+
+// TouchDevice refreshes lastSeen for a device with an active live WS/SSE connection.
+func (h *OnlinePresenceHub) TouchDevice(rawID string) {
+	devID := clipRunes(rawID, 64)
+	if devID == "" {
+		return
+	}
+	h.mu.Lock()
+	if entry, ok := h.entries[devID]; ok {
+		entry.lastSeen = time.Now().UTC()
+	}
+	h.mu.Unlock()
+}
+
+// PruneExpired removes stale HTTP-only entries whose TTL elapsed while refreshing any entry that still
+// holds an active WS/SSE stream, returning the list of removed devices so callers can notify Admin SSE.
+func (h *OnlinePresenceHub) PruneExpired(isLive func(deviceID string) bool) []OnlineDevice {
+	now := time.Now().UTC()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var expired []OnlineDevice
+	for id, entry := range h.entries {
+		if isLive != nil && isLive(id) {
+			entry.lastSeen = now
+			continue
+		}
+		if now.Sub(entry.lastSeen) > h.ttl {
+			expired = append(expired, entry.device)
+			delete(h.entries, id)
+		}
+	}
+	return expired
 }
 
 // Snapshot merges active foreground presence devices with live WebSocket signaling peers.

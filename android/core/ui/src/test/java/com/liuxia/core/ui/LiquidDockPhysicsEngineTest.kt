@@ -1,5 +1,8 @@
 package com.liuxia.core.ui
 
+import com.kyant.shapes.Capsule
+import com.kyant.shapes.RoundedCornerStyle
+import com.kyant.shapes.RoundedRectangle
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -99,5 +102,16 @@ class LiquidDockPhysicsEngineTest {
         assertEquals(3, landed)
         repeat(90) { engine.step(1f / 60f) }
         assertEquals(3f, engine.pos, 0.005f)
+    }
+
+    @Test
+    fun liquidGlassDockAndCardDefaultsUseAppleG2ContinuousCurvature() {
+        assertEquals(RoundedCornerStyle.Continuous, ContinuousLiquidCapsule.style)
+        val cardShape = LiuxiaCardDefaults.CardShape as RoundedRectangle
+        val innerShape = LiuxiaCardDefaults.InnerTileShape as RoundedRectangle
+        val pillShape = LiuxiaCardDefaults.PillShape as Capsule
+        assertEquals(RoundedCornerStyle.Continuous, cardShape.style)
+        assertEquals(RoundedCornerStyle.Continuous, innerShape.style)
+        assertEquals(RoundedCornerStyle.Continuous, pillShape.style)
     }
 }

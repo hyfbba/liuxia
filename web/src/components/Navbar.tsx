@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useScrolledHeader } from '../hooks/useScrollReveal';
-import { IconClose, IconDownload, IconMenu, IconTransfer } from './Icons';
+import { IconBell, IconClose, IconDownload, IconMenu, IconTransfer } from './Icons';
 
 export type RoutePath = '/' | '/transfer' | '/admin';
 
@@ -8,6 +8,9 @@ interface NavbarProps {
   currentPath: RoutePath;
   onNavigate: (path: RoutePath, hash?: string) => void;
   onDownload: () => void;
+  announcementCount?: number;
+  hasUrgentAnnouncement?: boolean;
+  onOpenAnnouncements?: () => void;
 }
 
 interface NavEntry {
@@ -25,7 +28,14 @@ const PUBLIC_NAV_ITEMS: NavEntry[] = [
   { key: 'transfer', label: '网页互传', path: '/transfer' }
 ];
 
-export function Navbar({ currentPath, onNavigate, onDownload }: NavbarProps) {
+export function Navbar({
+  currentPath,
+  onNavigate,
+  onDownload,
+  announcementCount = 0,
+  hasUrgentAnnouncement = false,
+  onOpenAnnouncements
+}: NavbarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const scrolled = useScrolledHeader(10);
 
@@ -78,6 +88,19 @@ export function Navbar({ currentPath, onNavigate, onDownload }: NavbarProps) {
         </nav>
 
         <div className="header-actions">
+          {announcementCount > 0 && onOpenAnnouncements && (
+            <button
+              type="button"
+              className={`nav-ann-btn ${hasUrgentAnnouncement ? 'nav-ann-btn-urgent' : ''}`}
+              onClick={onOpenAnnouncements}
+              aria-label={`查看 ${announcementCount} 条官方公告`}
+            >
+              <IconBell size={14} />
+              <span>公告</span>
+              <span className="nav-ann-count tabular">{announcementCount}</span>
+            </button>
+          )}
+
           {currentPath !== '/transfer' && (
             <button
               type="button"

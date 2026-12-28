@@ -82,8 +82,11 @@ import com.liuxia.core.network.ReleaseDto
 import com.liuxia.core.network.RemoteDeviceCommand
 import com.liuxia.core.ui.LiquidGlassBottomBar
 import com.liuxia.core.ui.LiquidNavTab
+import com.liuxia.core.ui.LiuxiaAnnouncementItem
+import com.liuxia.core.ui.LiuxiaAnnouncementSheetDialog
 import com.liuxia.core.ui.LiuxiaCardDefaults
 import com.liuxia.core.ui.LiuxiaColors
+import com.liuxia.core.ui.LiuxiaHaptics
 import com.liuxia.core.ui.LiuxiaPageHeader
 import com.liuxia.core.ui.LiuxiaPrimaryButton
 import com.liuxia.core.ui.LiuxiaSegmentedTabs
@@ -132,34 +135,78 @@ fun LiuxiaAppShell(
     onCustomAccentChanged: (Int) -> Unit = {}
 ) {
     val context = LocalContext.current
+    val view = androidx.compose.ui.platform.LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val backdrop = rememberLiuxiaBackdrop()
     val transferState by coordinator.uiState.collectAsState()
     val cacheRevision by cacheGovernance.cacheRevision.collectAsState()
+    val pushedAnnouncements by coordinator.liveAnnouncements.collectAsState()
+    val wsConnectedTick by coordinator.wsConnectedTick.collectAsState()
+    val releaseUpdateTick by coordinator.releaseUpdateTick.collectAsState()
 
     var startupUpdate by remember { mutableStateOf<ReleaseDto?>(null) }
     var startupUpdateProgress by remember { mutableStateOf<DownloadProgress?>(null) }
     var startupUpdateError by remember { mutableStateOf<String?>(null) }
     val startupUpdater = remember(context, cacheGovernance) { AppUpdater(context, apiClient, cacheGovernance) }
 
-    // Global live announcements pushed from Admin Console (auto-synced only while app is in foreground STARTED)
+    // Global live announcements pushed in sub-second latency over WebSocket (plus HTTP fallback on cold start)
     var activeAnnouncements by remember { mutableStateOf<List<AnnouncementDto>>(emptyList()) }
     var popupAnnouncement by remember { mutableStateOf<AnnouncementDto?>(null) }
+    var manualAnnouncementSheetOpen by remember { mutableStateOf(false) }
+
+    fun applyAnnouncementsList(list: List<AnnouncementDto>, playHapticOnNew: Boolean) {
+        val matched = list.filter { ann ->
+            ann.targetVersion.isBlank() ||
+                ann.targetVersion.equals(BuildConfig.VERSION_NAME, ignoreCase = true) ||
+                ann.targetVersion.equals("v${BuildConfig.VERSION_NAME}", ignoreCase = true)
+        }
+        activeAnnouncements = matched
+        val top = matched.firstOrNull()
+        if (top == null) {
+            // Admin deleted or disabled all notices -> dismiss open popup immediately!
+            popupAnnouncement = null
+            manualAnnouncementSheetOpen = false
+            return
+        }
+        val currentPopup = popupAnnouncement
+        if (currentPopup != null && matched.none { it.id == currentPopup.id }) {
+            popupAnnouncement = null
+        }
+        if (top.signature != endpointStore.getLastDismissedAnnouncementSig()) {
+            val isFreshArrival = popupAnnouncement?.signature != top.signature
+            popupAnnouncement = top
+            if (playHapticOnNew && isFreshArrival) {
+                LiuxiaHaptics.tabTick(view, hapticsEnabled)
+            }
+        }
+    }
 
     suspend fun refreshAnnouncements() {
         apiClient.fetchActiveAnnouncements(BuildConfig.VERSION_NAME).onSuccess { list ->
-            val matched = list.filter { ann ->
-                ann.targetVersion.isBlank() ||
-                    ann.targetVersion.equals(BuildConfig.VERSION_NAME, ignoreCase = true) ||
-                    ann.targetVersion.equals("v${BuildConfig.VERSION_NAME}", ignoreCase = true)
-            }
-            activeAnnouncements = matched
-            val top = matched.firstOrNull()
-            if (top != null && top.signature != endpointStore.getLastDismissedAnnouncementSig()) {
-                popupAnnouncement = top
-            }
+            applyAnnouncementsList(list, playHapticOnNew = false)
+        }
+    }
+
+    // Real-time sub-second WebSocket announcement push consumer (zero 35s polling delay, zero app restart!)
+    LaunchedEffect(pushedAnnouncements) {
+        val liveList = pushedAnnouncements ?: return@LaunchedEffect
+        applyAnnouncementsList(liveList, playHapticOnNew = true)
+    }
+
+    // Real-time release update push consumer (when Admin publishes a new APK while app is open)
+    LaunchedEffect(releaseUpdateTick) {
+        if (releaseUpdateTick <= 0L || !endpointStore.isAutoCheckUpdateEnabled()) return@LaunchedEffect
+        val primaryAbi = android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
+        apiClient.checkUpdate(
+            versionCode = BuildConfig.VERSION_CODE,
+            deviceHash = endpointStore.getDeviceHash(),
+            model = android.os.Build.MODEL,
+            sdk = android.os.Build.VERSION.SDK_INT,
+            abi = primaryAbi
+        ).onSuccess { rel ->
+            if (rel != null) startupUpdate = rel
         }
     }
 
@@ -189,16 +236,18 @@ fun LiuxiaAppShell(
         }
     }
 
-    // Lifecycle-aware foreground announcement polling & signaling auto-recovery (zero drain while backgrounded)
+    // Lifecycle-aware foreground signaling connection & fallback announcement sync (primary push is sub-second WS!)
     LaunchedEffect(lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             coordinator.setForegroundActive(true)
             coordinator.ensureSignalingConnected()
+            // Immediate HTTP fetch on resume as belt-and-suspenders while WS handshake completes
+            refreshAnnouncements()
             try {
                 while (isActive) {
+                    delay(60_000L)
                     coordinator.ensureSignalingConnected()
                     refreshAnnouncements()
-                    delay(35_000L)
                 }
             } finally {
                 coordinator.setForegroundActive(false)
@@ -265,8 +314,15 @@ fun LiuxiaAppShell(
         }
     }
 
-    // Lifecycle-aware foreground device presence heartbeat (race-free, auto-retry on cold wake, executes admin commands)
-    LaunchedEffect(lifecycleOwner, activeModuleLabel) {
+    // Real-time sub-second WebSocket remote command executor (instant toast_notice / request_diag!)
+    LaunchedEffect(coordinator) {
+        coordinator.remoteCommands.collect { cmd ->
+            handleRemoteCommands(listOf(cmd))
+        }
+    }
+
+    // Lifecycle-aware foreground device presence driven over live WebSocket (with HTTP fallback if WS connecting)
+    LaunchedEffect(lifecycleOwner, activeModuleLabel, wsConnectedTick) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             bgPresenceJob.value?.cancel()
             val myGen = presenceGen.incrementAndGet()
@@ -277,35 +333,55 @@ fun LiuxiaAppShell(
                     currentView = activeModuleLabel,
                     status = "online"
                 )
-                val res = apiClient.sendDevicePresence(payload)
-                if (res.isSuccess) {
-                    val cmds = res.getOrDefault(emptyList())
-                    if (cmds.isNotEmpty() && presenceGen.get() == myGen) {
-                        handleRemoteCommands(cmds)
-                    }
-                    delay(25_000L)
+                val sentOverWs = coordinator.sendPresenceOverWs(payload)
+                if (sentOverWs) {
+                    delay(20_000L)
                 } else {
-                    // Quick 3s retry when Wi-Fi is still waking up after unlock
-                    delay(3_000L)
+                    val res = apiClient.sendDevicePresence(payload)
+                    if (res.isSuccess) {
+                        val cmds = res.getOrDefault(emptyList())
+                        if (cmds.isNotEmpty() && presenceGen.get() == myGen) {
+                            handleRemoteCommands(cmds)
+                        }
+                        delay(15_000L)
+                    } else {
+                        delay(3_000L)
+                    }
                 }
             }
         }
     }
 
+    // CRITICAL: Instant offline when user exits/closes/backgrounds the app (zero 120s ghost device!)
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 val stopGen = presenceGen.incrementAndGet()
                 bgPresenceJob.value?.cancel()
+                val disconnected = coordinator.sendOfflineAndPauseSignaling()
                 bgPresenceJob.value = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
                     if (presenceGen.get() != stopGen) return@launch
-                    val bgPayload = DevicePresenceCollector.collect(
-                        context = context,
-                        endpointStore = endpointStore,
-                        currentView = "后台待命",
-                        status = "background"
-                    )
-                    apiClient.sendDevicePresence(bgPayload)
+                    if (disconnected) {
+                        // Belt-and-suspenders HTTP offline notification in case WS was not open yet
+                        val offPayload = DevicePresenceCollector.collect(
+                            context = context,
+                            endpointStore = endpointStore,
+                            currentView = "已退出",
+                            status = "offline"
+                        )
+                        apiClient.sendDevicePresence(offPayload)
+                    } else {
+                        // Active background LAN/relay transfer genuinely running: reflect accurate state
+                        val txPayload = DevicePresenceCollector.collect(
+                            context = context,
+                            endpointStore = endpointStore,
+                            currentView = "后台传输中",
+                            status = "online"
+                        )
+                        if (!coordinator.sendPresenceOverWs(txPayload)) {
+                            apiClient.sendDevicePresence(txPayload)
+                        }
+                    }
                 }
             }
         }
@@ -470,6 +546,7 @@ fun LiuxiaAppShell(
                             onOpenQrScanner = { showLiveQrScanner = true },
                             contentPadding = contentPadding,
                             announcements = activeAnnouncements,
+                            onOpenAnnouncements = { manualAnnouncementSheetOpen = true },
                             isActiveTab = pagerState.settledPage == 0
                         )
                         1 -> Column(modifier = Modifier.fillMaxSize()) {
@@ -561,6 +638,7 @@ fun LiuxiaAppShell(
                             customAccentArgb = customAccentArgb,
                             isVisible = pagerState.settledPage == 3,
                             announcements = activeAnnouncements,
+                            onOpenAnnouncements = { manualAnnouncementSheetOpen = true },
                             onRefreshAnnouncements = { scope.launch { refreshAnnouncements() } },
                             onToggleStrictLanOnly = coordinator::setStrictLanOnly,
                             onUpdateSaveTreeUri = coordinator::updateSaveTreeUri,
@@ -729,48 +807,37 @@ fun LiuxiaAppShell(
             )
         }
 
-        // Live Official Announcement Popup (triggers once per newly published/updated notice)
-        popupAnnouncement?.let { notice ->
-            val levelLabel = when (notice.level.lowercase()) {
-                "urgent" -> "紧急公告"
-                "warning" -> "重要提醒"
-                else -> "官方公告"
+        // Redesigned Editorial Official Announcement Sheet (triggers instantly via WS push or banner tap)
+        if ((popupAnnouncement != null || manualAnnouncementSheetOpen) && activeAnnouncements.isNotEmpty()) {
+            val orderedNotices = remember(activeAnnouncements, popupAnnouncement) {
+                val focus = popupAnnouncement
+                val sorted = if (focus != null) {
+                    listOf(focus) + activeAnnouncements.filter { it.id != focus.id }
+                } else {
+                    activeAnnouncements
+                }
+                sorted.map { ann ->
+                    LiuxiaAnnouncementItem(
+                        id = ann.id,
+                        title = ann.title,
+                        content = ann.content,
+                        level = ann.level,
+                        targetVersion = ann.targetVersion,
+                        updatedAt = ann.updatedAt
+                    )
+                }
             }
-            AlertDialog(
-                onDismissRequest = {
-                    endpointStore.setLastDismissedAnnouncementSig(notice.signature)
-                    popupAnnouncement = null
-                },
-                shape = LiuxiaCardDefaults.CardShape,
-                containerColor = MaterialTheme.colorScheme.surface,
-                title = {
-                    Text(
-                        text = if (notice.title.isNotBlank()) "[$levelLabel] ${notice.title}" else levelLabel,
-                        style = MaterialTheme.typography.titleLarge
-                    )
-                },
-                text = {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = notice.content,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+            LiuxiaAnnouncementSheetDialog(
+                announcements = orderedNotices,
+                onDismiss = {
+                    activeAnnouncements.firstOrNull()?.let { top ->
+                        endpointStore.setLastDismissedAnnouncementSig(top.signature)
                     }
-                },
-                confirmButton = {
-                    LiuxiaPrimaryButton(
-                        text = "我知道了",
-                        onClick = {
-                            endpointStore.setLastDismissedAnnouncementSig(notice.signature)
-                            popupAnnouncement = null
-                        }
-                    )
+                    popupAnnouncement?.let { cur ->
+                        endpointStore.setLastDismissedAnnouncementSig(cur.signature)
+                    }
+                    popupAnnouncement = null
+                    manualAnnouncementSheetOpen = false
                 }
             )
         }

@@ -182,7 +182,7 @@ export function AdminLiveProvider({
     (kind: string) => {
       pendingKindsRef.current.add(kind || 'admin');
       if (debounceTimerRef.current === null) {
-        debounceTimerRef.current = window.setTimeout(flushPendingTicks, 350);
+        debounceTimerRef.current = window.setTimeout(flushPendingTicks, 80);
       }
     },
     [flushPendingTicks]
@@ -265,19 +265,26 @@ export function AdminLiveProvider({
     };
   }, [enabled, pullSharedSnapshot, refreshNow]);
 
-  // Single app-wide persistent SSE subscription
+  // Single app-wide persistent SSE subscription with direct presence_sync & data_invalidate push
   useEffect(() => {
     if (!enabled || typeof EventSource === 'undefined') return;
     let disposed = false;
     let authCheckPending = false;
+    let hadErrorBefore = false;
     const es = new EventSource('/api/v1/admin/events/stream', { withCredentials: true });
 
     es.onopen = () => {
-      if (!disposed) setConnected(true);
+      if (disposed) return;
+      setConnected(true);
+      if (hadErrorBefore) {
+        hadErrorBefore = false;
+        void pullSharedSnapshot(true);
+      }
     };
 
     es.onerror = () => {
       if (disposed) return;
+      hadErrorBefore = true;
       setConnected(false);
       // Verify whether SSE broke due to expired session (401) rather than transient network hiccup
       if (!authCheckPending) {
@@ -311,6 +318,45 @@ export function AdminLiveProvider({
       }
     });
 
+    // Sub-second direct push of authoritative online device list & summary (0 extra HTTP round-trips!)
+    es.addEventListener('presence_sync', (ev) => {
+      if (disposed || pausedRef.current) return;
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data) as {
+          summary?: OnlineSummaryInfo;
+          devices?: OnlineDeviceInfo[];
+        };
+        const nextDevices = Array.isArray(parsed.devices) ? parsed.devices : [];
+        const nextSummary = parsed.summary || EMPTY_ONLINE_SUMMARY;
+        setOnlineDevices(nextDevices);
+        setOnlineSummary(nextSummary);
+        setDashboard((prev) =>
+          prev
+            ? {
+                ...prev,
+                onlineDevices: nextDevices,
+                onlineSummary: nextSummary
+              }
+            : prev
+        );
+        setLastSyncAt(Date.now());
+      } catch {
+        // ignore malformed frame
+      }
+    });
+
+    es.addEventListener('data_invalidate', (ev) => {
+      if (disposed || pausedRef.current) return;
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data) as { scopes?: string[] };
+        for (const s of parsed.scopes || ['admin']) {
+          scheduleKindBump(s === 'announcements' || s === 'releases' ? 'admin' : s);
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    });
+
     es.addEventListener('activity', (ev) => {
       if (disposed || pausedRef.current) return;
       try {
@@ -328,7 +374,7 @@ export function AdminLiveProvider({
       es.close();
       setConnected(false);
     };
-  }, [enabled, scheduleKindBump]);
+  }, [enabled, pullSharedSnapshot, scheduleKindBump]);
 
   const value = useMemo<AdminLiveContextValue>(
     () => ({

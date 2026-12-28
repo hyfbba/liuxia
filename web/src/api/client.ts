@@ -654,7 +654,7 @@ export const api = {
   adminDashboard: () => requestJSON<DashboardData>('/api/v1/admin/dashboard'),
   adminOnlineDevices: () => requestJSON<OnlineDevicesResponse>('/api/v1/admin/devices/online'),
   adminSendDeviceCommand: (deviceId: string, body: { type: 'request_diag' | 'toast_notice'; message?: string }) =>
-    requestJSON<{ status: string; command: DeviceCommandInfo }>(
+    requestJSON<{ status: string; deliveredLive?: boolean; command: DeviceCommandInfo }>(
       `/api/v1/admin/devices/${encodeURIComponent(deviceId)}/command`,
       {
         method: 'POST',

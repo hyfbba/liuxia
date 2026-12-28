@@ -102,7 +102,7 @@ export function AnnouncementsPanel() {
           targetVersion: targetVersion.trim(),
           enabled: existing?.enabled ?? true
         });
-        setTip('公告内容已更新并实时生效');
+        setTip('公告内容已更新，并已秒级实时同步至全部在线网页与安卓客户端');
       } else {
         await api.adminCreateAnnouncement({
           title: title.trim(),
@@ -111,7 +111,7 @@ export function AnnouncementsPanel() {
           targetVersion: targetVersion.trim(),
           enabled: true
         });
-        setTip('公告已发布，官网与安卓客户端实时同步生效');
+        setTip('公告已发布，并已通过实时长连接秒级推送至全部在线网页与安卓客户端（无需刷新或重启）');
       }
       resetForm();
       load();
@@ -295,47 +295,93 @@ export function AnnouncementsPanel() {
             <span className="admin-card-pill">{previewMeta.label}</span>
           </div>
 
-          <div style={{ display: 'grid', gap: 14 }}>
+          <div style={{ display: 'grid', gap: 16 }}>
             <div style={{ display: 'grid', gap: 6 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--adm-ink-2)' }}>官网顶部横幅预览</span>
+              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--adm-ink-2)' }}>官网顶部精装通告条预览</span>
               <div
                 style={{
                   padding: '10px 14px',
-                  borderRadius: 9,
-                  background: previewMeta.bg,
+                  borderRadius: 12,
+                  background: '#ffffff',
                   border: `1px solid ${previewMeta.border}`,
-                  color: previewMeta.fg,
-                  fontSize: 12.5,
-                  lineHeight: 1.5
+                  boxShadow: '0 2px 10px rgba(17, 18, 21, 0.05)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 10,
+                  flexWrap: 'wrap'
                 }}
               >
-                <strong style={{ marginInlineEnd: 8 }}>{previewTitle}</strong>
-                <span style={{ opacity: 0.85 }}>{previewContent}</span>
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '2px 9px',
+                    borderRadius: 999,
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    background: previewMeta.bg,
+                    color: previewMeta.fg
+                  }}
+                >
+                  <span style={{ inlineSize: 6, blockSize: 6, borderRadius: '50%', background: previewMeta.fg }} />
+                  {previewMeta.label}
+                </span>
+                <strong style={{ fontSize: 13, color: 'var(--adm-ink)' }}>{previewTitle}</strong>
+                <span style={{ fontSize: 12.5, color: 'var(--adm-ink-2)', flex: 1, minInlineSize: 120 }}>
+                  {previewContent}
+                </span>
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--adm-accent)' }}>查看全文</span>
               </div>
             </div>
 
             <div style={{ display: 'grid', gap: 6 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--adm-ink-2)' }}>安卓客户端通知卡片预览</span>
+              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--adm-ink-2)' }}>安卓客户端实时弹窗卡片预览</span>
               <div
                 style={{
-                  padding: '14px 16px',
-                  borderRadius: 14,
-                  background: 'var(--adm-surface-soft)',
+                  borderRadius: 22,
+                  overflow: 'hidden',
+                  background: '#ffffff',
                   border: '1px solid var(--adm-border)',
-                  display: 'grid',
-                  gap: 8
+                  boxShadow: '0 10px 28px rgba(17, 18, 21, 0.08)'
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                  <span className={`badge ${previewMeta.cls}`}>{previewMeta.label}</span>
+                <div
+                  style={{
+                    padding: '13px 16px',
+                    background: previewMeta.bg,
+                    borderBlockEnd: `1px solid ${previewMeta.border}`,
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 8
+                  }}
+                >
+                  <span style={{ fontSize: 12, fontWeight: 700, color: previewMeta.fg }}>{previewMeta.label}</span>
                   <span style={{ fontSize: 11, color: 'var(--adm-ink-3)' }}>
-                    {targetVersion.trim() ? `定向版本 ${targetVersion.trim().replace(/^v/i, '')}` : '全版本推送'}
+                    {targetVersion.trim() ? `定向版本 ${targetVersion.trim().replace(/^v/i, '')}` : '全端秒级直达'}
                   </span>
                 </div>
-                <strong style={{ fontSize: 14, color: 'var(--adm-ink)' }}>{previewTitle}</strong>
-                <p style={{ margin: 0, fontSize: 12.5, color: 'var(--adm-ink-2)', lineHeight: 1.6 }}>
-                  {previewContent}
-                </p>
+                <div style={{ padding: '14px 16px', display: 'grid', gap: 8 }}>
+                  <strong style={{ fontSize: 14.5, color: 'var(--adm-ink)' }}>{previewTitle}</strong>
+                  <p style={{ margin: 0, fontSize: 12.5, color: 'var(--adm-ink-2)', lineHeight: 1.65 }}>
+                    {previewContent}
+                  </p>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginBlockStart: 4 }}>
+                    <span
+                      style={{
+                        padding: '5px 14px',
+                        borderRadius: 999,
+                        background: '#111215',
+                        color: '#ffffff',
+                        fontSize: 11.5,
+                        fontWeight: 600
+                      }}
+                    >
+                      我知道了
+                    </span>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

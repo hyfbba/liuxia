@@ -1,11 +1,18 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { api, type AnnouncementInfo, type ReleaseInfo } from './api/client';
 import { Navbar, type RoutePath } from './components/Navbar';
 import { EditorialFooter } from './components/EditorialFooter';
 import { WeChatGuideOverlay } from './components/WeChatGuideOverlay';
+import { AnnouncementCenter, type LiveToastPayload } from './components/AnnouncementCenter';
 import { detectCurrentInAppBrowser } from './protocol/ua';
 import { sendDwellBeacon, sendPresenceHeartbeat, sendVisitBeacon } from './protocol/telemetryBeacon';
+import {
+  announcementSignature,
+  detectNewlyArrivedAnnouncement,
+  openPublicLiveStream,
+  sortAnnouncementsByPriority
+} from './protocol/publicLive';
 import { HomePage } from './pages/HomePage';
 import { TransferPage } from './pages/TransferPage';
 import { FeedbackModal } from './components/FeedbackModal';
@@ -31,23 +38,26 @@ export function App() {
   const [navTick, setNavTick] = useState(0);
   const [latestRelease, setLatestRelease] = useState<ReleaseInfo | null>(null);
   const [announcements, setAnnouncements] = useState<AnnouncementInfo[]>([]);
-  const [dismissedAnnIds, setDismissedAnnIds] = useState<number[]>(() => {
+  const [dismissedAnnSigs, setDismissedAnnSigs] = useState<string[]>(() => {
     try {
-      const raw = window.sessionStorage.getItem('liuxia_dismissed_anns_v1');
-      return raw ? (JSON.parse(raw) as number[]) : [];
+      const raw = window.sessionStorage.getItem('liuxia_dismissed_ann_sigs_v2');
+      return raw ? (JSON.parse(raw) as string[]) : [];
     } catch {
       return [];
     }
   });
+  const [annModalOpen, setAnnModalOpen] = useState(false);
+  const [liveToast, setLiveToast] = useState<LiveToastPayload | null>(null);
   const [releaseChecked, setReleaseChecked] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
-  const [remoteNotice, setRemoteNotice] = useState<string | null>(null);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [wechatGuideUrl, setWechatGuideUrl] = useState<string | null>(null);
   const [autoDownloadHandled, setAutoDownloadHandled] = useState(false);
   const inAppKind = detectCurrentInAppBrowser();
   const routeEnteredAtRef = useRef<number>(Date.now());
+  const seenAnnSigsRef = useRef<Set<string>>(new Set());
+  const initializedAnnRef = useRef(false);
 
   // Standard cross-browser PWA install prompt capture (Windows Edge/Chrome & Android)
   useEffect(() => {
@@ -83,51 +93,100 @@ export function App() {
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  useEffect(() => {
-    api
-      .getLatestRelease('arm64-v8a')
-      .then(setLatestRelease)
-      .catch(() => setLatestRelease(null))
-      .finally(() => setReleaseChecked(true));
-    api
-      .getActiveAnnouncements('web')
-      .then((res) => {
-        const weight = (lvl: string) => (lvl === 'urgent' ? 0 : lvl === 'warning' ? 1 : 2);
-        const sorted = [...(res.announcements || [])].sort((a, b) => weight(a.level) - weight(b.level));
-        setAnnouncements(sorted);
-      })
-      .catch(() => setAnnouncements([]));
+  const applyAnnouncementsSnapshot = useCallback((incoming: AnnouncementInfo[], isLivePush: boolean) => {
+    const sorted = sortAnnouncementsByPriority(incoming);
+    if (isLivePush && initializedAnnRef.current) {
+      const arrived = detectNewlyArrivedAnnouncement(sorted, seenAnnSigsRef.current);
+      if (arrived) {
+        setLiveToast({
+          id: `ann_${arrived.id}_${arrived.updatedAt || Date.now()}`,
+          kind: 'announcement',
+          level: arrived.level,
+          title: arrived.title,
+          body: arrived.content,
+          announcementId: arrived.id
+        });
+      }
+    }
+    seenAnnSigsRef.current = new Set(sorted.map(announcementSignature));
+    initializedAnnRef.current = true;
+    setAnnouncements(sorted);
   }, []);
 
-  // Rich visitor beacon on page enter + reliable online presence (keeps open background tabs online!)
+  // Persistent real-time public SSE stream for `/` and `/transfer`:
+  // - Sub-second live sync for announcements, releases & admin notices (zero manual refresh)
+  // - Immediate server-side offline detection when browser tab closes (zero ghost sessions)
+  const isPublicRoute = route !== '/admin';
+  useEffect(() => {
+    if (!isPublicRoute) return;
+
+    // Fast fallback fetch in parallel in case EventSource is unavailable
+    if (typeof EventSource === 'undefined') {
+      api
+        .getLatestRelease('arm64-v8a')
+        .then(setLatestRelease)
+        .catch(() => setLatestRelease(null))
+        .finally(() => setReleaseChecked(true));
+      api
+        .getActiveAnnouncements('web')
+        .then((res) => applyAnnouncementsSnapshot(res.announcements || [], false))
+        .catch(() => setAnnouncements([]));
+      return;
+    }
+
+    const initialView = route === '/transfer' ? '网页互传工作台' : '官网首页';
+    const closeStream = openPublicLiveStream({
+      initialView,
+      onInit: ({ announcements: initAnns, latestRelease: initRel }) => {
+        setLatestRelease(initRel);
+        setReleaseChecked(true);
+        applyAnnouncementsSnapshot(initAnns, false);
+      },
+      onAnnouncements: (nextAnns) => {
+        applyAnnouncementsSnapshot(nextAnns, true);
+      },
+      onRelease: (nextRel) => {
+        setLatestRelease(nextRel);
+        setReleaseChecked(true);
+      },
+      onRemoteCommand: (cmd) => {
+        if (cmd.type === 'toast_notice' && cmd.message) {
+          setLiveToast({
+            id: cmd.id || `notice_${Date.now()}`,
+            kind: 'notice',
+            level: 'info',
+            title: '收到来自站长的实时消息',
+            body: cmd.message
+          });
+        }
+      }
+    });
+
+    const onPageHide = () => {
+      closeStream();
+      sendPresenceHeartbeat(initialView, 'offline');
+    };
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onPageHide);
+
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onPageHide);
+      closeStream();
+    };
+  }, [isPublicRoute, applyAnnouncementsSnapshot]);
+
+  // Visit/dwell telemetry + live currentView presence update on SPA navigation between `/` and `/transfer`
   useEffect(() => {
     if (route === '/admin') return;
     const viewLabel = route === '/transfer' ? '网页互传工作台' : '官网首页';
     routeEnteredAtRef.current = Date.now();
-    const handleCommands = (cmds: { type: string; message?: string }[]) => {
-      for (const cmd of cmds) {
-        if (cmd.type === 'toast_notice' && cmd.message) {
-          setRemoteNotice(cmd.message);
-        }
-      }
-    };
     sendVisitBeacon(
       route,
       route === '/transfer' ? 'transfer_enter' : 'web_visit',
       route === '/transfer' ? '进入网页互传工作台' : '访问流匣官网首页'
     );
-    sendPresenceHeartbeat(viewLabel, 'online', handleCommands);
-
-    let tickCount = 0;
-    const hbTimer = window.setInterval(() => {
-      tickCount += 1;
-      if (document.visibilityState === 'visible') {
-        sendPresenceHeartbeat(viewLabel, 'online', handleCommands);
-      } else if (tickCount % 2 === 0) {
-        // Keep open background tabs visible (~50s interval, safely within 120s TTL) instead of falsely marking offline
-        sendPresenceHeartbeat(`${viewLabel}（后台标签）`, 'background', handleCommands);
-      }
-    }, 25000);
+    sendPresenceHeartbeat(viewLabel, 'online');
 
     const flushDwell = () => {
       const elapsedSec = Math.round((Date.now() - routeEnteredAtRef.current) / 1000);
@@ -139,24 +198,14 @@ export function App() {
     const onVisChange = () => {
       if (document.visibilityState === 'hidden') {
         flushDwell();
-        sendPresenceHeartbeat(`${viewLabel}（后台标签）`, 'background', handleCommands);
       } else {
         routeEnteredAtRef.current = Date.now();
-        sendPresenceHeartbeat(viewLabel, 'online', handleCommands);
+        sendPresenceHeartbeat(viewLabel, 'online');
       }
     };
-    const onPageHide = () => {
-      flushDwell();
-      sendPresenceHeartbeat(viewLabel, 'offline');
-    };
-    window.addEventListener('pagehide', onPageHide);
-    window.addEventListener('beforeunload', onPageHide);
     document.addEventListener('visibilitychange', onVisChange);
     return () => {
-      window.clearInterval(hbTimer);
       flushDwell();
-      window.removeEventListener('pagehide', onPageHide);
-      window.removeEventListener('beforeunload', onPageHide);
       document.removeEventListener('visibilitychange', onVisChange);
     };
   }, [route]);
@@ -290,93 +339,45 @@ export function App() {
     triggerDownload(`/dl/latest?abi=${safeAbi}`);
   }, [autoDownloadHandled, releaseChecked, search]);
 
+  const handleDismissBanner = useCallback((sig: string) => {
+    setDismissedAnnSigs((prev) => {
+      const next = prev.includes(sig) ? prev : [...prev, sig];
+      try {
+        window.sessionStorage.setItem('liuxia_dismissed_ann_sigs_v2', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const hasUrgentAnnouncement = announcements.some((a) => a.level === 'urgent');
+
   return (
     <div style={{ minBlockSize: '100dvh', display: 'flex', flexDirection: 'column' }}>
       {route !== '/admin' && <div className="scroll-progress-bar" aria-hidden="true" />}
       {route !== '/admin' && (
-        <Navbar currentPath={route} onNavigate={navigate} onDownload={() => triggerDownload()} />
+        <Navbar
+          currentPath={route}
+          onNavigate={navigate}
+          onDownload={() => triggerDownload()}
+          announcementCount={announcements.length}
+          hasUrgentAnnouncement={hasUrgentAnnouncement}
+          onOpenAnnouncements={() => setAnnModalOpen(true)}
+        />
       )}
 
-      {(() => {
-        const visibleAnn = announcements.find((a) => !dismissedAnnIds.includes(a.id));
-        if (!visibleAnn || route === '/admin') return null;
-        return (
-          <div
-            role="status"
-            style={{
-              background:
-                visibleAnn.level === 'urgent'
-                  ? 'var(--danger-tint)'
-                  : visibleAnn.level === 'warning'
-                    ? 'var(--warning-tint)'
-                    : 'var(--brand-celadon-tint)',
-              color:
-                visibleAnn.level === 'urgent'
-                  ? 'var(--danger)'
-                  : visibleAnn.level === 'warning'
-                    ? 'var(--warning)'
-                    : 'var(--brand-celadon)',
-              padding: '9px 16px',
-              fontSize: 13,
-              display: 'flex',
-              justifyContent: 'center',
-              alignItems: 'center',
-              gap: 12,
-              flexWrap: 'wrap',
-              borderBlockEnd: '1px solid var(--border-hairline)'
-            }}
-          >
-            <strong>{visibleAnn.title}</strong>
-            <span>{visibleAnn.content}</span>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              style={{ minBlockSize: 28, padding: '2px 10px' }}
-              onClick={() =>
-                setDismissedAnnIds((prev) => {
-                  const next = prev.includes(visibleAnn.id) ? prev : [...prev, visibleAnn.id];
-                  try {
-                    window.sessionStorage.setItem('liuxia_dismissed_anns_v1', JSON.stringify(next));
-                  } catch {
-                    // ignore
-                  }
-                  return next;
-                })
-              }
-            >
-              收起
-            </button>
-          </div>
-        );
-      })()}
-
-      {remoteNotice && route !== '/admin' && (
-        <div
-          role="status"
-          style={{
-            background: 'var(--brand-celadon-tint)',
-            color: 'var(--brand-celadon)',
-            padding: '10px 16px',
-            fontSize: 13,
-            display: 'flex',
-            justifyContent: 'center',
-            alignItems: 'center',
-            gap: 14,
-            flexWrap: 'wrap',
-            borderBlockEnd: '1px solid var(--border-hairline)'
-          }}
-        >
-          <strong>站长实时提醒：</strong>
-          <span>{remoteNotice}</span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            style={{ minBlockSize: 28, padding: '2px 10px' }}
-            onClick={() => setRemoteNotice(null)}
-          >
-            知道了
-          </button>
-        </div>
+      {route !== '/admin' && (
+        <AnnouncementCenter
+          announcements={announcements}
+          dismissedSigs={dismissedAnnSigs}
+          modalOpen={annModalOpen}
+          liveToast={liveToast}
+          onDismissBanner={handleDismissBanner}
+          onOpenModal={() => setAnnModalOpen(true)}
+          onCloseModal={() => setAnnModalOpen(false)}
+          onDismissToast={() => setLiveToast(null)}
+        />
       )}
 
       {downloadNotice && route !== '/admin' && (

@@ -27,6 +27,7 @@ class SignalWsClient {
         origin: String,
         deviceName: String,
         clientId: String = "",
+        visitorId: String = "",
         appVersion: String = "",
         model: String = "",
         sdk: Int = 0,
@@ -37,10 +38,11 @@ class SignalWsClient {
         val req = runCatching {
             val wsOrigin = origin.replaceFirst(Regex("^http", RegexOption.IGNORE_CASE), "ws").trimEnd('/')
             val cidPart = if (clientId.isNotBlank()) "&clientId=${URLEncoder.encode(clientId, "UTF-8")}" else ""
+            val vidPart = if (visitorId.isNotBlank()) "&visitorId=${URLEncoder.encode(visitorId, "UTF-8")}" else ""
             val verPart = if (appVersion.isNotBlank()) "&appVersion=${URLEncoder.encode(appVersion, "UTF-8")}" else ""
             val modPart = if (model.isNotBlank()) "&model=${URLEncoder.encode(model, "UTF-8")}" else ""
             val sdkPart = if (sdk > 0) "&sdk=$sdk" else ""
-            val url = "$wsOrigin/api/v1/ws/signal?name=${URLEncoder.encode(deviceName, "UTF-8")}&deviceType=android$cidPart$verPart$modPart$sdkPart"
+            val url = "$wsOrigin/api/v1/ws/signal?name=${URLEncoder.encode(deviceName, "UTF-8")}&deviceType=android$cidPart$vidPart$verPart$modPart$sdkPart"
             Request.Builder().url(url).build()
         }.getOrElse { err ->
             runCatching { listener.onFailure(err.message ?: "信令地址格式无效") }
@@ -87,6 +89,8 @@ class SignalWsClient {
 
     fun send(json: JSONObject): Boolean = socket?.send(json.toString()) == true
 
+    fun isConnected(): Boolean = socket != null
+
     fun disconnect() {
         generation.incrementAndGet()
         val old = socket
@@ -98,7 +102,7 @@ class SignalWsClient {
         private val sharedSignalClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .addNetworkInterceptor(LanSafeCleartextInterceptor())
-                .pingInterval(20, TimeUnit.SECONDS)
+                .pingInterval(8, TimeUnit.SECONDS)
                 .build()
         }
     }

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -128,22 +129,221 @@ func NewHandler(deps Deps) http.Handler {
 		}
 	}()
 
-	// Pure in-memory 100-event real-time ring buffer & SSE hub (0 disk bytes)
+	// Pure in-memory 100-event real-time ring buffer & typed SSE hub (0 disk bytes)
 	liveHub := NewLiveEventHub(100)
 	liveHub.Publish("admin", "服务端进程就绪", "零落盘实时事件流已启动", "success")
 
-	// Pure in-memory live online device presence registry (0 disk bytes, 75s TTL)
+	// Pure in-memory public web SSE push hub (0 disk bytes)
+	publicPush := NewPublicPushHub()
+
+	// Pure in-memory live online device presence registry (0 disk bytes, 40s fallback TTL)
 	presenceHub := NewOnlinePresenceHub(presenceDefaultTTL)
+
+	geoLookupFn := func(ip string) analytics.GeoInfo {
+		if deps.Analytics == nil {
+			return analytics.GeoInfo{}
+		}
+		return deps.Analytics.LookupGeo(ip)
+	}
+
+	snapshotPresence := func() ([]OnlineDevice, OnlineSummary) {
+		var peers []signaling.LivePeerSnapshot
+		if deps.Signaling != nil {
+			peers = deps.Signaling.ListLivePeers()
+		}
+		return presenceHub.Snapshot(peers, geoLookupFn)
+	}
+
+	broadcastPresenceSync := func() {
+		devices, summary := snapshotPresence()
+		liveHub.BroadcastFrame("presence_sync", map[string]any{
+			"summary":    summary,
+			"devices":    devices,
+			"serverTime": time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+
+	hasAnyLiveConn := func(devID string) bool {
+		if devID == "" {
+			return false
+		}
+		if deps.Signaling != nil && deps.Signaling.HasActiveDevice(devID) {
+			return true
+		}
+		return publicPush.HasActiveDevice(devID)
+	}
+
+	filterWebAnnouncements := func(list []announcements.Announcement) []announcements.Announcement {
+		out := make([]announcements.Announcement, 0, len(list))
+		for _, ann := range list {
+			if strings.TrimSpace(ann.TargetVersion) == "" {
+				out = append(out, ann)
+			}
+		}
+		return out
+	}
+
+	broadcastAnnouncementsSync := func(ctx context.Context) int {
+		if deps.Announcements == nil {
+			return 0
+		}
+		list, err := deps.Announcements.List(ctx, true)
+		if err != nil {
+			return 0
+		}
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		webList := filterWebAnnouncements(list)
+		pushed := publicPush.Broadcast("announcements", map[string]any{
+			"announcements": webList,
+			"serverTime":    nowStr,
+		})
+		if deps.Signaling != nil {
+			pushed += deps.Signaling.BroadcastSystemEvent("ANNOUNCEMENTS_SYNC", map[string]any{
+				"announcements": list,
+				"serverTime":    nowStr,
+			})
+		}
+		liveHub.BroadcastFrame("data_invalidate", map[string]any{
+			"scopes": []string{"announcements", "dashboard"},
+		})
+		return pushed
+	}
+
+	broadcastReleaseSync := func(ctx context.Context) {
+		if deps.Releases == nil {
+			return
+		}
+		var latest any
+		if rel, err := deps.Releases.LatestPublic(ctx, "arm64-v8a"); err == nil {
+			latest = rel
+		}
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		publicPush.Broadcast("release", map[string]any{
+			"release":    latest,
+			"serverTime": nowStr,
+		})
+		if deps.Signaling != nil {
+			deps.Signaling.BroadcastSystemEvent("RELEASE_SYNC", map[string]any{
+				"release":    latest,
+				"serverTime": nowStr,
+			})
+		}
+		liveHub.BroadcastFrame("data_invalidate", map[string]any{
+			"scopes": []string{"releases", "dashboard"},
+		})
+	}
+
+	// Background 5-second sweeper so stale HTTP-only entries expire promptly and notify Admin SSE
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			expired := presenceHub.PruneExpired(hasAnyLiveConn)
+			if len(expired) > 0 {
+				broadcastPresenceSync()
+			}
+		}
+	}()
+
 	if deps.Signaling != nil {
-		deps.Signaling.SetOnStateChange(func(ev, peerName, devType, ip string) {
+		deps.Signaling.SetOnPeerLifecycle(func(ev string, peer signaling.LivePeerSnapshot) {
+			devID := strings.TrimSpace(peer.VisitorID)
+			if devID == "" {
+				devID = strings.TrimSpace(peer.ClientID)
+			}
 			switch ev {
 			case "online":
-				liveHub.Publish("signal", "互传设备上线", fmt.Sprintf("%s（%s）· %s", peerName, devType, ip), "info")
+				liveHub.Publish("signal", "互传设备上线", fmt.Sprintf("%s（%s）· %s", peer.Name, peer.DeviceType, peer.IP), "info")
+				broadcastPresenceSync()
 			case "paired":
-				liveHub.Publish("signal", "设备配对成功", peerName, "success")
+				pairTitle := peer.Name
+				if peer.PairedWithName != "" {
+					pairTitle = peer.PairedWithName + " ⇄ " + peer.Name
+				}
+				liveHub.Publish("signal", "设备配对成功", pairTitle, "success")
+				broadcastPresenceSync()
 			case "offline":
-				liveHub.Publish("signal", "互传设备离线", fmt.Sprintf("%s · %s", peerName, ip), "info")
+				if devID != "" && !hasAnyLiveConn(devID) {
+					presenceHub.MarkOfflineByID(devID)
+				}
+				if cid := strings.TrimSpace(peer.ClientID); cid != "" && cid != devID && !hasAnyLiveConn(cid) {
+					presenceHub.MarkOfflineByID(cid)
+				}
+				liveHub.Publish("signal", "互传设备离线", fmt.Sprintf("%s · %s", peer.Name, peer.IP), "info")
+				broadcastPresenceSync()
 			}
+		})
+
+		deps.Signaling.SetOnWelcome(func(peer signaling.LivePeerSnapshot) {
+			if deps.Announcements != nil {
+				if list, err := deps.Announcements.List(context.Background(), true); err == nil {
+					deps.Signaling.SendSystemEventToPeer(peer.PeerID, "ANNOUNCEMENTS_SYNC", map[string]any{
+						"announcements": list,
+						"serverTime":    time.Now().UTC().Format(time.RFC3339),
+					})
+				}
+			}
+			devID := strings.TrimSpace(peer.VisitorID)
+			if devID == "" {
+				devID = strings.TrimSpace(peer.ClientID)
+			}
+			if devID != "" {
+				for _, cmd := range presenceHub.PopCommands(devID) {
+					deps.Signaling.SendSystemEventToPeer(peer.PeerID, "REMOTE_COMMAND", cmd)
+				}
+			}
+		})
+
+		deps.Signaling.SetOnPresenceFrame(func(peer signaling.LivePeerSnapshot, payload json.RawMessage, offline bool) {
+			devID := strings.TrimSpace(peer.VisitorID)
+			if devID == "" {
+				devID = strings.TrimSpace(peer.ClientID)
+			}
+			if offline {
+				if devID != "" {
+					if dev, removed := presenceHub.MarkOfflineByID(devID); removed {
+						liveHub.Publish("presence", "在线设备离线", fmt.Sprintf("%s · %s", dev.DeviceName, dev.Province), "info")
+					}
+				}
+				broadcastPresenceSync()
+				return
+			}
+			var in PresenceInput
+			if len(payload) > 0 {
+				_ = json.Unmarshal(payload, &in)
+			}
+			if strings.TrimSpace(in.DeviceID) == "" {
+				in.DeviceID = devID
+			}
+			if strings.TrimSpace(in.ClientType) == "" {
+				in.ClientType = peer.DeviceType
+			}
+			if strings.TrimSpace(in.DeviceName) == "" {
+				in.DeviceName = peer.Name
+			}
+			if strings.TrimSpace(in.AppVersion) == "" {
+				in.AppVersion = peer.AppVersion
+			}
+			if strings.TrimSpace(in.Model) == "" {
+				in.Model = peer.DeviceModel
+			}
+			if strings.ToLower(strings.TrimSpace(in.Status)) == "offline" {
+				if in.DeviceID != "" {
+					presenceHub.MarkOfflineByID(in.DeviceID)
+				}
+				broadcastPresenceSync()
+				return
+			}
+			geo := geoLookupFn(peer.IP)
+			dev, changed := presenceHub.Upsert(in, peer.IP, peer.UserAgent, geo)
+			if changed {
+				loc := dev.Province
+				if dev.City != "" && dev.City != dev.Province {
+					loc = dev.Province + " · " + dev.City
+				}
+				liveHub.Publish("presence", "在线设备活跃", fmt.Sprintf("%s · %s · %s", dev.DeviceName, dev.CurrentView, loc), "info")
+			}
+			broadcastPresenceSync()
 		})
 	}
 
@@ -186,6 +386,7 @@ func NewHandler(deps Deps) http.Handler {
 			if dev, removed := presenceHub.MarkOffline(in.DeviceID, ip, r.UserAgent()); removed {
 				liveHub.Publish("presence", "在线设备离线", fmt.Sprintf("%s · %s", dev.DeviceName, dev.Province), "info")
 			}
+			broadcastPresenceSync()
 			writeJSON(w, http.StatusOK, map[string]any{"status": "offline", "commands": []DeviceCommand{}})
 			return
 		}
@@ -203,6 +404,7 @@ func NewHandler(deps Deps) http.Handler {
 				loc = dev.Province + " · " + dev.City
 			}
 			liveHub.Publish("presence", "在线设备活跃", fmt.Sprintf("%s · %s · %s", dev.DeviceName, dev.CurrentView, loc), "info")
+			broadcastPresenceSync()
 		}
 		cmds := presenceHub.PopCommands(dev.DeviceID)
 		if cmds == nil {
@@ -213,6 +415,100 @@ func NewHandler(deps Deps) http.Handler {
 			"deviceId": dev.DeviceID,
 			"commands": cmds,
 		})
+	})
+
+	// Public real-time SSE stream for Website tabs: pushes announcements, releases, remote notices
+	// in sub-second latency AND detects browser tab close immediately via context cancellation (0 disk bytes).
+	mux.HandleFunc("GET /api/v1/public/stream", func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeError(w, http.StatusInternalServerError, "当前连接不支持实时流")
+			return
+		}
+		ip := extractClientIP(r, deps.Config.TrustProxy)
+		q := r.URL.Query()
+		in := PresenceInput{
+			DeviceID:     strings.TrimSpace(q.Get("deviceId")),
+			Status:       "online",
+			DeviceName:   strings.TrimSpace(q.Get("deviceName")),
+			ClientType:   strings.TrimSpace(q.Get("clientType")),
+			ScreenRes:    strings.TrimSpace(q.Get("screenRes")),
+			HardwareSpec: strings.TrimSpace(q.Get("hardwareSpec")),
+			NetworkType:  strings.TrimSpace(q.Get("networkType")),
+			CurrentView:  strings.TrimSpace(q.Get("currentView")),
+		}
+		geo := geoLookupFn(ip)
+		dev, changed := presenceHub.Upsert(in, ip, r.UserAgent(), geo)
+
+		ch, _, unsub := publicPush.Subscribe(dev.DeviceID)
+		defer func() {
+			remaining := unsub()
+			if remaining == 0 && (deps.Signaling == nil || !deps.Signaling.HasActiveDevice(dev.DeviceID)) {
+				if removedDev, removed := presenceHub.MarkOfflineByID(dev.DeviceID); removed {
+					liveHub.Publish("presence", "在线设备离线", fmt.Sprintf("%s · %s", removedDev.DeviceName, removedDev.Province), "info")
+				}
+				broadcastPresenceSync()
+			}
+		}()
+
+		if changed {
+			loc := dev.Province
+			if dev.City != "" && dev.City != dev.Province {
+				loc = dev.Province + " · " + dev.City
+			}
+			liveHub.Publish("presence", "在线设备活跃", fmt.Sprintf("%s · %s · %s", dev.DeviceName, dev.CurrentView, loc), "info")
+		}
+		broadcastPresenceSync()
+
+		// Omit HTTP/2-illegal hop-by-hop Connection header
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("X-Accel-Buffering", "no")
+
+		webAnns := []announcements.Announcement{}
+		if deps.Announcements != nil {
+			if list, err := deps.Announcements.List(r.Context(), true); err == nil {
+				webAnns = filterWebAnnouncements(list)
+			}
+		}
+		var latestRel any
+		if deps.Releases != nil {
+			if rel, err := deps.Releases.LatestPublic(r.Context(), "arm64-v8a"); err == nil {
+				latestRel = rel
+			}
+		}
+		if initBytes, err := json.Marshal(map[string]any{
+			"deviceId":      dev.DeviceID,
+			"announcements": webAnns,
+			"latestRelease": latestRel,
+			"serverTime":    time.Now().UTC().Format(time.RFC3339),
+		}); err == nil {
+			_, _ = fmt.Fprintf(w, "event: init\ndata: %s\n\n", initBytes)
+			flusher.Flush()
+		}
+
+		for _, cmd := range presenceHub.PopCommands(dev.DeviceID) {
+			if cb, err := json.Marshal(cmd); err == nil {
+				_, _ = fmt.Fprintf(w, "event: remote_command\ndata: %s\n\n", cb)
+				flusher.Flush()
+			}
+		}
+
+		keepalive := time.NewTicker(20 * time.Second)
+		defer keepalive.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case frame := <-ch:
+				_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", frame.Event, frame.Data)
+				flusher.Flush()
+			case <-keepalive.C:
+				presenceHub.TouchDevice(dev.DeviceID)
+				_, _ = fmt.Fprint(w, ": keepalive\n\n")
+				flusher.Flush()
+			}
+		}
 	})
 
 	if deps.Feedback != nil {
@@ -728,10 +1024,32 @@ func NewHandler(deps Deps) http.Handler {
 			writeError(w, http.StatusBadRequest, "指令参数无效")
 			return
 		}
-		cmd, ok := presenceHub.QueueCommand(deviceID, strings.TrimSpace(body.Type), body.Message)
-		if !ok {
+		cmdType := strings.TrimSpace(body.Type)
+		if deviceID == "" || (cmdType != "request_diag" && cmdType != "toast_notice") {
 			writeError(w, http.StatusBadRequest, "不支持的远程指令类型或设备标识无效")
 			return
+		}
+		liveCmd := DeviceCommand{
+			ID:       "live_" + strconv.FormatInt(time.Now().UnixNano(), 36),
+			Type:     cmdType,
+			Message:  clipRunes(body.Message, 160),
+			IssuedAt: time.Now().UTC().Format(time.RFC3339),
+		}
+		deliveredLive := false
+		if deps.Signaling != nil && deps.Signaling.SendSystemEventToDevice(deviceID, "REMOTE_COMMAND", liveCmd) {
+			deliveredLive = true
+		}
+		if publicPush.SendToDevice(deviceID, "remote_command", liveCmd) {
+			deliveredLive = true
+		}
+		cmd := liveCmd
+		if !deliveredLive {
+			var ok bool
+			cmd, ok = presenceHub.QueueCommand(deviceID, cmdType, body.Message)
+			if !ok {
+				writeError(w, http.StatusBadRequest, "不支持的远程指令类型或设备标识无效")
+				return
+			}
 		}
 		user := auth.AdminUserFromContext(r.Context())
 		_ = deps.Auth.RecordAudit(r.Context(), user, "device.command", deviceID, body, extractClientIP(r, deps.Config.TrustProxy))
@@ -740,7 +1058,11 @@ func NewHandler(deps Deps) http.Handler {
 			cmdLabel = "远程拉取诊断日志"
 		}
 		liveHub.Publish("admin", "已下发设备指令", fmt.Sprintf("%s -> %s", cmdLabel, deviceID), "info")
-		writeJSON(w, http.StatusOK, map[string]any{"status": "queued", "command": cmd})
+		statusStr := "queued"
+		if deliveredLive {
+			statusStr = "delivered"
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": statusStr, "deliveredLive": deliveredLive, "command": cmd})
 	})))
 
 	if deps.Signaling != nil {
@@ -794,12 +1116,12 @@ func NewHandler(deps Deps) http.Handler {
 			writeError(w, http.StatusInternalServerError, "当前连接不支持实时流")
 			return
 		}
+		// Omit HTTP/2-illegal hop-by-hop Connection header so Nginx HTTP/2 streams SSE cleanly
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
-		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no")
 
-		snapshot, ch, unsub := liveHub.Subscribe()
+		snapshot, ch, unsub := liveHub.SubscribeFrames()
 		defer unsub()
 
 		if b, err := json.Marshal(map[string]any{"events": snapshot}); err == nil {
@@ -807,18 +1129,27 @@ func NewHandler(deps Deps) http.Handler {
 			flusher.Flush()
 		}
 
-		keepalive := time.NewTicker(25 * time.Second)
+		// Push initial live online devices snapshot immediately on SSE open (0 extra round-trips)
+		initDevs, initSum := snapshotPresence()
+		if pb, err := json.Marshal(map[string]any{
+			"summary":    initSum,
+			"devices":    initDevs,
+			"serverTime": time.Now().UTC().Format(time.RFC3339),
+		}); err == nil {
+			_, _ = fmt.Fprintf(w, "event: presence_sync\ndata: %s\n\n", pb)
+			flusher.Flush()
+		}
+
+		keepalive := time.NewTicker(20 * time.Second)
 		defer keepalive.Stop()
 
 		for {
 			select {
 			case <-r.Context().Done():
 				return
-			case ev := <-ch:
-				if b, err := json.Marshal(ev); err == nil {
-					_, _ = fmt.Fprintf(w, "event: activity\ndata: %s\n\n", b)
-					flusher.Flush()
-				}
+			case frame := <-ch:
+				_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", frame.Event, frame.Data)
+				flusher.Flush()
 			case <-keepalive.C:
 				_, _ = fmt.Fprint(w, ": keepalive\n\n")
 				flusher.Flush()
@@ -1277,7 +1608,9 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "announcement.create", created.Title, created, extractClientIP(r, deps.Config.TrustProxy))
-			liveHub.Publish("admin", "发布全局公告", created.Title, "success")
+			pushed := broadcastAnnouncementsSync(r.Context())
+			liveHub.Publish("admin", "发布全局公告", fmt.Sprintf("%s（实时推送 %d 端）", created.Title, pushed), "success")
+			w.Header().Set("X-Liuxia-Pushed-Clients", strconv.Itoa(pushed))
 			writeJSON(w, http.StatusCreated, created)
 		})))
 
@@ -1303,7 +1636,9 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "announcement.update", updated.Title, updated, extractClientIP(r, deps.Config.TrustProxy))
-			liveHub.Publish("admin", "更新全局公告", updated.Title, "info")
+			pushed := broadcastAnnouncementsSync(r.Context())
+			liveHub.Publish("admin", "更新全局公告", fmt.Sprintf("%s（实时同步 %d 端）", updated.Title, pushed), "info")
+			w.Header().Set("X-Liuxia-Pushed-Clients", strconv.Itoa(pushed))
 			writeJSON(w, http.StatusOK, updated)
 		})))
 
@@ -1323,7 +1658,9 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "announcement.delete", fmt.Sprintf("%d", id), map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
-			liveHub.Publish("admin", "删除全局公告", fmt.Sprintf("公告 #%d", id), "info")
+			pushed := broadcastAnnouncementsSync(r.Context())
+			liveHub.Publish("admin", "删除全局公告", fmt.Sprintf("公告 #%d（已同步撤回 %d 端）", id, pushed), "info")
+			w.Header().Set("X-Liuxia-Pushed-Clients", strconv.Itoa(pushed))
 			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 		})))
 	}
@@ -1457,6 +1794,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "release.create", created.VersionName+"-"+created.ABI, map[string]any{"versionCode": created.VersionCode, "sha256": created.SHA256}, extractClientIP(r, deps.Config.TrustProxy))
+			broadcastReleaseSync(r.Context())
 			liveHub.Publish("admin", "发布新版安装包", fmt.Sprintf("v%s (%s)", created.VersionName, created.ABI), "success")
 			writeJSON(w, http.StatusCreated, created)
 		})))
@@ -1483,6 +1821,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "release.update", fmt.Sprintf("%d", id), in, extractClientIP(r, deps.Config.TrustProxy))
+			broadcastReleaseSync(r.Context())
 			liveHub.Publish("admin", "调整版本灰度策略", fmt.Sprintf("版本 #%d", id), "info")
 			writeJSON(w, http.StatusOK, updated)
 		})))
@@ -1503,6 +1842,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			user := auth.AdminUserFromContext(r.Context())
 			_ = deps.Auth.RecordAudit(r.Context(), user, "release.delete", fmt.Sprintf("%d", id), map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+			broadcastReleaseSync(r.Context())
 			liveHub.Publish("admin", "删除历史安装包", fmt.Sprintf("版本 #%d", id), "info")
 			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 		})))

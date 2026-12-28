@@ -88,6 +88,8 @@ import com.liuxia.core.network.EndpointStore
 import com.liuxia.core.network.LiuxiaApiClient
 import com.liuxia.core.network.PiiScrubber
 import com.liuxia.core.network.ReleaseDto
+import com.liuxia.core.ui.LiuxiaAnnouncementBanner
+import com.liuxia.core.ui.LiuxiaAnnouncementItem
 import com.liuxia.core.ui.LiuxiaCardDefaults
 import com.liuxia.core.ui.LiuxiaChoicePill
 import com.liuxia.core.ui.LiuxiaColors
@@ -141,6 +143,7 @@ fun ProfileScreen(
     customAccentArgb: Int = 0xFF1A5D47.toInt(),
     isVisible: Boolean = true,
     announcements: List<AnnouncementDto> = emptyList(),
+    onOpenAnnouncements: () -> Unit = {},
     onRefreshAnnouncements: () -> Unit = {},
     onToggleStrictLanOnly: (Boolean) -> Unit,
     onUpdateSaveTreeUri: (Uri?) -> Unit,
@@ -265,47 +268,22 @@ fun ProfileScreen(
             )
         }
 
-        // Official Announcements pushed from Admin Console (shows all active notices)
+        // Redesigned Editorial Official Announcement Banner (real-time WS synced, tap to open full reader)
         if (announcements.isNotEmpty()) {
             item {
-                val topNotice = announcements.first()
-                LiuxiaSectionCard(
-                    title = topNotice.title.ifBlank { "官方公告" },
-                    subtitle = topNotice.content,
-                    leadingIcon = Icons.Rounded.Campaign,
-                    iconTint = when (topNotice.level.lowercase()) {
-                        "urgent" -> MaterialTheme.colorScheme.error
-                        "warning" -> MaterialTheme.colorScheme.tertiary
-                        else -> MaterialTheme.colorScheme.primary
-                    }
-                ) {
-                    if (announcements.size > 1) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            announcements.drop(1).forEach { item ->
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainer
-                                ) {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                                    ) {
-                                        if (item.title.isNotBlank()) {
-                                            Text(item.title, style = MaterialTheme.typography.labelLarge)
-                                        }
-                                        Text(
-                                            item.content,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                LiuxiaAnnouncementBanner(
+                    announcements = announcements.map { ann ->
+                        LiuxiaAnnouncementItem(
+                            id = ann.id,
+                            title = ann.title,
+                            content = ann.content,
+                            level = ann.level,
+                            targetVersion = ann.targetVersion,
+                            updatedAt = ann.updatedAt
+                        )
+                    },
+                    onClick = onOpenAnnouncements
+                )
             }
         }
 

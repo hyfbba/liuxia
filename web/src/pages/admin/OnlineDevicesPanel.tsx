@@ -52,14 +52,12 @@ export function OnlineDevicesPanel() {
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
-  // Mirror shared live context immediately when SSE/heartbeat arrives
+  // Mirror shared live context immediately whenever SSE presence_sync or dashboard push arrives
   useEffect(() => {
-    if (live.dashboard?.onlineDevices) {
-      setDevices(live.onlineDevices);
-      setSummary(live.onlineSummary);
-      setSyncedAtMs(Date.now());
-    }
-  }, [live.onlineDevices, live.onlineSummary, live.dashboard]);
+    setDevices(live.onlineDevices);
+    setSummary(live.onlineSummary);
+    setSyncedAtMs(Date.now());
+  }, [live.onlineDevices, live.onlineSummary]);
 
   // Direct silent refresh when devices tick bumps (e.g., SSE presence/signal event)
   const fetchOnline = (silent = false) => {
@@ -167,11 +165,15 @@ export function OnlineDevicesPanel() {
     setError('');
     setNotice('');
     try {
-      await api.adminSendDeviceCommand(d.deviceId, {
+      const res = await api.adminSendDeviceCommand(d.deviceId, {
         type: 'request_diag',
         message: '管理员远程请求上传最新脱敏诊断日志'
       });
-      setNotice(`已向「${d.deviceName}」下发诊断拉取指令，设备将在下次心跳（约 25 秒内）自动上传最新日志至「智能日志」`);
+      setNotice(
+        res.deliveredLive
+          ? `已秒级直达「${d.deviceName}」，设备正在自动上传最新诊断日志至「智能日志」`
+          : `已向「${d.deviceName}」下发诊断拉取指令，设备联网响应后将自动上传`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : '下发远程指令失败');
     } finally {
@@ -186,11 +188,15 @@ export function OnlineDevicesPanel() {
     setError('');
     setNotice('');
     try {
-      await api.adminSendDeviceCommand(d.deviceId, {
+      const res = await api.adminSendDeviceCommand(d.deviceId, {
         type: 'toast_notice',
         message: msg.trim()
       });
-      setNotice(`已向「${d.deviceName}」推送实时提醒，对方将在下次心跳时立即收到`);
+      setNotice(
+        res.deliveredLive
+          ? `已秒级实时送达「${d.deviceName}」屏幕提醒`
+          : `已向「${d.deviceName}」写入提醒队列，设备活跃时即刻展示`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : '发送提醒失败');
     } finally {
