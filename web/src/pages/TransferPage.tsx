@@ -735,7 +735,7 @@ export function TransferPage({
               <span>离线加解密</span>
             </button>
             {onOpenFeedback && (
-              <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenFeedback}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenFeedback}>
                 <span>问题反馈</span>
               </button>
             )}

@@ -182,7 +182,7 @@ export function HomeQuickToolsBand({
               全部运算均在当前浏览器本地执行，绝不上传任何文件；照片去定位、证件水印与离线加密均可直接保存到本机。
             </p>
           </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', flexShrink: 0, alignItems: 'center' }}>
             <button
               type="button"
               className="btn btn-primary btn-sm"
@@ -353,7 +353,7 @@ export function HomeQuickToolsBand({
                     </div>
                   )}
 
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', flexShrink: 0, alignItems: 'center' }}>
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
@@ -433,7 +433,7 @@ export function HomeQuickToolsBand({
                     {hashCompareState === 'match' && <span className="badge badge-success">校验完全一致</span>}
                     {hashCompareState === 'mismatch' && <span className="badge badge-danger">指纹不一致</span>}
                   </div>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', flexShrink: 0, alignItems: 'center' }}>
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
@@ -487,7 +487,7 @@ export function HomeQuickToolsBand({
                       </button>
                     ))}
                   </div>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', flexShrink: 0, alignItems: 'center' }}>
                     <button type="button" className="btn btn-primary btn-sm" disabled={Boolean(qrError)} onClick={downloadQrPng}>
                       保存高清二维码图片
                     </button>
