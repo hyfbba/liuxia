@@ -11,6 +11,7 @@ interface HomeQuickToolsBandProps {
   onOpenWatermark: () => void;
   onOpenCompress: () => void;
   onOpenVault: () => void;
+  onOpenPdf?: () => void;
   onOpenTransfer: () => void;
   onTrackTool?: (detail: string) => void;
 }
@@ -38,6 +39,7 @@ export function HomeQuickToolsBand({
   onOpenWatermark,
   onOpenCompress,
   onOpenVault,
+  onOpenPdf,
   onOpenTransfer,
   onTrackTool
 }: HomeQuickToolsBandProps) {
@@ -203,6 +205,19 @@ export function HomeQuickToolsBand({
               <IconSparkClean size={14} />
               <span>去定位与压缩</span>
             </button>
+            {onOpenPdf && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  onTrackTool?.('打开本地 PDF 与拼长图工坊');
+                  onOpenPdf();
+                }}
+              >
+                <IconShield size={14} />
+                <span>PDF / 拼长图</span>
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-outline btn-sm"

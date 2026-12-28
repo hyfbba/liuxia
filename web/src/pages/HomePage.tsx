@@ -6,6 +6,7 @@ import { HeroKineticStage } from '../components/HeroKineticStage';
 import { HomeQuickToolsBand } from '../components/HomeQuickToolsBand';
 import { ProductMatrixAccordion } from '../components/ProductMatrixAccordion';
 import { ImageCompressModal } from '../components/ImageCompressModal';
+import { PdfStudioModal } from '../components/PdfStudioModal';
 import { WatermarkStudioModal } from '../components/WatermarkStudioModal';
 import { VaultDrawer } from '../components/VaultDrawer';
 import { useScrollReveal } from '../hooks/useScrollReveal';
@@ -84,6 +85,7 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload, onTrack
   const [watermarkOpen, setWatermarkOpen] = useState(false);
   const [compressOpen, setCompressOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
+  const [pdfOpen, setPdfOpen] = useState(false);
 
   const versionText = latestRelease ? `v${latestRelease.versionName}` : '最新版';
   const sizeText = latestRelease ? formatBytes(latestRelease.fileSize) : '精简轻量化包体';
@@ -176,6 +178,7 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload, onTrack
       <HomeQuickToolsBand
         onOpenWatermark={() => setWatermarkOpen(true)}
         onOpenCompress={() => setCompressOpen(true)}
+        onOpenPdf={() => setPdfOpen(true)}
         onOpenVault={() => setVaultOpen(true)}
         onOpenTransfer={() => onNavigate('/transfer')}
         onTrackTool={onTrackTool}
@@ -452,6 +455,7 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload, onTrack
       </div>
       <WatermarkStudioModal open={watermarkOpen} connected={false} onClose={() => setWatermarkOpen(false)} />
       <ImageCompressModal open={compressOpen} connected={false} onClose={() => setCompressOpen(false)} />
+      <PdfStudioModal open={pdfOpen} connected={false} onClose={() => setPdfOpen(false)} />
       <VaultDrawer open={vaultOpen} onClose={() => setVaultOpen(false)} />
     </main>
   );

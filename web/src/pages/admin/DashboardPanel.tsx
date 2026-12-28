@@ -58,7 +58,15 @@ const AUDIT_SHORT: Record<string, string> = {
   'crash.group.update': '批量处置问题聚合组',
   'crash.batch_update': '批量更新异常工单',
   'crash.delete': '删除诊断记录',
-  'crash.prune': '清理已解决日志'
+  'crash.prune': '清理已解决日志',
+  'device.command': '向在线设备下发远程指令',
+  'feedback.update': '处理用户反馈工单',
+  'feedback.delete': '删除用户反馈工单',
+  'security.blocklist.add': '新增来源地址封禁',
+  'security.blocklist.remove': '解除来源地址封禁',
+  'alerts.config.update': '更新异常告警推送配置',
+  'maintenance.retention.update': '更新日志保留策略',
+  'maintenance.prune': '执行过期运维日志清理'
 };
 
 const LIVE_KIND_LABEL: Record<string, string> = {
@@ -68,6 +76,7 @@ const LIVE_KIND_LABEL: Record<string, string> = {
   signal: '互传',
   relay: '中继',
   diagnostic: '诊断',
+  feedback: '反馈',
   admin: '运维'
 };
 

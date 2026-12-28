@@ -7,8 +7,10 @@ interface FileDropInputProps {
   label: string;
   hint?: string;
   accept?: string;
-  file: File | null;
-  onChange: (file: File | null) => void;
+  multiple?: boolean;
+  file?: File | null;
+  onChange?: (file: File | null) => void;
+  onFilesSelect?: (files: File[]) => void;
 }
 
 export function FileDropInput({
@@ -16,8 +18,10 @@ export function FileDropInput({
   label,
   hint = '支持点击选择或直接将文件拖拽到此区域',
   accept,
-  file,
-  onChange
+  multiple = false,
+  file = null,
+  onChange,
+  onFilesSelect
 }: FileDropInputProps) {
   const autoId = useId();
   const inputId = id || autoId;
@@ -30,11 +34,21 @@ export function FileDropInput({
     }
   }, [file]);
 
+  const emitSelected = (list: FileList | null) => {
+    const arr = Array.from(list || []);
+    if (multiple && onFilesSelect) {
+      if (arr.length > 0) onFilesSelect(arr);
+      if (inputRef.current) inputRef.current.value = '';
+      return;
+    }
+    onChange?.(arr[0] || null);
+  };
+
   const handleClear = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     if (inputRef.current) inputRef.current.value = '';
-    onChange(null);
+    onChange?.(null);
   };
 
   return (
@@ -50,8 +64,7 @@ export function FileDropInput({
         onDrop={(e) => {
           e.preventDefault();
           setDragging(false);
-          const dropped = e.dataTransfer.files?.[0] || null;
-          if (dropped) onChange(dropped);
+          emitSelected(e.dataTransfer.files);
         }}
         onClick={() => inputRef.current?.click()}
       >
@@ -60,9 +73,10 @@ export function FileDropInput({
           id={inputId}
           type="file"
           accept={accept}
+          multiple={multiple}
           className="visually-hidden"
           onClick={(e) => e.stopPropagation()}
-          onChange={(e) => onChange(e.target.files?.[0] || null)}
+          onChange={(e) => emitSelected(e.target.files)}
         />
 
         <span className="file-picker-icon" aria-hidden="true">

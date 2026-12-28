@@ -6,6 +6,7 @@ type PeerInfo struct {
 	PeerID     string `json:"peerId"`
 	Name       string `json:"name"`
 	DeviceType string `json:"deviceType"`
+	ClientKey  string `json:"clientKey,omitempty"`
 }
 
 type Message struct {

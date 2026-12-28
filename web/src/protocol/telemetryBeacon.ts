@@ -1,4 +1,4 @@
-import { api, type PingVisitPayload } from '../api/client';
+import { api, type DeviceCommandInfo, type PingVisitPayload } from '../api/client';
 
 interface NavigatorWithExtras extends Navigator {
   deviceMemory?: number;
@@ -27,6 +27,28 @@ export function getOrCreateVisitorId(): string {
   }
 }
 
+export function detectFriendlyDeviceLabel(): string {
+  if (typeof navigator === 'undefined') return '网页终端';
+  const ua = navigator.userAgent || '';
+  const os = /Windows/i.test(ua)
+    ? 'Windows'
+    : /Android/i.test(ua)
+      ? 'Android'
+      : /Linux/i.test(ua)
+        ? 'Linux'
+        : /Macintosh|Mac OS/i.test(ua)
+          ? 'macOS'
+          : '桌面端';
+  const browser = /Edg\//i.test(ua)
+    ? 'Edge'
+    : /Chrome\//i.test(ua) && !/Edg\//i.test(ua)
+      ? 'Chrome'
+      : /Firefox\//i.test(ua)
+        ? 'Firefox'
+        : '浏览器';
+  return `${os} · ${browser}`;
+}
+
 export function collectBrowserContext(): Omit<PingVisitPayload, 'path' | 'eventType' | 'actionDetail' | 'dwellSec'> {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') {
     return {};
@@ -50,7 +72,7 @@ export function collectBrowserContext(): Omit<PingVisitPayload, 'path' | 'eventT
 
   const conn = nav.connection;
   const netRaw = conn?.type && conn.type !== 'unknown' ? conn.type : conn?.effectiveType || '';
-  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(nav.userAgent || '');
+  const isMobile = /Android|Mobile/i.test(nav.userAgent || '');
 
   return {
     visitorId: getOrCreateVisitorId(),
@@ -101,11 +123,16 @@ export function sendDwellBeacon(path: string, dwellSec: number): void {
   void api.pingVisit(payload);
 }
 
-export function sendPresenceHeartbeat(currentView: string, status: 'online' | 'offline' = 'online'): void {
+export function sendPresenceHeartbeat(
+  currentView: string,
+  status: 'online' | 'background' | 'offline' = 'online',
+  onCommands?: (cmds: DeviceCommandInfo[]) => void
+): void {
   if (typeof window === 'undefined') return;
   const ctx = collectBrowserContext();
   const payload = {
     deviceId: ctx.visitorId || getOrCreateVisitorId(),
+    deviceName: detectFriendlyDeviceLabel(),
     status,
     clientType: ctx.clientType || 'desktop',
     screenRes: ctx.screenRes,
@@ -123,5 +150,9 @@ export function sendPresenceHeartbeat(currentView: string, status: 'online' | 'o
       // fall through to keepalive fetch
     }
   }
-  void api.sendPresence(payload);
+  void api.sendPresence(payload).then((res) => {
+    if (res?.commands && res.commands.length > 0 && onCommands) {
+      onCommands(res.commands);
+    }
+  });
 }

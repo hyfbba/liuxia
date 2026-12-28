@@ -13,9 +13,23 @@ import (
 )
 
 const (
-	presenceDefaultTTL = 75 * time.Second
+	presenceDefaultTTL = 120 * time.Second
 	presenceMaxDevices = 2048
+	commandDefaultTTL  = 5 * time.Minute
 )
+
+// DeviceCommand is an ephemeral in-memory command delivered to an online device on its next heartbeat.
+type DeviceCommand struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"` // request_diag | toast_notice
+	Message  string `json:"message,omitempty"`
+	IssuedAt string `json:"issuedAt"`
+}
+
+type queuedCommand struct {
+	cmd       DeviceCommand
+	expiresAt time.Time
+}
 
 // PresenceInput is submitted by Android apps or Web clients while active in foreground.
 // Held strictly in RAM — zero bytes written to disk.
@@ -90,9 +104,11 @@ type presenceEntry struct {
 
 // OnlinePresenceHub tracks live active clients in memory with TTL expiration (0 disk usage).
 type OnlinePresenceHub struct {
-	mu      sync.RWMutex
-	ttl     time.Duration
-	entries map[string]*presenceEntry
+	mu       sync.RWMutex
+	ttl      time.Duration
+	entries  map[string]*presenceEntry
+	commands map[string][]queuedCommand
+	cmdSeq   int64
 }
 
 func NewOnlinePresenceHub(ttl time.Duration) *OnlinePresenceHub {
@@ -100,9 +116,65 @@ func NewOnlinePresenceHub(ttl time.Duration) *OnlinePresenceHub {
 		ttl = presenceDefaultTTL
 	}
 	return &OnlinePresenceHub{
-		ttl:     ttl,
-		entries: make(map[string]*presenceEntry),
+		ttl:      ttl,
+		entries:  make(map[string]*presenceEntry),
+		commands: make(map[string][]queuedCommand),
 	}
+}
+
+// QueueCommand enqueues an ephemeral in-memory command for a currently tracked device.
+func (h *OnlinePresenceHub) QueueCommand(deviceID, cmdType, message string) (DeviceCommand, bool) {
+	id := clipRunes(deviceID, 64)
+	if id == "" {
+		return DeviceCommand{}, false
+	}
+	switch cmdType {
+	case "request_diag", "toast_notice":
+	default:
+		return DeviceCommand{}, false
+	}
+	now := time.Now().UTC()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.cmdSeq++
+	cmd := DeviceCommand{
+		ID:       "cmd_" + itoa(int(h.cmdSeq)),
+		Type:     cmdType,
+		Message:  clipRunes(message, 160),
+		IssuedAt: now.Format(time.RFC3339),
+	}
+	list := h.commands[id]
+	if len(list) >= 8 {
+		list = list[len(list)-7:]
+	}
+	h.commands[id] = append(list, queuedCommand{cmd: cmd, expiresAt: now.Add(commandDefaultTTL)})
+	return cmd, true
+}
+
+// PopCommands returns and removes all unexpired commands queued for deviceID.
+func (h *OnlinePresenceHub) PopCommands(deviceID string) []DeviceCommand {
+	id := clipRunes(deviceID, 64)
+	if id == "" {
+		return nil
+	}
+	now := time.Now().UTC()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	queued := h.commands[id]
+	if len(queued) == 0 {
+		return nil
+	}
+	delete(h.commands, id)
+	out := make([]DeviceCommand, 0, len(queued))
+	for _, q := range queued {
+		if now.Before(q.expiresAt) {
+			out = append(out, q.cmd)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func clipRunes(s string, max int) string {

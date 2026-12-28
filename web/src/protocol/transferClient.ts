@@ -25,12 +25,14 @@ export interface DiscoveredPeer {
   peerId: string;
   name: string;
   deviceType: 'android' | 'desktop' | 'mobile';
+  clientKey?: string;
 }
 
 export interface IncomingPairRequest {
   fromPeerId: string;
   fromName: string;
   fromDeviceType: string;
+  fromClientKey?: string;
 }
 
 export interface FileOfferItem {
@@ -92,6 +94,7 @@ export interface TransferClientCallbacks {
     connected: boolean;
     peerName: string;
     remoteDeviceType?: string;
+    remoteClientKey?: string;
     channelMode: ChannelMode;
     sessionId: string;
     serverRelayBytes: number;
@@ -203,6 +206,7 @@ export class TransferClient {
 
   private peerId = '';
   private clientId = getOrCreateStableClientId();
+  private lastPeersById = new Map<string, DiscoveredPeer>();
   private deviceName: string;
   private deviceType: 'desktop' | 'mobile';
   private sessionId = '';
@@ -716,10 +720,12 @@ export class TransferClient {
   }
 
   private emitSessionState(connected: boolean): void {
+    const remoteKey = this.lastPeersById.get(this.remotePeerId)?.clientKey || undefined;
     this.callbacks.onSessionState?.({
       connected,
       peerName: this.remotePeerName,
       remoteDeviceType: this.remoteDeviceType || undefined,
+      remoteClientKey: remoteKey,
       channelMode: this.channelMode,
       sessionId: this.sessionId,
       serverRelayBytes: this.serverRelayBytes,
@@ -798,16 +804,26 @@ export class TransferClient {
           pairExpiresAt: Number(msg.pairExpiresAt || 0)
         });
         break;
-      case 'PEERS':
-        this.callbacks.onPeers?.((msg.peers as DiscoveredPeer[]) || []);
+      case 'PEERS': {
+        const list = (msg.peers as DiscoveredPeer[]) || [];
+        this.lastPeersById.clear();
+        for (const p of list) {
+          this.lastPeersById.set(p.peerId, p);
+        }
+        this.callbacks.onPeers?.(list);
         break;
-      case 'PAIR_REQUEST':
+      }
+      case 'PAIR_REQUEST': {
+        const fromId = String(msg.fromPeerId || '');
+        const known = this.lastPeersById.get(fromId);
         this.callbacks.onPairRequest?.({
-          fromPeerId: String(msg.fromPeerId || ''),
+          fromPeerId: fromId,
           fromName: String(msg.fromName || '未知设备'),
-          fromDeviceType: String(msg.fromDeviceType || 'android')
+          fromDeviceType: String(msg.fromDeviceType || 'android'),
+          fromClientKey: known?.clientKey
         });
         break;
+      }
       case 'PAIR_REJECT':
         this.callbacks.onError?.(String(msg.message || '对方拒绝了配对请求'));
         break;

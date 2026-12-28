@@ -178,9 +178,16 @@ export interface OnlineDevicesResponse {
   serverTime: string;
 }
 
+export interface DeviceCommandInfo {
+  id: string;
+  type: 'request_diag' | 'toast_notice' | string;
+  message?: string;
+  issuedAt: string;
+}
+
 export interface PresenceHeartbeatPayload {
   deviceId?: string;
-  status?: 'online' | 'offline';
+  status?: 'online' | 'background' | 'offline';
   deviceName?: string;
   clientType?: 'android' | 'desktop' | 'mobile' | string;
   brand?: string;
@@ -190,6 +197,71 @@ export interface PresenceHeartbeatPayload {
   hardwareSpec?: string;
   networkType?: string;
   currentView?: string;
+}
+
+export interface FeedbackItemInfo {
+  id: number;
+  category: 'bug' | 'feature' | 'experience' | 'other' | string;
+  content: string;
+  contact: string;
+  clientType: string;
+  appVersion: string;
+  deviceModel: string;
+  ip: string;
+  province: string;
+  status: 'open' | 'reviewing' | 'resolved' | 'closed' | string;
+  adminReply: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BlockedIpInfo {
+  id: number;
+  ip: string;
+  reason: string;
+  hitCount: number;
+  lastHitAt: string;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface AlertConfigInfo {
+  enabled: boolean;
+  provider: 'feishu' | 'dingtalk' | 'wecom' | 'generic' | string;
+  webhookUrl: string;
+  notifyCrash: boolean;
+  notifyLoginFail: boolean;
+  notifyFeedback: boolean;
+  notifyRelay: boolean;
+  updatedAt?: string;
+}
+
+export interface AlertHistoryInfo {
+  id: number;
+  eventType: string;
+  title: string;
+  content: string;
+  status: string;
+  errorMsg: string;
+  createdAt: string;
+}
+
+export interface RetentionSettingsInfo {
+  usageDays: number;
+  auditDays: number;
+  crashDays: number;
+  alertDays: number;
+  autoEnabled: boolean;
+  lastPrunedAt?: string;
+  updatedAt?: string;
+}
+
+export interface PruneResultInfo {
+  usageDeleted: number;
+  auditDeleted: number;
+  crashDeleted: number;
+  alertDeleted: number;
+  prunedAt: string;
 }
 
 export interface AdminSessionEntry {
@@ -404,6 +476,8 @@ export interface DashboardData {
   diagnostics?: DiagnosticsSummary;
   analytics?: AnalyticsSummary;
   activeAnnouncements?: number;
+  openFeedbackCount?: number;
+  blockedIpCount?: number;
   runtimeHistory?: RuntimeSampleInfo[];
   system?: {
     uptimeSec: number;
@@ -518,14 +592,34 @@ export const api = {
     }).catch(() => {});
   },
 
-  sendPresence: (payload: PresenceHeartbeatPayload) => {
-    return fetch('/api/v1/public/presence', {
+  sendPresence: async (payload: PresenceHeartbeatPayload): Promise<{ status?: string; deviceId?: string; commands?: DeviceCommandInfo[] } | null> => {
+    try {
+      const res = await fetch('/api/v1/public/presence', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive: payload.status === 'offline'
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as { status?: string; deviceId?: string; commands?: DeviceCommandInfo[] };
+    } catch {
+      return null;
+    }
+  },
+
+  submitPublicFeedback: (body: {
+    category: string;
+    content: string;
+    contact?: string;
+    clientType?: string;
+    appVersion?: string;
+    deviceModel?: string;
+  }) =>
+    requestJSON<FeedbackItemInfo>('/api/v1/public/feedback', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      keepalive: payload.status === 'offline'
-    }).catch(() => {});
-  },
+      body: JSON.stringify(body)
+    }),
 
   getLatestRelease: (abi = 'arm64-v8a') =>
     requestJSON<ReleaseInfo>(`/api/v1/public/latest?abi=${encodeURIComponent(abi)}`),
@@ -559,6 +653,15 @@ export const api = {
     }),
   adminDashboard: () => requestJSON<DashboardData>('/api/v1/admin/dashboard'),
   adminOnlineDevices: () => requestJSON<OnlineDevicesResponse>('/api/v1/admin/devices/online'),
+  adminSendDeviceCommand: (deviceId: string, body: { type: 'request_diag' | 'toast_notice'; message?: string }) =>
+    requestJSON<{ status: string; command: DeviceCommandInfo }>(
+      `/api/v1/admin/devices/${encodeURIComponent(deviceId)}/command`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      }
+    ),
   adminDisconnectSignalingPeer: (peerId: string) =>
     requestJSON<{ status: string }>(`/api/v1/admin/signaling/peers/${encodeURIComponent(peerId)}`, {
       method: 'DELETE'
@@ -718,5 +821,48 @@ export const api = {
   adminDeleteAnnouncement: (id: number) =>
     requestJSON<{ status: string }>(`/api/v1/admin/announcements/${id}`, { method: 'DELETE' }),
 
-  adminListAuditLogs: () => requestJSON<{ logs: AuditLogInfo[] }>('/api/v1/admin/audit-logs')
+  adminListAuditLogs: () => requestJSON<{ logs: AuditLogInfo[] }>('/api/v1/admin/audit-logs'),
+
+  adminListFeedback: (status = 'all', limit = 150) =>
+    requestJSON<{ items: FeedbackItemInfo[]; openCount: number }>(
+      `/api/v1/admin/feedback?status=${encodeURIComponent(status)}&limit=${limit}`
+    ),
+  adminUpdateFeedback: (id: number, body: { status: string; adminReply: string }) =>
+    requestJSON<FeedbackItemInfo>(`/api/v1/admin/feedback/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }),
+  adminDeleteFeedback: (id: number) =>
+    requestJSON<{ status: string }>(`/api/v1/admin/feedback/${id}`, { method: 'DELETE' }),
+
+  adminListBlocklist: () => requestJSON<{ items: BlockedIpInfo[]; activeCount: number }>('/api/v1/admin/security/blocklist'),
+  adminAddBlocklist: (body: { ip: string; reason: string; ttlHours?: number }) =>
+    requestJSON<BlockedIpInfo>('/api/v1/admin/security/blocklist', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }),
+  adminRemoveBlocklist: (id: number) =>
+    requestJSON<{ status: string; ip: string }>(`/api/v1/admin/security/blocklist/${id}`, { method: 'DELETE' }),
+
+  adminGetAlertConfig: () => requestJSON<AlertConfigInfo>('/api/v1/admin/alerts/config'),
+  adminUpdateAlertConfig: (cfg: AlertConfigInfo) =>
+    requestJSON<AlertConfigInfo>('/api/v1/admin/alerts/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(cfg)
+    }),
+  adminTestAlert: () => requestJSON<{ status: string }>('/api/v1/admin/alerts/test', { method: 'POST' }),
+  adminListAlertHistory: (limit = 40) =>
+    requestJSON<{ items: AlertHistoryInfo[] }>(`/api/v1/admin/alerts/history?limit=${limit}`),
+
+  adminGetRetention: () => requestJSON<RetentionSettingsInfo>('/api/v1/admin/maintenance/retention'),
+  adminUpdateRetention: (cfg: RetentionSettingsInfo) =>
+    requestJSON<RetentionSettingsInfo>('/api/v1/admin/maintenance/retention', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(cfg)
+    }),
+  adminPruneData: () => requestJSON<PruneResultInfo>('/api/v1/admin/maintenance/prune', { method: 'POST' })
 };

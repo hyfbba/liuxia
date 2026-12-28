@@ -138,3 +138,71 @@ CREATE TABLE IF NOT EXISTS ip_geo_cache (
     isp TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ip_blocklist (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ip TEXT NOT NULL UNIQUE,
+    reason TEXT NOT NULL DEFAULT '',
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    last_hit_at TEXT NOT NULL DEFAULT '',
+    expires_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ip_blocklist_ip
+    ON ip_blocklist(ip);
+
+CREATE TABLE IF NOT EXISTS user_feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL DEFAULT 'experience',
+    content TEXT NOT NULL,
+    contact TEXT NOT NULL DEFAULT '',
+    client_type TEXT NOT NULL DEFAULT 'desktop',
+    app_version TEXT NOT NULL DEFAULT '',
+    device_model TEXT NOT NULL DEFAULT '',
+    ip TEXT NOT NULL DEFAULT '',
+    province TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    admin_reply TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_feedback_status
+    ON user_feedback(status, id DESC);
+
+CREATE TABLE IF NOT EXISTS alert_configs (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    provider TEXT NOT NULL DEFAULT 'feishu',
+    webhook_url TEXT NOT NULL DEFAULT '',
+    notify_crash INTEGER NOT NULL DEFAULT 1,
+    notify_login_fail INTEGER NOT NULL DEFAULT 1,
+    notify_feedback INTEGER NOT NULL DEFAULT 1,
+    notify_relay INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alert_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'sent',
+    error_msg TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_alert_history_created
+    ON alert_history(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS retention_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    usage_days INTEGER NOT NULL DEFAULT 90,
+    audit_days INTEGER NOT NULL DEFAULT 90,
+    crash_days INTEGER NOT NULL DEFAULT 60,
+    alert_days INTEGER NOT NULL DEFAULT 30,
+    auto_enabled INTEGER NOT NULL DEFAULT 1,
+    last_pruned_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);

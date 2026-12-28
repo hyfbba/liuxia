@@ -364,10 +364,17 @@ func (h *Hub) broadcastLANPeers(lanGroup string) {
 			if candidate.id == recipient.id {
 				continue
 			}
+			clientKey := ""
+			if rawKey := candidate.visitorID; rawKey != "" {
+				clientKey = h.hashLAN("dev:" + rawKey)
+			} else if candidate.clientID != "" {
+				clientKey = h.hashLAN("dev:" + candidate.clientID)
+			}
 			others = append(others, PeerInfo{
 				PeerID:     candidate.id,
 				Name:       candidate.name,
 				DeviceType: candidate.deviceType,
+				ClientKey:  clientKey,
 			})
 		}
 		_ = recipient.send(Message{

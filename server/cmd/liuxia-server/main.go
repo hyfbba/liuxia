@@ -11,15 +11,18 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/liuxia/server/internal/alerts"
 	"github.com/liuxia/server/internal/analytics"
 	"github.com/liuxia/server/internal/announcements"
 	"github.com/liuxia/server/internal/auth"
 	"github.com/liuxia/server/internal/cloudcfg"
 	"github.com/liuxia/server/internal/config"
+	"github.com/liuxia/server/internal/feedback"
 	"github.com/liuxia/server/internal/httpapi"
 	"github.com/liuxia/server/internal/relay"
 	"github.com/liuxia/server/internal/release"
 	"github.com/liuxia/server/internal/resources"
+	"github.com/liuxia/server/internal/security"
 	"github.com/liuxia/server/internal/signaling"
 	"github.com/liuxia/server/internal/store"
 	"github.com/liuxia/server/internal/telemetry"
@@ -62,6 +65,21 @@ func main() {
 	telSvc := telemetry.NewService(db)
 	analyticsSvc := analytics.NewService(db)
 	annSvc := announcements.NewService(db)
+	fbSvc := feedback.NewService(db)
+	blSvc := security.NewBlocklistService(db)
+	alertSvc := alerts.NewService(db)
+
+	go func() {
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for range ticker.C {
+			if cfgRet, err := db.GetRetentionSettings(); err == nil && cfgRet.AutoEnabled {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				_, _ = db.PruneOldData(ctx)
+				cancel()
+			}
+		}
+	}()
 
 	handler := httpapi.NewHandler(httpapi.Deps{
 		Config:        cfg,
@@ -75,6 +93,9 @@ func main() {
 		Telemetry:     telSvc,
 		Analytics:     analyticsSvc,
 		Announcements: annSvc,
+		Feedback:      fbSvc,
+		Blocklist:     blSvc,
+		Alerts:        alertSvc,
 		StartedAt:     time.Now(),
 	})
 

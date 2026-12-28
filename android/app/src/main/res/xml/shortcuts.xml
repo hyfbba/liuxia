@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="scan_transfer"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_scan_short"
+        android:shortcutLongLabel="@string/shortcut_scan_long">
+        <intent
+            android:action="com.liuxia.app.action.SCAN_TRANSFER"
+            android:targetPackage="com.liuxia.app"
+            android:targetClass="com.liuxia.app.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="doc_studio"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_doc_short"
+        android:shortcutLongLabel="@string/shortcut_doc_long">
+        <intent
+            android:action="com.liuxia.app.action.DOC_STUDIO"
+            android:targetPackage="com.liuxia.app"
+            android:targetClass="com.liuxia.app.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="lan_transfer"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher_round"
+        android:shortcutShortLabel="@string/shortcut_transfer_short"
+        android:shortcutLongLabel="@string/shortcut_transfer_long">
+        <intent
+            android:action="com.liuxia.app.action.TRANSFER"
+            android:targetPackage="com.liuxia.app"
+            android:targetClass="com.liuxia.app.MainActivity" />
+    </shortcut>
+</shortcuts>

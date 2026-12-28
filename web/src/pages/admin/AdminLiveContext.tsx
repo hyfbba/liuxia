@@ -23,11 +23,13 @@ export interface LiveTicks {
   devices: number;
   analytics: number;
   crashes: number;
+  feedback: number;
   announcements: number;
   releases: number;
   resources: number;
   cloud: number;
   security: number;
+  ops: number;
 }
 
 const INITIAL_TICKS: LiveTicks = {
@@ -36,11 +38,13 @@ const INITIAL_TICKS: LiveTicks = {
   devices: 0,
   analytics: 0,
   crashes: 0,
+  feedback: 0,
   announcements: 0,
   releases: 0,
   resources: 0,
   cloud: 0,
-  security: 0
+  security: 0,
+  ops: 0
 };
 
 const EMPTY_ONLINE_SUMMARY: OnlineSummaryInfo = {
@@ -152,7 +156,7 @@ export function AdminLiveProvider({
 
     const has = (k: string) => kinds.includes(k);
     const needDash =
-      has('presence') || has('signal') || has('relay') || has('visit') || has('download') || has('diagnostic') || has('admin');
+      has('presence') || has('signal') || has('relay') || has('visit') || has('download') || has('diagnostic') || has('feedback') || has('admin');
 
     setTicks((prev) => ({
       all: prev.all + 1,
@@ -160,11 +164,13 @@ export function AdminLiveProvider({
       devices: prev.devices + (has('presence') || has('signal') || has('relay') ? 1 : 0),
       analytics: prev.analytics + (has('visit') || has('download') || has('signal') || has('relay') || has('presence') || has('admin') ? 1 : 0),
       crashes: prev.crashes + (has('diagnostic') || has('admin') ? 1 : 0),
+      feedback: prev.feedback + (has('feedback') || has('admin') ? 1 : 0),
       announcements: prev.announcements + (has('admin') ? 1 : 0),
       releases: prev.releases + (has('download') || has('admin') ? 1 : 0),
       resources: prev.resources + (has('download') || has('admin') ? 1 : 0),
       cloud: prev.cloud + (has('admin') ? 1 : 0),
-      security: prev.security + (has('admin') ? 1 : 0)
+      security: prev.security + (has('admin') ? 1 : 0),
+      ops: prev.ops + (has('admin') || has('diagnostic') || has('feedback') ? 1 : 0)
     }));
 
     if (needDash) {
@@ -189,11 +195,13 @@ export function AdminLiveProvider({
       devices: prev.devices + 1,
       analytics: prev.analytics + 1,
       crashes: prev.crashes + 1,
+      feedback: prev.feedback + 1,
       announcements: prev.announcements + 1,
       releases: prev.releases + 1,
       resources: prev.resources + 1,
       cloud: prev.cloud + 1,
-      security: prev.security + 1
+      security: prev.security + 1,
+      ops: prev.ops + 1
     }));
     void pullSharedSnapshot(true);
     void api
@@ -231,9 +239,11 @@ export function AdminLiveProvider({
           devices: prev.devices + 1,
           analytics: prev.analytics + 1,
           crashes: prev.crashes + 1,
+          feedback: prev.feedback + 1,
           releases: prev.releases + 1,
           resources: prev.resources + 1,
-          security: prev.security + 1
+          security: prev.security + 1,
+          ops: prev.ops + 1
         }));
       }
     }, 8000);

@@ -1974,6 +1974,25 @@ export function AnalyticsPanel() {
                 type="button"
                 className="btn btn-danger btn-sm"
                 onClick={() => {
+                  const target = detailVisit.ip;
+                  if (!window.confirm(`确认封禁来源地址 ${target}（24 小时）吗？`)) return;
+                  void api
+                    .adminAddBlocklist({ ip: target, reason: '在访客大屏手动封禁异常来源', ttlHours: 24 })
+                    .then(() => {
+                      setNotice(`已封禁来源地址 ${target}（24 小时），可在「安全防护与告警」随时管理`);
+                      setDetailVisit(null);
+                    })
+                    .catch((err) => {
+                      setError(err instanceof Error ? err.message : '封禁来源地址失败');
+                    });
+                }}
+              >
+                封禁此地址
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={() => {
                   const ipToClear = detailVisit.ip;
                   setDetailVisit(null);
                   openClearDialog('ip', ipToClear);

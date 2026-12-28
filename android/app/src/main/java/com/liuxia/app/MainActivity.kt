@@ -20,6 +20,7 @@ import com.liuxia.core.ui.LiuxiaTheme
 class MainActivity : ComponentActivity() {
     private var incomingShareUrisState = mutableStateOf<List<Uri>>(emptyList())
     private var incomingShareTextState = mutableStateOf<String?>(null)
+    private var shortcutActionState = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -45,6 +46,7 @@ class MainActivity : ComponentActivity() {
             var hapticsEnabled by remember { mutableStateOf(app.endpointStore.isHapticsEnabled()) }
             val incomingShares by incomingShareUrisState
             val incomingShareText by incomingShareTextState
+            val shortcutAction by shortcutActionState
             val systemDark = isSystemInDarkTheme()
             val resolvedDark = when (themeMode) {
                 "dark" -> true
@@ -93,6 +95,10 @@ class MainActivity : ComponentActivity() {
                     onConsumeExternalIncomingText = {
                         incomingShareTextState.value = null
                         clearConsumedShareIntent()
+                    },
+                    shortcutAction = shortcutAction,
+                    onConsumeShortcutAction = {
+                        shortcutActionState.value = null
                     },
                     themeMode = themeMode,
                     themePreset = themePreset,
@@ -147,6 +153,12 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingShareIntent(intent: Intent?) {
         if (intent == null) return
+        when (intent.action) {
+            ACTION_SCAN_TRANSFER, ACTION_DOC_STUDIO, ACTION_TRANSFER -> {
+                shortcutActionState.value = intent.action
+                return
+            }
+        }
         val extracted: List<Uri> = when (intent.action) {
             Intent.ACTION_SEND -> {
                 val single = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -182,5 +194,8 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val KEY_SHARE_URIS = "liuxia_pending_share_uris"
         private const val KEY_SHARE_TEXT = "liuxia_pending_share_text"
+        const val ACTION_SCAN_TRANSFER = "com.liuxia.app.action.SCAN_TRANSFER"
+        const val ACTION_DOC_STUDIO = "com.liuxia.app.action.DOC_STUDIO"
+        const val ACTION_TRANSFER = "com.liuxia.app.action.TRANSFER"
     }
 }

@@ -31,9 +31,11 @@ import { ReleasesPanel } from './ReleasesPanel';
 import { ResourcesPanel } from './ResourcesPanel';
 import { CloudConfigPanel } from './CloudConfigPanel';
 import { CrashesPanel } from './CrashesPanel';
+import { FeedbackPanel } from './FeedbackPanel';
 import { AnnouncementsPanel } from './AnnouncementsPanel';
 import { AccountSecurityPanel } from './AccountSecurityPanel';
 import { HealthCheckupPanel } from './HealthCheckupPanel';
+import { SecurityOpsPanel } from './SecurityOpsPanel';
 import {
   ADMIN_THEME_PRESETS,
   AdminAppearanceDrawer,
@@ -49,10 +51,12 @@ export type AdminTab =
   | 'devices'
   | 'analytics'
   | 'crashes'
+  | 'feedback'
   | 'announcements'
   | 'releases'
   | 'resources'
   | 'cloud'
+  | 'security'
   | 'checkup'
   | 'account';
 
@@ -104,6 +108,15 @@ const TAB_ITEMS: TabMeta[] = [
     icon: IconTerminal
   },
   {
+    id: 'feedback',
+    label: '用户反馈工单',
+    shortLabel: '用户反馈',
+    desc: '接收官网与安卓端提交的故障反馈、功能建议并记录处理进度',
+    group: '观测与分析',
+    keywords: '反馈 建议 意见 工单 客服 回复',
+    icon: IconBell
+  },
+  {
     id: 'announcements',
     label: '公告通知管理',
     shortLabel: '公告管理',
@@ -138,6 +151,15 @@ const TAB_ITEMS: TabMeta[] = [
     group: '发布与运营',
     keywords: '云控 降级 机型 适配 液态玻璃 硬编',
     icon: IconSliders
+  },
+  {
+    id: 'security',
+    label: '安全防护与告警',
+    shortLabel: '防护告警',
+    desc: '来源地址黑名单封禁、群机器人异常实时推送、自动清理与脱敏备份',
+    group: '运维与安全',
+    keywords: '封禁 黑名单 告警 推送 飞书 钉钉 备份 清理 保留',
+    icon: IconShield
   },
   {
     id: 'checkup',
@@ -433,9 +455,11 @@ function AdminShellInner({
   const avatarGlyph = (adminUser.trim().slice(0, 1) || '管').toUpperCase();
   const totalOnline = live.onlineSummary.totalOnline;
   const openDiagnostics = live.dashboard?.diagnostics?.openCount ?? live.dashboard?.crashCount ?? 0;
+  const openFeedback = live.dashboard?.openFeedbackCount ?? 0;
+  const blockedIps = live.dashboard?.blockedIpCount ?? 0;
   const activeAnnouncements =
     live.dashboard?.activeAnnouncements ?? live.recentAnnouncements.filter((a) => a.enabled).length;
-  const alertCount = openDiagnostics;
+  const alertCount = openDiagnostics + openFeedback;
 
   const renderBadge = (id: AdminTab) => {
     if (id === 'devices' && totalOnline > 0) {
@@ -443,6 +467,12 @@ function AdminShellInner({
     }
     if (id === 'crashes' && openDiagnostics > 0) {
       return <span className="admin-nav-badge admin-nav-badge-danger">{openDiagnostics}</span>;
+    }
+    if (id === 'feedback' && openFeedback > 0) {
+      return <span className="admin-nav-badge admin-nav-badge-danger">{openFeedback}</span>;
+    }
+    if (id === 'security' && blockedIps > 0) {
+      return <span className="admin-nav-badge">{blockedIps}</span>;
     }
     if (id === 'announcements' && activeAnnouncements > 0) {
       return <span className="admin-nav-badge">{activeAnnouncements}</span>;
@@ -618,6 +648,18 @@ function AdminShellInner({
                         <span className={`badge ${totalOnline > 0 ? 'badge-success' : ''}`}>{totalOnline}</span>
                       </button>
 
+                      <button type="button" className="admin-feed-row" onClick={() => openTab('feedback')}>
+                        <div style={{ display: 'grid', gap: 2 }}>
+                          <span style={{ fontSize: 13, fontWeight: 600 }}>待处理用户反馈工单</span>
+                          <span style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>
+                            {openFeedback > 0 ? `当前有 ${openFeedback} 条用户建议或报障待处理` : '所有用户反馈已处理完毕'}
+                          </span>
+                        </div>
+                        <span className={`badge ${openFeedback > 0 ? 'badge-danger' : 'badge-success'}`}>
+                          {openFeedback}
+                        </span>
+                      </button>
+
                       <button type="button" className="admin-feed-row" onClick={() => openTab('crashes')}>
                         <div style={{ display: 'grid', gap: 2 }}>
                           <span style={{ fontSize: 13, fontWeight: 600 }}>待处理客户端诊断工单</span>
@@ -769,10 +811,12 @@ function AdminShellInner({
                   {tabId === 'devices' && <OnlineDevicesPanel />}
                   {tabId === 'analytics' && <AnalyticsPanel />}
                   {tabId === 'crashes' && <CrashesPanel />}
+                  {tabId === 'feedback' && <FeedbackPanel />}
                   {tabId === 'announcements' && <AnnouncementsPanel />}
                   {tabId === 'releases' && <ReleasesPanel />}
                   {tabId === 'resources' && <ResourcesPanel />}
                   {tabId === 'cloud' && <CloudConfigPanel />}
+                  {tabId === 'security' && <SecurityOpsPanel />}
                   {tabId === 'checkup' && <HealthCheckupPanel onJumpTab={openTab} />}
                   {tabId === 'account' && (
                     <AccountSecurityPanel

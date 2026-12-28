@@ -3120,3 +3120,93 @@ th[aria-sort] .admin-sort-ind {
     grid-template-columns: 1fr;
   }
 }
+
+/* Native accessible <dialog> modals & media lightbox (Modern Web Guidance compliant) */
+dialog.native-modal-dialog {
+  padding: 0;
+  border: 1px solid var(--border-hairline);
+  border-radius: 18px;
+  background: #ffffff;
+  color: var(--ink-primary);
+  box-shadow: 0 24px 64px -16px rgba(17, 18, 21, 0.28);
+  margin: auto;
+  max-inline-size: calc(100vw - 24px);
+  overflow: hidden;
+}
+
+dialog.native-modal-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.native-modal-dialog::backdrop {
+  background: rgba(17, 18, 21, 0.52);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.native-modal-shell {
+  display: flex;
+  flex-direction: column;
+  max-block-size: 90dvh;
+}
+
+.native-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border-block-end: 1px solid var(--border-hairline);
+  background: var(--surface-console);
+}
+
+.native-modal-body {
+  padding: 18px 20px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+}
+
+.native-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 13px 20px;
+  border-block-start: 1px solid var(--border-hairline);
+  background: var(--surface-console);
+}
+
+.media-thumb-btn {
+  padding: 0;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  overflow: hidden;
+  inline-size: 44px;
+  block-size: 44px;
+  flex-shrink: 0;
+  cursor: pointer;
+  background: var(--surface-console);
+  display: grid;
+  place-items: center;
+}
+
+.media-thumb-btn img {
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.trusted-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--brand-celadon-tint);
+  color: var(--brand-celadon);
+}

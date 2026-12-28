@@ -588,7 +588,19 @@ fun TransferScreen(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
-                                            Text(peer.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(peer.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                                if (peer.trusted) {
+                                                    LiuxiaStatusPill(
+                                                        text = "常用设备",
+                                                        containerColor = LiuxiaColors.Success.copy(alpha = 0.14f),
+                                                        contentColor = LiuxiaColors.Success
+                                                    )
+                                                }
+                                            }
                                             Text(
                                                 if (peer.deviceType == "desktop") "电脑网页端" else "移动设备",
                                                 style = MaterialTheme.typography.labelMedium,
@@ -596,13 +608,48 @@ fun TransferScreen(
                                             )
                                         }
                                         LiuxiaPrimaryButton(
-                                            text = "连接",
+                                            text = if (peer.trusted) "一键重连" else "连接",
                                             onClick = { coordinator.requestPairByPeer(peer.peerId) }
                                         )
                                     }
                                 }
                             }
                         }
+                    }
+
+                    LiuxiaSwitchRow(
+                        title = "同网常用设备自动同意配对",
+                        subtitle = "已配对过的熟人电脑再次发起同网连接时自动接受，免手动确认",
+                        checked = state.autoAcceptTrusted,
+                        onCheckedChange = coordinator::setAutoAcceptTrusted
+                    )
+                }
+            }
+        }
+
+        // Incremental New Album Photo Sync Card (when paired with PC)
+        if (isConnected) {
+            item {
+                LiuxiaSectionCard(
+                    title = "增量同步手机新照片到电脑",
+                    subtitle = if (state.pendingNewPhotoCount > 0) {
+                        "检测到上次同步后新增 ${state.pendingNewPhotoCount} 张照片，局域网满速直传（0 服务器流量）"
+                    } else {
+                        "仅同步上次传输后的新增照片，不重复传旧图，彻底替代数据线"
+                    },
+                    leadingIcon = Icons.Rounded.UploadFile,
+                    iconTint = LiuxiaColors.Azure
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        LiuxiaPrimaryButton(
+                            text = if (state.pendingNewPhotoCount > 0) "一键同步 ${state.pendingNewPhotoCount} 张新照片" else "检查并同步新增照片",
+                            onClick = coordinator::syncNewPhotosToPeer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        LiuxiaOutlineButton(
+                            text = "刷新",
+                            onClick = coordinator::refreshPendingNewPhotoCount
+                        )
                     }
                 }
             }

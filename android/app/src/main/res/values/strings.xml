@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">流匣</string>
+    <string name="shortcut_scan_short">扫一扫互传</string>
+    <string name="shortcut_scan_long">扫码快速连接电脑网页</string>
+    <string name="shortcut_doc_short">文档与水印</string>
+    <string name="shortcut_doc_long">打开本地文档扫描与证件水印</string>
+    <string name="shortcut_transfer_short">跨端快传</string>
+    <string name="shortcut_transfer_long">打开局域网跨端文件互传</string>
 </resources>

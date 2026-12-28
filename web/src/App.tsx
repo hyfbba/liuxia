@@ -8,6 +8,12 @@ import { detectCurrentInAppBrowser } from './protocol/ua';
 import { sendDwellBeacon, sendPresenceHeartbeat, sendVisitBeacon } from './protocol/telemetryBeacon';
 import { HomePage } from './pages/HomePage';
 import { TransferPage } from './pages/TransferPage';
+import { FeedbackModal } from './components/FeedbackModal';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
 
 const AdminLayout = lazy(() =>
   import('./pages/admin/AdminLayout').then((m) => ({ default: m.AdminLayout }))
@@ -35,10 +41,38 @@ export function App() {
   });
   const [releaseChecked, setReleaseChecked] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState<string | null>(null);
+  const [remoteNotice, setRemoteNotice] = useState<string | null>(null);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [wechatGuideUrl, setWechatGuideUrl] = useState<string | null>(null);
   const [autoDownloadHandled, setAutoDownloadHandled] = useState(false);
   const inAppKind = detectCurrentInAppBrowser();
   const routeEnteredAtRef = useRef<number>(Date.now());
+
+  // Standard cross-browser PWA install prompt capture (Windows Edge/Chrome & Android)
+  useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const onInstalled = () => setInstallPrompt(null);
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
+  }, []);
+
+  const handleInstallPwa = async () => {
+    if (!installPrompt) return;
+    try {
+      await installPrompt.prompt();
+      await installPrompt.userChoice;
+    } finally {
+      setInstallPrompt(null);
+    }
+  };
 
   useEffect(() => {
     const onPop = () => {
@@ -65,21 +99,33 @@ export function App() {
       .catch(() => setAnnouncements([]));
   }, []);
 
-  // Rich visitor beacon on page enter + foreground online presence heartbeat + deduplicated dwell beacon
+  // Rich visitor beacon on page enter + reliable online presence (keeps open background tabs online!)
   useEffect(() => {
     if (route === '/admin') return;
     const viewLabel = route === '/transfer' ? '网页互传工作台' : '官网首页';
     routeEnteredAtRef.current = Date.now();
+    const handleCommands = (cmds: { type: string; message?: string }[]) => {
+      for (const cmd of cmds) {
+        if (cmd.type === 'toast_notice' && cmd.message) {
+          setRemoteNotice(cmd.message);
+        }
+      }
+    };
     sendVisitBeacon(
       route,
       route === '/transfer' ? 'transfer_enter' : 'web_visit',
       route === '/transfer' ? '进入网页互传工作台' : '访问流匣官网首页'
     );
-    sendPresenceHeartbeat(viewLabel, 'online');
+    sendPresenceHeartbeat(viewLabel, 'online', handleCommands);
 
+    let tickCount = 0;
     const hbTimer = window.setInterval(() => {
+      tickCount += 1;
       if (document.visibilityState === 'visible') {
-        sendPresenceHeartbeat(viewLabel, 'online');
+        sendPresenceHeartbeat(viewLabel, 'online', handleCommands);
+      } else if (tickCount % 2 === 0) {
+        // Keep open background tabs visible (~50s interval, safely within 120s TTL) instead of falsely marking offline
+        sendPresenceHeartbeat(`${viewLabel}（后台标签）`, 'background', handleCommands);
       }
     }, 25000);
 
@@ -93,10 +139,10 @@ export function App() {
     const onVisChange = () => {
       if (document.visibilityState === 'hidden') {
         flushDwell();
-        sendPresenceHeartbeat(viewLabel, 'offline');
+        sendPresenceHeartbeat(`${viewLabel}（后台标签）`, 'background', handleCommands);
       } else {
         routeEnteredAtRef.current = Date.now();
-        sendPresenceHeartbeat(viewLabel, 'online');
+        sendPresenceHeartbeat(viewLabel, 'online', handleCommands);
       }
     };
     const onPageHide = () => {
@@ -104,11 +150,13 @@ export function App() {
       sendPresenceHeartbeat(viewLabel, 'offline');
     };
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('beforeunload', onPageHide);
     document.addEventListener('visibilitychange', onVisChange);
     return () => {
       window.clearInterval(hbTimer);
       flushDwell();
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('beforeunload', onPageHide);
       document.removeEventListener('visibilitychange', onVisChange);
     };
   }, [route]);
@@ -302,6 +350,35 @@ export function App() {
         );
       })()}
 
+      {remoteNotice && route !== '/admin' && (
+        <div
+          role="status"
+          style={{
+            background: 'var(--brand-celadon-tint)',
+            color: 'var(--brand-celadon)',
+            padding: '10px 16px',
+            fontSize: 13,
+            display: 'flex',
+            justifyContent: 'center',
+            alignItems: 'center',
+            gap: 14,
+            flexWrap: 'wrap',
+            borderBlockEnd: '1px solid var(--border-hairline)'
+          }}
+        >
+          <strong>站长实时提醒：</strong>
+          <span>{remoteNotice}</span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            style={{ minBlockSize: 28, padding: '2px 10px' }}
+            onClick={() => setRemoteNotice(null)}
+          >
+            知道了
+          </button>
+        </div>
+      )}
+
       {downloadNotice && route !== '/admin' && (
         <div
           role="status"
@@ -346,7 +423,13 @@ export function App() {
             onTrackTool={(detail) => sendVisitBeacon('/', 'tool_use', detail)}
           />
         )}
-        {route === '/transfer' && <TransferPage search={search} navTick={navTick} />}
+        {route === '/transfer' && (
+          <TransferPage
+            search={search}
+            navTick={navTick}
+            onOpenFeedback={() => setFeedbackOpen(true)}
+          />
+        )}
         {route === '/admin' && (
           <Suspense
             fallback={
@@ -363,8 +446,16 @@ export function App() {
       </div>
 
       {route !== '/admin' && (
-        <EditorialFooter onNavigate={navigate} onTriggerDownload={triggerDownload} />
+        <EditorialFooter
+          onNavigate={navigate}
+          onTriggerDownload={triggerDownload}
+          onOpenFeedback={() => setFeedbackOpen(true)}
+          canInstallPwa={Boolean(installPrompt)}
+          onInstallPwa={() => void handleInstallPwa()}
+        />
       )}
+
+      <FeedbackModal open={feedbackOpen} onClose={() => setFeedbackOpen(false)} />
 
       <WeChatGuideOverlay
         visible={wechatGuideUrl !== null}

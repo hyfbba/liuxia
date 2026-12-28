@@ -64,8 +64,18 @@ enum class AndroidChannelMode(val label: String) {
     RELAY_ZERO_DISK("已手动开启跨网加密转发（0 落盘）")
 }
 
-data class PeerItem(val peerId: String, val name: String, val deviceType: String)
-data class PairRequestBanner(val fromPeerId: String, val fromName: String)
+data class PeerItem(
+    val peerId: String,
+    val name: String,
+    val deviceType: String,
+    val clientKey: String = "",
+    val trusted: Boolean = false
+)
+data class PairRequestBanner(
+    val fromPeerId: String,
+    val fromName: String,
+    val fromClientKey: String = ""
+)
 data class TransferRecord(
     val id: String,
     val name: String,
@@ -99,6 +109,8 @@ data class TransferUiState(
     val saveLocationLabel: String = "下载目录 / 流匣",
     val autoCleanTemp: Boolean = true,
     val deleteSourceAfterSend: Boolean = false,
+    val autoAcceptTrusted: Boolean = false,
+    val pendingNewPhotoCount: Int = 0,
     val queuedExternalShareCount: Int = 0,
     val vpnActive: Boolean = false
 )
@@ -124,7 +136,11 @@ class TransferCoordinator(
     private val recordSeq = AtomicLong(0L)
     private val signalingStarted = AtomicBoolean(false)
     private val signalingConnected = AtomicBoolean(false)
+    private val foregroundActive = AtomicBoolean(true)
     private val lastReconnectAttemptMs = AtomicLong(0L)
+    private var reconnectBackoffMs = 2_000L
+    private var autoReconnectJob: Job? = null
+    private val peersById = ConcurrentHashMap<String, PeerItem>()
     private val queuedShareLock = Any()
     private val queuedExternalShares = mutableListOf<SelectableDeviceItem>()
     private val offlineServer: OfflineLanHttpServer = OfflineLanHttpServer(
@@ -233,7 +249,8 @@ class TransferCoordinator(
             saveLocationLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "系统下载 / 流匣（公共目录）" else "下载目录 / 流匣（应用默认）",
             autoCleanTemp = endpointStore.isAutoCleanTempEnabled(),
             deleteSourceAfterSend = endpointStore.isDeleteSourceAfterSendEnabled(),
-            strictLanOnly = endpointStore.isStrictLanOnlyEnabled()
+            strictLanOnly = endpointStore.isStrictLanOnlyEnabled(),
+            autoAcceptTrusted = endpointStore.isAutoAcceptTrustedEnabled()
         )
     )
     val uiState: StateFlow<TransferUiState> = _uiState.asStateFlow()
@@ -249,6 +266,112 @@ class TransferCoordinator(
         val custom = endpointStore.getCustomDeviceName()
         if (custom.isNotBlank()) return custom
         return "${Build.BRAND} ${Build.MODEL}".trim().ifBlank { "安卓设备" }
+    }
+
+    fun setForegroundActive(active: Boolean) {
+        foregroundActive.set(active)
+        if (!active) {
+            autoReconnectJob?.cancel()
+            autoReconnectJob = null
+        } else {
+            reconnectBackoffMs = 2_000L
+            ensureSignalingConnected()
+            refreshPendingNewPhotoCount()
+        }
+    }
+
+    fun setAutoAcceptTrusted(enabled: Boolean) {
+        endpointStore.setAutoAcceptTrustedEnabled(enabled)
+        _uiState.update { it.copy(autoAcceptTrusted = enabled) }
+    }
+
+    fun refreshPendingNewPhotoCount() {
+        scope.launch {
+            val count = queryNewPhotoItems(limit = 80).size
+            _uiState.update { it.copy(pendingNewPhotoCount = count) }
+        }
+    }
+
+    fun syncNewPhotosToPeer() {
+        scope.launch {
+            val items = queryNewPhotoItems(limit = 80)
+            if (items.isEmpty()) {
+                _uiState.update { it.copy(pendingNewPhotoCount = 0, statusMessage = "相册暂无新增照片需要同步") }
+                return@launch
+            }
+            val mode = _uiState.value.channelMode
+            if (mode != AndroidChannelMode.LAN_WEBRTC && mode != AndroidChannelMode.RELAY_ZERO_DISK) {
+                _uiState.update { it.copy(statusMessage = "请先扫码或配对电脑，再一键增量同步 ${items.size} 张新增照片") }
+                return@launch
+            }
+            val nowSec = System.currentTimeMillis() / 1000L
+            endpointStore.setLastPhotoSyncSec(nowSec)
+            _uiState.update {
+                it.copy(
+                    pendingNewPhotoCount = 0,
+                    statusMessage = "正在局域网增量同步 ${items.size} 张新照片（0 服务器流量）..."
+                )
+            }
+            sendSelectableItems(items)
+        }
+    }
+
+    private fun queryNewPhotoItems(limit: Int = 80): List<SelectableDeviceItem> {
+        val lastSec = endpointStore.getLastPhotoSyncSec()
+        val cutoffSec = if (lastSec > 0L) lastSec else (System.currentTimeMillis() / 1000L) - 86_400L
+        return runCatching {
+            val out = mutableListOf<SelectableDeviceItem>()
+            val projection = arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.SIZE,
+                MediaStore.Images.Media.MIME_TYPE,
+                MediaStore.Images.Media.DATE_ADDED
+            )
+            context.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                "${MediaStore.Images.Media.DATE_ADDED} > ? AND ${MediaStore.Images.Media.SIZE} > 0",
+                arrayOf(cutoffSec.toString()),
+                "${MediaStore.Images.Media.DATE_ADDED} DESC"
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
+                val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.MIME_TYPE)
+                while (cursor.moveToNext() && out.size < limit) {
+                    val id = cursor.getLong(idCol)
+                    val name = cursor.getString(nameCol) ?: "IMG_$id.jpg"
+                    val size = cursor.getLong(sizeCol).coerceAtLeast(0L)
+                    val mime = cursor.getString(mimeCol) ?: "image/jpeg"
+                    val uri = android.content.ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                    out.add(
+                        SelectableDeviceItem(
+                            id = "sync_img_$id",
+                            name = name,
+                            sizeBytes = size,
+                            mimeType = mime,
+                            category = PickerCategory.PHOTOS,
+                            uri = uri
+                        )
+                    )
+                }
+            }
+            out
+        }.getOrDefault(emptyList())
+    }
+
+    private fun scheduleSignalingReconnect() {
+        if (!foregroundActive.get() || signalingConnected.get()) return
+        if (autoReconnectJob?.isActive == true) return
+        val delayMs = reconnectBackoffMs
+        reconnectBackoffMs = (reconnectBackoffMs * 2L).coerceAtMost(15_000L)
+        autoReconnectJob = scope.launch {
+            delay(delayMs)
+            if (foregroundActive.get() && !signalingConnected.get()) {
+                connectSignaling()
+            }
+        }
     }
 
     fun connectSignalingIfNeeded() {
@@ -301,9 +424,10 @@ class TransferCoordinator(
                             myPairCode = "",
                             peers = emptyList(),
                             incomingPairRequest = null,
-                            statusMessage = "信令连接已断开，可点击刷新重连或使用纯内网直连"
+                            statusMessage = "信令波动断开，正在自动重连..."
                         )
                     }
+                    scheduleSignalingReconnect()
                 }
                 override fun onFailure(message: String) {
                     signalingConnected.set(false)
@@ -314,9 +438,10 @@ class TransferCoordinator(
                             myPairCode = "",
                             peers = emptyList(),
                             incomingPairRequest = null,
-                            statusMessage = "信令未连接：$message（推荐直接用下方「纯内网双向直连」）"
+                            statusMessage = "信令重连中：$message（也可使用「纯内网双向直连」）"
                         )
                     }
+                    scheduleSignalingReconnect()
                 }
             }
         )
@@ -999,6 +1124,9 @@ class TransferCoordinator(
         when (msg.optString("type")) {
             "WELCOME" -> {
                 signalingConnected.set(true)
+                reconnectBackoffMs = 2_000L
+                autoReconnectJob?.cancel()
+                autoReconnectJob = null
                 _uiState.update { it.copy(myPairCode = msg.optString("pairCode", "")) }
                 welcomeSignal.complete(Unit)
             }
@@ -1009,25 +1137,50 @@ class TransferCoordinator(
                 _uiState.update { it.copy(myPairCode = msg.optString("pairCode", "")) }
             }
             "PEERS" -> {
+                val trustedKeys = endpointStore.getTrustedPeerKeys()
                 val arr = msg.optJSONArray("peers")
+                peersById.clear()
                 val list = buildList {
                     if (arr != null) {
                         for (i in 0 until arr.length()) {
                             val o = arr.getJSONObject(i)
-                            add(PeerItem(o.getString("peerId"), o.optString("name", "在线设备"), o.optString("deviceType", "desktop")))
+                            val pid = o.getString("peerId")
+                            val cKey = o.optString("clientKey", "")
+                            val item = PeerItem(
+                                peerId = pid,
+                                name = o.optString("name", "在线设备"),
+                                deviceType = o.optString("deviceType", "desktop"),
+                                clientKey = cKey,
+                                trusted = cKey.isNotBlank() && cKey in trustedKeys
+                            )
+                            peersById[pid] = item
+                            add(item)
                         }
                     }
                 }
                 _uiState.update { it.copy(peers = list) }
             }
             "PAIR_REQUEST" -> {
-                _uiState.update {
-                    it.copy(
-                        incomingPairRequest = PairRequestBanner(
-                            fromPeerId = msg.getString("fromPeerId"),
-                            fromName = msg.optString("fromName", "电脑网页端")
+                val fromId = msg.getString("fromPeerId")
+                val fromName = msg.optString("fromName", "电脑网页端")
+                val known = peersById[fromId]
+                val cKey = known?.clientKey.orEmpty()
+                if (endpointStore.isAutoAcceptTrustedEnabled() && cKey.isNotBlank() && cKey in endpointStore.getTrustedPeerKeys()) {
+                    signalClient.send(JSONObject().apply {
+                        put("type", "PAIR_ACCEPT")
+                        put("targetPeer", fromId)
+                    })
+                    _uiState.update { it.copy(statusMessage = "已自动同意常用设备「$fromName」的局域网连接") }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            incomingPairRequest = PairRequestBanner(
+                                fromPeerId = fromId,
+                                fromName = fromName,
+                                fromClientKey = cKey
+                            )
                         )
-                    )
+                    }
                 }
             }
             "PAIR_ESTABLISHED" -> {
@@ -1035,6 +1188,9 @@ class TransferCoordinator(
                 currentSessionId = sid
                 currentRelayToken = msg.getString("relayToken")
                 remotePeerId = msg.getString("targetPeer")
+                peersById[remotePeerId]?.clientKey?.takeIf { it.isNotBlank() }?.let {
+                    endpointStore.addTrustedPeerKey(it)
+                }
                 val remoteName = msg.optString("fromName", "电脑网页端")
                 val initiator = msg.optBoolean("initiator", false)
                 // Dispatch off OkHttp's WebSocket reader thread so pc.dispose()/setup never blocks signaling

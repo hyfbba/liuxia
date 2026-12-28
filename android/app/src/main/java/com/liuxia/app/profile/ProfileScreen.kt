@@ -162,6 +162,12 @@ fun ProfileScreen(
 
     var showShareDialog by remember { mutableStateOf(false) }
     var showUploadDialog by remember { mutableStateOf(false) }
+    var showUserFeedbackDialog by remember { mutableStateOf(false) }
+    var feedbackCategory by remember { mutableStateOf("feature") }
+    var feedbackContent by remember { mutableStateOf("") }
+    var feedbackContact by remember { mutableStateOf("") }
+    var sendingFeedback by remember { mutableStateOf(false) }
+    var feedbackSubmitError by remember { mutableStateOf<String?>(null) }
     var confirmDeleteSourceDialog by remember { mutableStateOf(false) }
     var expandedGuideId by remember { mutableStateOf<String?>("guide_transfer") }
     var feedbackBanner by remember { mutableStateOf<String?>(null) }
@@ -588,6 +594,16 @@ fun ProfileScreen(
                         scope.launch {
                             lastCrashLog = withContext(Dispatchers.IO) { CrashLogStore.readLastCrash(context) }
                         }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                LiuxiaOutlineButton(
+                    text = "提交产品建议或问题反馈",
+                    icon = Icons.Rounded.Campaign,
+                    onClick = {
+                        feedbackSubmitError = null
+                        showUserFeedbackDialog = true
                     },
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1185,7 +1201,8 @@ fun ProfileScreen(
                                     rawStackTrace = bundle,
                                     durationMs = 0L,
                                     severity = sev,
-                                    userNote = issueNote.trim()
+                                    userNote = issueNote.trim(),
+                                    deviceHash = endpointStore.getDeviceHash()
                                 ).onSuccess { res ->
                                     uploadResult = res
                                     feedbackBanner = "诊断日志 #${res.reportId} 已上传并完成智能解析"
@@ -1199,6 +1216,76 @@ fun ProfileScreen(
                             } finally {
                                 uploadingLog = false
                             }
+                        }
+                    }
+                )
+            }
+        )
+    }
+
+    if (showUserFeedbackDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!sendingFeedback) showUserFeedbackDialog = false },
+            title = { Text("提交产品建议与问题反馈") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "直达开发者管理控制台工单系统，帮助流匣持续打磨细节。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("bug" to "问题反馈", "feature" to "功能建议", "experience" to "体验优化").forEach { (id, label) ->
+                            LiuxiaChoicePill(
+                                label = label,
+                                selected = feedbackCategory == id,
+                                onClick = { feedbackCategory = id }
+                            )
+                        }
+                    }
+                    LiuxiaTextField(
+                        value = feedbackContent,
+                        onValueChange = { feedbackContent = it.take(1000) },
+                        placeholder = "请描述遇到的问题或想要的新功能..."
+                    )
+                    LiuxiaTextField(
+                        value = feedbackContact,
+                        onValueChange = { feedbackContact = it.take(120) },
+                        placeholder = "联系方式（选填：邮箱 / QQ / 微信）"
+                    )
+                    feedbackSubmitError?.let { err ->
+                        Text(err, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !sendingFeedback, onClick = { showUserFeedbackDialog = false }) {
+                    Text("取消")
+                }
+            },
+            confirmButton = {
+                LiuxiaPrimaryButton(
+                    text = if (sendingFeedback) "提交中..." else "提交反馈",
+                    enabled = !sendingFeedback && feedbackContent.trim().length >= 2,
+                    onClick = {
+                        sendingFeedback = true
+                        feedbackSubmitError = null
+                        scope.launch {
+                            apiClient.submitUserFeedback(
+                                category = feedbackCategory,
+                                content = feedbackContent.trim(),
+                                contact = feedbackContact.trim(),
+                                appVersion = BuildConfig.VERSION_NAME,
+                                deviceModel = "${Build.BRAND} ${Build.MODEL}".trim()
+                            ).onSuccess { ticketId ->
+                                showUserFeedbackDialog = false
+                                feedbackContent = ""
+                                feedbackContact = ""
+                                feedbackBanner = "感谢反馈！已生成工单 #$ticketId 并推送至开发者后台"
+                            }.onFailure { err ->
+                                feedbackSubmitError = err.message ?: "提交失败，请检查网络连接"
+                            }
+                            sendingFeedback = false
                         }
                     }
                 )

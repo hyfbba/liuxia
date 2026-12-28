@@ -15,14 +15,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/liuxia/server/internal/alerts"
 	"github.com/liuxia/server/internal/analytics"
 	"github.com/liuxia/server/internal/announcements"
 	"github.com/liuxia/server/internal/auth"
 	"github.com/liuxia/server/internal/cloudcfg"
 	"github.com/liuxia/server/internal/config"
+	"github.com/liuxia/server/internal/feedback"
 	"github.com/liuxia/server/internal/relay"
 	"github.com/liuxia/server/internal/release"
 	"github.com/liuxia/server/internal/resources"
+	"github.com/liuxia/server/internal/security"
 	"github.com/liuxia/server/internal/signaling"
 	"github.com/liuxia/server/internal/store"
 	"github.com/liuxia/server/internal/telemetry"
@@ -40,6 +43,9 @@ type Deps struct {
 	Telemetry     *telemetry.Service
 	Analytics     *analytics.Service
 	Announcements *announcements.Service
+	Feedback      *feedback.Service
+	Blocklist     *security.BlocklistService
+	Alerts        *alerts.Service
 	StartedAt     time.Time
 }
 
@@ -161,8 +167,9 @@ func NewHandler(deps Deps) http.Handler {
 
 	pingLimiter := newSimpleIPRateLimiter(120, time.Minute)
 	presenceLimiter := newSimpleIPRateLimiter(240, time.Minute)
+	feedbackLimiter := newSimpleIPRateLimiter(12, time.Minute)
 
-	// Pure in-memory foreground device presence heartbeat (Android app & Web clients, 0 disk bytes)
+	// Pure in-memory foreground & background-standby device presence heartbeat (0 disk bytes)
 	mux.HandleFunc("POST /api/v1/public/presence", func(w http.ResponseWriter, r *http.Request) {
 		ip := extractClientIP(r, deps.Config.TrustProxy)
 		if !presenceLimiter.allow(ip) {
@@ -174,12 +181,16 @@ func NewHandler(deps Deps) http.Handler {
 			writeError(w, http.StatusBadRequest, "设备心跳格式无效")
 			return
 		}
-		if strings.EqualFold(strings.TrimSpace(in.Status), "offline") {
+		statusLower := strings.ToLower(strings.TrimSpace(in.Status))
+		if statusLower == "offline" {
 			if dev, removed := presenceHub.MarkOffline(in.DeviceID, ip, r.UserAgent()); removed {
 				liveHub.Publish("presence", "在线设备离线", fmt.Sprintf("%s · %s", dev.DeviceName, dev.Province), "info")
 			}
-			writeJSON(w, http.StatusOK, map[string]string{"status": "offline"})
+			writeJSON(w, http.StatusOK, map[string]any{"status": "offline", "commands": []DeviceCommand{}})
 			return
+		}
+		if statusLower == "background" && strings.TrimSpace(in.CurrentView) == "" {
+			in.CurrentView = "后台待命"
 		}
 		var geo analytics.GeoInfo
 		if deps.Analytics != nil {
@@ -193,8 +204,49 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			liveHub.Publish("presence", "在线设备活跃", fmt.Sprintf("%s · %s · %s", dev.DeviceName, dev.CurrentView, loc), "info")
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": "online", "deviceId": dev.DeviceID})
+		cmds := presenceHub.PopCommands(dev.DeviceID)
+		if cmds == nil {
+			cmds = []DeviceCommand{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":   "online",
+			"deviceId": dev.DeviceID,
+			"commands": cmds,
+		})
 	})
+
+	if deps.Feedback != nil {
+		mux.HandleFunc("POST /api/v1/public/feedback", func(w http.ResponseWriter, r *http.Request) {
+			ip := extractClientIP(r, deps.Config.TrustProxy)
+			if !feedbackLimiter.allow(ip) {
+				writeError(w, http.StatusTooManyRequests, "提交过于频繁，请稍后再试")
+				return
+			}
+			var in feedback.CreateInput
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&in); err != nil {
+				writeError(w, http.StatusBadRequest, "反馈内容格式无效")
+				return
+			}
+			in.IP = ip
+			if deps.Analytics != nil {
+				in.Province = deps.Analytics.LookupGeo(ip).Province
+			}
+			created, err := deps.Feedback.Create(r.Context(), in)
+			if errors.Is(err, feedback.ErrInvalidInput) {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "提交反馈失败")
+				return
+			}
+			liveHub.Publish("feedback", "收到新用户反馈", fmt.Sprintf("#%d · %s", created.ID, clipRunes(created.Content, 36)), "info")
+			if deps.Alerts != nil {
+				deps.Alerts.NotifyAsync("feedback", "收到新的用户反馈工单", fmt.Sprintf("编号 #%d（%s）\n内容：%s\n来源：%s %s", created.ID, created.Category, clipRunes(created.Content, 120), created.Province, created.ClientType))
+			}
+			writeJSON(w, http.StatusCreated, created)
+		})
+	}
 
 	// Rich privacy-respecting visitor usage & dwell beacon (web/mobile)
 	mux.HandleFunc("POST /api/v1/public/ping", func(w http.ResponseWriter, r *http.Request) {
@@ -296,6 +348,9 @@ func NewHandler(deps Deps) http.Handler {
 			if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") && deps.Relay.Settings().RelayEnabled {
 				recordUsage(r, "relay_connect", "", "", "")
 				liveHub.Publish("relay", "建立跨网流式转发", "会话 "+r.PathValue("sessionId"), "warn")
+				if deps.Alerts != nil {
+					deps.Alerts.NotifyAsync("relay", "检测到跨网加密流式转发开启", fmt.Sprintf("会话编号：%s（纯内存零落盘转发）", r.PathValue("sessionId")))
+				}
 			}
 			deps.Relay.ServeWS(w, r)
 		})
@@ -538,6 +593,9 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			recordUsage(r, "diagnostic_upload", "android", rep.AppVersion, strings.TrimSpace(rep.DeviceHash))
 			liveHub.Publish("diagnostic", "收到客户端诊断上报", fmt.Sprintf("%s · %s (%s)", saved.Category, saved.ErrorType, rep.AppVersion), "warn")
+			if deps.Alerts != nil && (saved.Severity == "fatal" || saved.Severity == "error") {
+				deps.Alerts.NotifyAsync("crash", "客户端上报异常诊断日志", fmt.Sprintf("版本：%s | 机型：%s %s\n分类：%s | 错误：%s\n结论：%s", rep.AppVersion, rep.DeviceBrand, rep.DeviceModel, saved.Category, saved.ErrorType, saved.DiagnosisSummary))
+			}
 			writeJSON(w, http.StatusAccepted, map[string]any{
 				"status":           "accepted",
 				"reportId":         saved.ID,
@@ -563,10 +621,16 @@ func NewHandler(deps Deps) http.Handler {
 		ip := extractClientIP(r, deps.Config.TrustProxy)
 		token, err := deps.Auth.Login(r.Context(), strings.TrimSpace(body.Username), body.Password, ip)
 		if errors.Is(err, auth.ErrRateLimited) {
+			if deps.Alerts != nil {
+				deps.Alerts.NotifyAsync("login_fail", "管理后台触发暴力登录限流", fmt.Sprintf("来源地址：%s | 尝试账号：%s", ip, strings.TrimSpace(body.Username)))
+			}
 			writeError(w, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
 			return
 		}
 		if errors.Is(err, auth.ErrInvalidCredentials) {
+			if deps.Alerts != nil {
+				deps.Alerts.NotifyAsync("login_fail", "管理后台出现错误密码尝试", fmt.Sprintf("来源地址：%s | 尝试账号：%s", ip, strings.TrimSpace(body.Username)))
+			}
 			writeError(w, http.StatusUnauthorized, "用户名或密码错误")
 			return
 		}
@@ -652,6 +716,31 @@ func NewHandler(deps Deps) http.Handler {
 			"devices":    devices,
 			"serverTime": time.Now().UTC().Format(time.RFC3339),
 		})
+	})))
+
+	mux.Handle("POST /api/v1/admin/devices/{deviceId}/command", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deviceID := strings.TrimSpace(r.PathValue("deviceId"))
+		var body struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "指令参数无效")
+			return
+		}
+		cmd, ok := presenceHub.QueueCommand(deviceID, strings.TrimSpace(body.Type), body.Message)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "不支持的远程指令类型或设备标识无效")
+			return
+		}
+		user := auth.AdminUserFromContext(r.Context())
+		_ = deps.Auth.RecordAudit(r.Context(), user, "device.command", deviceID, body, extractClientIP(r, deps.Config.TrustProxy))
+		cmdLabel := "远程提醒"
+		if cmd.Type == "request_diag" {
+			cmdLabel = "远程拉取诊断日志"
+		}
+		liveHub.Publish("admin", "已下发设备指令", fmt.Sprintf("%s -> %s", cmdLabel, deviceID), "info")
+		writeJSON(w, http.StatusOK, map[string]any{"status": "queued", "command": cmd})
 	})))
 
 	if deps.Signaling != nil {
@@ -838,6 +927,15 @@ func NewHandler(deps Deps) http.Handler {
 		}
 		onlineDevices, onlineSummary := presenceHub.Snapshot(livePeers, geoFn)
 
+		var openFeedbackCount int64
+		if deps.Feedback != nil {
+			openFeedbackCount = deps.Feedback.CountOpen(r.Context())
+		}
+		blockedIpCount := 0
+		if deps.Blocklist != nil {
+			blockedIpCount = deps.Blocklist.CountActive()
+		}
+
 		writeJSON(w, http.StatusOK, map[string]any{
 			"signaling":           sigStats,
 			"livePeers":           livePeers,
@@ -849,6 +947,8 @@ func NewHandler(deps Deps) http.Handler {
 			"diagnostics":         diagSummary,
 			"analytics":           analyticsSum,
 			"activeAnnouncements": activeAnnouncements,
+			"openFeedbackCount":   openFeedbackCount,
+			"blockedIpCount":      blockedIpCount,
 			"runtimeHistory":      sampler.snapshot(),
 			"system": map[string]any{
 				"uptimeSec":          int64(time.Since(startedAt).Seconds()),
@@ -1735,11 +1835,297 @@ func NewHandler(deps Deps) http.Handler {
 		})))
 	}
 
+	// Admin User Feedback Ticket Center
+	if deps.Feedback != nil {
+		mux.Handle("GET /api/v1/admin/feedback", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			status := r.URL.Query().Get("status")
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			items, err := deps.Feedback.List(r.Context(), status, limit)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "查询用户反馈失败")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"items":     items,
+				"openCount": deps.Feedback.CountOpen(r.Context()),
+			})
+		})))
+
+		mux.Handle("PATCH /api/v1/admin/feedback/{id}", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "工单编号无效")
+				return
+			}
+			var body struct {
+				Status     string `json:"status"`
+				AdminReply string `json:"adminReply"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&body); err != nil {
+				writeError(w, http.StatusBadRequest, "参数无效")
+				return
+			}
+			updated, err := deps.Feedback.Update(r.Context(), id, body.Status, body.AdminReply)
+			if errors.Is(err, feedback.ErrNotFound) {
+				writeError(w, http.StatusNotFound, err.Error())
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "更新反馈工单失败")
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "feedback.update", fmt.Sprintf("%d", id), body, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("feedback", "已处理用户反馈", fmt.Sprintf("#%d -> %s", id, updated.Status), "success")
+			writeJSON(w, http.StatusOK, updated)
+		})))
+
+		mux.Handle("DELETE /api/v1/admin/feedback/{id}", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "工单编号无效")
+				return
+			}
+			if err := deps.Feedback.Delete(r.Context(), id); errors.Is(err, feedback.ErrNotFound) {
+				writeError(w, http.StatusNotFound, err.Error())
+				return
+			} else if err != nil {
+				writeError(w, http.StatusInternalServerError, "删除反馈失败")
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "feedback.delete", fmt.Sprintf("%d", id), map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("feedback", "删除用户反馈", fmt.Sprintf("#%d", id), "info")
+			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+		})))
+	}
+
+	// Admin IP Blocklist Management
+	if deps.Blocklist != nil {
+		mux.Handle("GET /api/v1/admin/security/blocklist", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			items, err := deps.Blocklist.List(r.Context())
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "查询封禁列表失败")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"items": items, "activeCount": deps.Blocklist.CountActive()})
+		})))
+
+		mux.Handle("POST /api/v1/admin/security/blocklist", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				IP       string `json:"ip"`
+				Reason   string `json:"reason"`
+				TTLHours int    `json:"ttlHours"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&body); err != nil {
+				writeError(w, http.StatusBadRequest, "请求格式无效")
+				return
+			}
+			adminIP := extractClientIP(r, deps.Config.TrustProxy)
+			normTarget, ok := security.NormalizeIP(body.IP)
+			if !ok {
+				writeError(w, http.StatusBadRequest, security.ErrInvalidIP.Error())
+				return
+			}
+			if normAdmin, okA := security.NormalizeIP(adminIP); okA && normAdmin == normTarget {
+				writeError(w, http.StatusBadRequest, "为防止误锁后台，不允许封禁您当前正在使用的网络地址")
+				return
+			}
+			added, err := deps.Blocklist.Add(r.Context(), normTarget, body.Reason, body.TTLHours)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "security.blocklist.add", added.IP, body, adminIP)
+			liveHub.Publish("admin", "新增地址封禁规则", fmt.Sprintf("%s · %s", added.IP, added.Reason), "warn")
+			writeJSON(w, http.StatusCreated, added)
+		})))
+
+		mux.Handle("DELETE /api/v1/admin/security/blocklist/{id}", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "封禁记录编号无效")
+				return
+			}
+			removedIP, err := deps.Blocklist.Remove(r.Context(), id)
+			if errors.Is(err, security.ErrNotFound) {
+				writeError(w, http.StatusNotFound, err.Error())
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "解除封禁失败")
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "security.blocklist.remove", removedIP, map[string]any{}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "已解除地址封禁", removedIP, "success")
+			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "ip": removedIP})
+		})))
+	}
+
+	// Admin Webhook Alerts
+	if deps.Alerts != nil {
+		mux.Handle("GET /api/v1/admin/alerts/config", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cfg, err := deps.Alerts.GetConfig(r.Context())
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "读取告警配置失败")
+				return
+			}
+			writeJSON(w, http.StatusOK, cfg)
+		})))
+
+		mux.Handle("PUT /api/v1/admin/alerts/config", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body alerts.Config
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&body); err != nil {
+				writeError(w, http.StatusBadRequest, "告警配置格式无效")
+				return
+			}
+			updated, err := deps.Alerts.UpdateConfig(r.Context(), body)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "alerts.config.update", updated.Provider, map[string]any{"enabled": updated.Enabled}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "更新实时告警通道配置", updated.Provider, "success")
+			writeJSON(w, http.StatusOK, updated)
+		})))
+
+		mux.Handle("POST /api/v1/admin/alerts/test", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := deps.Alerts.SendTest(r.Context()); err != nil {
+				writeError(w, http.StatusBadRequest, "测试推送失败："+err.Error())
+				return
+			}
+			liveHub.Publish("admin", "告警测试通知发送成功", "远端通道响应正常", "success")
+			writeJSON(w, http.StatusOK, map[string]string{"status": "sent"})
+		})))
+
+		mux.Handle("GET /api/v1/admin/alerts/history", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			items, err := deps.Alerts.ListHistory(r.Context(), limit)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "查询告警记录失败")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		})))
+	}
+
+	// Admin Data Retention & Sanitized Operational Backup (zero server temp files, zero password hashes)
+	if deps.DB != nil {
+		mux.Handle("GET /api/v1/admin/maintenance/retention", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cfg, err := deps.DB.GetRetentionSettings()
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "读取数据保留策略失败")
+				return
+			}
+			writeJSON(w, http.StatusOK, cfg)
+		})))
+
+		mux.Handle("PUT /api/v1/admin/maintenance/retention", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body store.RetentionSettings
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&body); err != nil {
+				writeError(w, http.StatusBadRequest, "保留策略格式无效")
+				return
+			}
+			updated, err := deps.DB.UpdateRetentionSettings(body)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "保存保留策略失败")
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "maintenance.retention.update", "retention", updated, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "更新日志自动清理策略", fmt.Sprintf("访客保留 %d 天", updated.UsageDays), "info")
+			writeJSON(w, http.StatusOK, updated)
+		})))
+
+		mux.Handle("POST /api/v1/admin/maintenance/prune", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			res, err := deps.DB.PruneOldData(r.Context())
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "执行过期日志清理失败")
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "maintenance.prune", "all", res, extractClientIP(r, deps.Config.TrustProxy))
+			total := res.UsageDeleted + res.AuditDeleted + res.CrashDeleted + res.AlertDeleted
+			liveHub.Publish("admin", "完成过期运维数据清理", fmt.Sprintf("共释放 %d 条过期记录", total), "success")
+			writeJSON(w, http.StatusOK, res)
+		})))
+
+		mux.Handle("GET /api/v1/admin/maintenance/backup", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			payload := map[string]any{
+				"service":         "liuxia-server",
+				"exportedAt":      time.Now().UTC().Format(time.RFC3339),
+				"storedUserBytes": 0,
+				"note":            "脱敏运营配置快照（不含管理员密码哈希、不含任何用户文件）",
+			}
+			if rs, err := deps.DB.GetRelaySettings(); err == nil {
+				payload["relaySettings"] = rs
+			}
+			if ret, err := deps.DB.GetRetentionSettings(); err == nil {
+				payload["retentionSettings"] = ret
+			}
+			if deps.Announcements != nil {
+				if list, err := deps.Announcements.List(r.Context(), false); err == nil {
+					payload["announcements"] = list
+				}
+			}
+			if deps.CloudCfg != nil {
+				if list, err := deps.CloudCfg.List(r.Context()); err == nil {
+					payload["cloudConfigs"] = list
+				}
+			}
+			if deps.Blocklist != nil {
+				if list, err := deps.Blocklist.List(r.Context()); err == nil {
+					payload["ipBlocklist"] = list
+				}
+			}
+			if deps.Feedback != nil {
+				if list, err := deps.Feedback.List(r.Context(), "all", 300); err == nil {
+					payload["userFeedback"] = list
+				}
+			}
+			if deps.Releases != nil {
+				if list, err := deps.Releases.List(r.Context(), false); err == nil {
+					payload["releasesMeta"] = list
+				}
+			}
+			if deps.Analytics != nil {
+				payload["analyticsSummary"] = deps.Analytics.Summary(r.Context())
+			}
+			filename := fmt.Sprintf("liuxia-ops-backup-%s.json", time.Now().In(time.FixedZone("CST", 8*3600)).Format("20060102-1504"))
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+			w.Header().Set("Cache-Control", "no-store")
+			enc := json.NewEncoder(w)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(payload)
+		})))
+	}
+
 	if deps.Config.WebDir != "" {
 		mux.Handle("/", spaFileServer(deps.Config.WebDir))
 	}
 
-	return securityHeaders(mux)
+	// Enforce IP blocklist on public API & signaling routes while never locking out /api/v1/admin/* or /api/v1/health
+	var root http.Handler = mux
+	if deps.Blocklist != nil {
+		prev := root
+		root = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p := r.URL.Path
+			if !strings.HasPrefix(p, "/api/v1/admin/") && p != "/api/v1/health" && strings.HasPrefix(p, "/api/") {
+				ip := extractClientIP(r, deps.Config.TrustProxy)
+				if deps.Blocklist.IsBlocked(ip) {
+					writeError(w, http.StatusForbidden, "当前网络地址已被站点管理员限制访问")
+					return
+				}
+			}
+			prev.ServeHTTP(w, r)
+		})
+	}
+
+	return securityHeaders(root)
 }
 
 func isInitialDownloadRequest(r *http.Request) bool {

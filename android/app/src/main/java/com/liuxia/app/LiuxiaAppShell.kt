@@ -72,12 +72,14 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.liuxia.app.profile.AppUpdater
 import com.liuxia.app.profile.ProfileScreen
 import com.liuxia.core.common.CacheGovernance
+import com.liuxia.core.common.CrashLogStore
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.network.AnnouncementDto
 import com.liuxia.core.network.DownloadProgress
 import com.liuxia.core.network.EndpointStore
 import com.liuxia.core.network.LiuxiaApiClient
 import com.liuxia.core.network.ReleaseDto
+import com.liuxia.core.network.RemoteDeviceCommand
 import com.liuxia.core.ui.LiquidGlassBottomBar
 import com.liuxia.core.ui.LiquidNavTab
 import com.liuxia.core.ui.LiuxiaCardDefaults
@@ -117,6 +119,8 @@ fun LiuxiaAppShell(
     onConsumeExternalIncomingUris: () -> Unit = {},
     externalIncomingText: String? = null,
     onConsumeExternalIncomingText: () -> Unit = {},
+    shortcutAction: String? = null,
+    onConsumeShortcutAction: () -> Unit = {},
     themeMode: String = "system",
     themePreset: String = "obsidian",
     customAccentArgb: Int = 0xFF1A5D47.toInt(),
@@ -188,10 +192,16 @@ fun LiuxiaAppShell(
     // Lifecycle-aware foreground announcement polling & signaling auto-recovery (zero drain while backgrounded)
     LaunchedEffect(lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            coordinator.setForegroundActive(true)
             coordinator.ensureSignalingConnected()
-            while (isActive) {
-                refreshAnnouncements()
-                delay(45_000L)
+            try {
+                while (isActive) {
+                    coordinator.ensureSignalingConnected()
+                    refreshAnnouncements()
+                    delay(35_000L)
+                }
+            } finally {
+                coordinator.setForegroundActive(false)
             }
         }
     }
@@ -219,9 +229,47 @@ fun LiuxiaAppShell(
         else -> "我的与设置"
     }
 
-    // Lifecycle-aware foreground device presence heartbeat (every 25s in foreground, instant offline on ON_STOP)
+    val presenceGen = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+    val bgPresenceJob = remember { mutableStateOf<Job?>(null) }
+
+    suspend fun handleRemoteCommands(commands: List<RemoteDeviceCommand>) {
+        for (cmd in commands) {
+            when (cmd.type) {
+                "request_diag" -> {
+                    val bundle = withContext(Dispatchers.IO) {
+                        CrashLogStore.buildDiagnosticBundle(context, includeBreadcrumbs = true)
+                    }
+                    apiClient.submitOptInTelemetry(
+                        appVersion = BuildConfig.VERSION_NAME,
+                        versionCode = BuildConfig.VERSION_CODE,
+                        brand = android.os.Build.BRAND,
+                        model = android.os.Build.MODEL,
+                        sdk = android.os.Build.VERSION.SDK_INT,
+                        module = "remote_diag",
+                        errorType = "AdminRequestedDiag",
+                        rawStackTrace = bundle,
+                        durationMs = 0L,
+                        severity = "info",
+                        userNote = cmd.message.ifBlank { "响应管理控制台远程诊断拉取" },
+                        deviceHash = endpointStore.getDeviceHash()
+                    )
+                }
+                "toast_notice" -> {
+                    if (cmd.message.isNotBlank()) {
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(context, "站长提醒：${cmd.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Lifecycle-aware foreground device presence heartbeat (race-free, auto-retry on cold wake, executes admin commands)
     LaunchedEffect(lifecycleOwner, activeModuleLabel) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            bgPresenceJob.value?.cancel()
+            val myGen = presenceGen.incrementAndGet()
             while (isActive) {
                 val payload = DevicePresenceCollector.collect(
                     context = context,
@@ -229,8 +277,17 @@ fun LiuxiaAppShell(
                     currentView = activeModuleLabel,
                     status = "online"
                 )
-                apiClient.sendDevicePresence(payload)
-                delay(25_000L)
+                val res = apiClient.sendDevicePresence(payload)
+                if (res.isSuccess) {
+                    val cmds = res.getOrDefault(emptyList())
+                    if (cmds.isNotEmpty() && presenceGen.get() == myGen) {
+                        handleRemoteCommands(cmds)
+                    }
+                    delay(25_000L)
+                } else {
+                    // Quick 3s retry when Wi-Fi is still waking up after unlock
+                    delay(3_000L)
+                }
             }
         }
     }
@@ -238,19 +295,23 @@ fun LiuxiaAppShell(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
-                kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-                    val offlinePayload = DevicePresenceCollector.collect(
+                val stopGen = presenceGen.incrementAndGet()
+                bgPresenceJob.value?.cancel()
+                bgPresenceJob.value = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                    if (presenceGen.get() != stopGen) return@launch
+                    val bgPayload = DevicePresenceCollector.collect(
                         context = context,
                         endpointStore = endpointStore,
-                        currentView = "后台运行",
-                        status = "offline"
+                        currentView = "后台待命",
+                        status = "background"
                     )
-                    apiClient.sendDevicePresence(offlinePayload)
+                    apiClient.sendDevicePresence(bgPayload)
                 }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            bgPresenceJob.value?.cancel()
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
@@ -341,6 +402,25 @@ fun LiuxiaAppShell(
     }
 
     // Standard Android back behavior: return to home tab before exiting app
+    LaunchedEffect(shortcutAction) {
+        when (shortcutAction) {
+            MainActivity.ACTION_SCAN_TRANSFER -> {
+                switchToTab(0)
+                showLiveQrScanner = true
+                onConsumeShortcutAction()
+            }
+            MainActivity.ACTION_DOC_STUDIO -> {
+                processingSubTab = 0
+                switchToTab(1)
+                onConsumeShortcutAction()
+            }
+            MainActivity.ACTION_TRANSFER -> {
+                switchToTab(0)
+                onConsumeShortcutAction()
+            }
+        }
+    }
+
     BackHandler(
         enabled = (requestedTab != 0 || pagerState.currentPage != 0 || pagerState.targetPage != 0) &&
             !showLiveQrScanner

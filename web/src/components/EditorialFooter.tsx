@@ -6,9 +6,18 @@ import { IconTransfer } from './Icons';
 interface EditorialFooterProps {
   onNavigate: (path: RoutePath, hash?: string, search?: string) => void;
   onTriggerDownload: (url?: string) => void;
+  onOpenFeedback?: () => void;
+  canInstallPwa?: boolean;
+  onInstallPwa?: () => void;
 }
 
-export function EditorialFooter({ onNavigate, onTriggerDownload }: EditorialFooterProps) {
+export function EditorialFooter({
+  onNavigate,
+  onTriggerDownload,
+  onOpenFeedback,
+  canInstallPwa = false,
+  onInstallPwa
+}: EditorialFooterProps) {
   const [downloadQrSvg, setDownloadQrSvg] = useState('');
 
   useEffect(() => {
@@ -106,6 +115,17 @@ export function EditorialFooter({ onNavigate, onTriggerDownload }: EditorialFoot
               </li>
               <li>
                 <a
+                  href="/transfer?tool=pdf"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    onNavigate('/transfer', undefined, '?tool=pdf');
+                  }}
+                >
+                  纯本地 PDF 与拼长图工坊
+                </a>
+              </li>
+              <li>
+                <a
                   href="/transfer?tool=vault"
                   onClick={(e) => {
                     e.preventDefault();
@@ -115,6 +135,20 @@ export function EditorialFooter({ onNavigate, onTriggerDownload }: EditorialFoot
                   网页离线加密箱
                 </a>
               </li>
+              {canInstallPwa && onInstallPwa && (
+                <li>
+                  <button type="button" onClick={onInstallPwa}>
+                    安装流匣网页桌面版
+                  </button>
+                </li>
+              )}
+              {onOpenFeedback && (
+                <li>
+                  <button type="button" onClick={onOpenFeedback}>
+                    问题反馈与功能建议
+                  </button>
+                </li>
+              )}
             </ul>
           </div>
 

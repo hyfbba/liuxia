@@ -119,6 +119,27 @@ class EndpointStore(context: Context, private val defaultOfficialOrigin: String)
         prefs.edit().putString(KEY_DISMISSED_ANNOUNCEMENT_SIG, sig).apply()
     }
 
+    fun getTrustedPeerKeys(): Set<String> = prefs.getStringSet(KEY_TRUSTED_PEER_KEYS, emptySet())?.toSet().orEmpty()
+
+    fun addTrustedPeerKey(key: String) {
+        val clean = key.trim()
+        if (clean.isEmpty()) return
+        val next = getTrustedPeerKeys().toMutableSet().apply { add(clean) }
+        prefs.edit().putStringSet(KEY_TRUSTED_PEER_KEYS, next).apply()
+    }
+
+    fun isAutoAcceptTrustedEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_ACCEPT_TRUSTED, false)
+
+    fun setAutoAcceptTrustedEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_ACCEPT_TRUSTED, enabled).apply()
+    }
+
+    fun getLastPhotoSyncSec(): Long = prefs.getLong(KEY_LAST_PHOTO_SYNC_SEC, 0L)
+
+    fun setLastPhotoSyncSec(epochSec: Long) {
+        prefs.edit().putLong(KEY_LAST_PHOTO_SYNC_SEC, epochSec).apply()
+    }
+
     companion object {
         private const val KEY_DEVICE_HASH = "anon_device_hash"
         private const val KEY_TELEMETRY_OPT_IN = "telemetry_opt_in"
@@ -140,5 +161,8 @@ class EndpointStore(context: Context, private val defaultOfficialOrigin: String)
         private const val KEY_AUTO_CLEAN_TEMP = "auto_clean_temp"
         private const val KEY_DELETE_SOURCE_AFTER_SEND = "delete_source_after_send"
         private const val KEY_DISMISSED_ANNOUNCEMENT_SIG = "dismissed_announcement_sig"
+        private const val KEY_TRUSTED_PEER_KEYS = "trusted_lan_peer_keys"
+        private const val KEY_AUTO_ACCEPT_TRUSTED = "auto_accept_trusted_peers"
+        private const val KEY_LAST_PHOTO_SYNC_SEC = "last_photo_sync_epoch_sec"
     }
 }

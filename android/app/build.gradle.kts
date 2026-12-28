@@ -11,8 +11,8 @@ android {
         applicationId = "com.liuxia.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 111
-        versionName = "1.3.3"
+        versionCode = 112
+        versionName = "1.3.4"
 
         val defaultOrigin = (project.findProperty("liuxia.defaultServerOrigin") as String?)
             ?: "https://liuxia.example.com"

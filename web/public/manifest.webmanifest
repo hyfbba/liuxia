@@ -1,0 +1,36 @@
+{
+  "name": "流匣 — 局域网高速互传与全能本地文件工作站",
+  "short_name": "流匣",
+  "description": "零落盘隐私保护的跨端局域网文件互传、本地文档与图片处理工作站。",
+  "start_url": "/transfer",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f6f5f2",
+  "theme_color": "#111215",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "局域网网页互传",
+      "short_name": "网页互传",
+      "url": "/transfer"
+    },
+    {
+      "name": "本地 PDF 工具箱",
+      "short_name": "PDF工具",
+      "url": "/transfer?tool=pdf"
+    },
+    {
+      "name": "证件防盗水印",
+      "short_name": "加水印",
+      "url": "/transfer?tool=watermark"
+    }
+  ]
+}

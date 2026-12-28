@@ -77,6 +77,12 @@ data class DiagnosticUploadResult(
     val suggestedFix: String
 )
 
+data class RemoteDeviceCommand(
+    val id: String,
+    val type: String,
+    val message: String = ""
+)
+
 data class DevicePresencePayload(
     val deviceId: String,
     val status: String = "online",
@@ -528,7 +534,7 @@ class LiuxiaApiClient(
         }
     }
 
-    suspend fun sendDevicePresence(payload: DevicePresencePayload): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun sendDevicePresence(payload: DevicePresencePayload): Result<List<RemoteDeviceCommand>> = withContext(Dispatchers.IO) {
         runCatching {
             val origin = trustBoundaryProvider().resolveUpdateOrigin()
             val body = JSONObject().apply {
@@ -558,6 +564,49 @@ class LiuxiaApiClient(
                 .build()
             http.newCall(req).awaitResponse().use { resp ->
                 if (!resp.isSuccessful) error("在线心跳上报失败（${resp.code}）")
+                val obj = runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrNull()
+                val arr = obj?.optJSONArray("commands")
+                buildList {
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val c = arr.optJSONObject(i) ?: continue
+                            val id = c.optString("id", "")
+                            val type = c.optString("type", "")
+                            if (type.isNotBlank()) {
+                                add(RemoteDeviceCommand(id = id, type = type, message = c.optString("message", "")))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun submitUserFeedback(
+        category: String,
+        content: String,
+        contact: String,
+        appVersion: String,
+        deviceModel: String
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val origin = trustBoundaryProvider().resolveUpdateOrigin()
+            val payload = JSONObject().apply {
+                put("category", category)
+                put("content", content.trim().take(1000))
+                put("contact", contact.trim().take(120))
+                put("clientType", "android")
+                put("appVersion", appVersion)
+                put("deviceModel", deviceModel)
+            }.toString()
+            val req = Request.Builder()
+                .url("$origin/api/v1/public/feedback")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            http.newCall(req).awaitResponse().use { resp ->
+                if (!resp.isSuccessful) error("提交反馈失败（${resp.code}）")
+                val obj = JSONObject(resp.body?.string().orEmpty())
+                obj.optLong("id", 0L)
             }
         }
     }

@@ -127,6 +127,22 @@ func Open(dbPath string) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("seed relay_settings: %w", err)
 	}
+	if _, err := sqlDB.Exec(
+		`INSERT OR IGNORE INTO alert_configs (id, enabled, provider, webhook_url, notify_crash, notify_login_fail, notify_feedback, notify_relay, updated_at)
+		 VALUES (1, 0, 'feishu', '', 1, 1, 1, 0, ?);`,
+		now,
+	); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("seed alert_configs: %w", err)
+	}
+	if _, err := sqlDB.Exec(
+		`INSERT OR IGNORE INTO retention_settings (id, usage_days, audit_days, crash_days, alert_days, auto_enabled, last_pruned_at, updated_at)
+		 VALUES (1, 90, 90, 60, 30, 1, '', ?);`,
+		now,
+	); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("seed retention_settings: %w", err)
+	}
 
 	return &DB{sqlDB: sqlDB}, nil
 }

@@ -12,14 +12,36 @@ import {
 } from '../protocol/transferClient';
 import { formatBytes } from '../protocol/filename';
 import { copyTextReliable } from '../protocol/clipboard';
+import {
+  collectDroppedFilesAndFolders,
+  createStoredZipBlob,
+  packageFolderFilesAsZip
+} from '../protocol/localZip';
+import {
+  appendTransferHistory,
+  clearTransferHistory,
+  getAutoAcceptTrusted,
+  getTransferHistory,
+  getTrustedPeers,
+  removeTransferHistory,
+  setAutoAcceptTrusted,
+  trustPeer,
+  untrustPeer,
+  type PersistedTransferRecord,
+  type TrustedPeerRecord
+} from '../protocol/transferStorage';
 import { sendVisitBeacon } from '../protocol/telemetryBeacon';
 import { ConfirmSaveModal } from '../components/ConfirmSaveModal';
 import { ImageCompressModal } from '../components/ImageCompressModal';
+import { PdfStudioModal } from '../components/PdfStudioModal';
 import { VaultDrawer } from '../components/VaultDrawer';
 import { WatermarkStudioModal } from '../components/WatermarkStudioModal';
 import {
+  IconClose,
   IconCopy,
   IconDesktop,
+  IconDownload,
+  IconFileText,
   IconFolder,
   IconLock,
   IconPhone,
@@ -68,7 +90,15 @@ function isMobileUserAgent(): boolean {
   return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
 }
 
-export function TransferPage({ search = '', navTick = 0 }: { search?: string; navTick?: number } = {}) {
+export function TransferPage({
+  search = '',
+  navTick = 0,
+  onOpenFeedback
+}: {
+  search?: string;
+  navTick?: number;
+  onOpenFeedback?: () => void;
+} = {}) {
   const isMobile = isMobileUserAgent();
   const [deviceName] = useState(() => detectRealDeviceName(isMobile));
   const [pairCode, setPairCode] = useState('');
@@ -111,6 +141,18 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
     if (typeof window === 'undefined') return false;
     return new URLSearchParams(window.location.search).get('tool') === 'compress';
   });
+  const [pdfOpen, setPdfOpen] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('tool') === 'pdf';
+  });
+  const [trustedPeers, setTrustedPeers] = useState<TrustedPeerRecord[]>(() => getTrustedPeers());
+  const [autoAcceptTrusted, setAutoAcceptTrustedState] = useState<boolean>(() => getAutoAcceptTrusted());
+  const [historyList, setHistoryList] = useState<PersistedTransferRecord[]>(() => getTransferHistory());
+  const [recordTab, setRecordTab] = useState<'session' | 'history'>('session');
+  const [pastedQueue, setPastedQueue] = useState<File[]>([]);
+  const [packingStatus, setPackingStatus] = useState('');
+  const [batchZipping, setBatchZipping] = useState(false);
+  const [previewRec, setPreviewRec] = useState<ReceivedFileRecord | null>(null);
 
   // Save directory & Delete switches
   const [targetDir, setTargetDir] = useState<FileSystemDirectoryHandle | null>(null);
@@ -119,13 +161,24 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
 
   const clientRef = useRef<TransferClient | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const lightboxRef = useRef<HTMLDialogElement | null>(null);
+  const sentFilesCacheRef = useRef<Map<string, File[]>>(new Map());
   const autoCleanTempRef = useRef(autoCleanTemp);
   const autoRemoveAfterSendRef = useRef(autoRemoveAfterSend);
+  const autoAcceptTrustedRef = useRef(autoAcceptTrusted);
+  const trustedKeysRef = useRef<Set<string>>(new Set(trustedPeers.map((p) => p.clientKey)));
+  const connectedRef = useRef(connected);
+  const remoteNameRef = useRef(remoteName);
   const autoPairedInviteRef = useRef(false);
   const revokeTimersRef = useRef<number[]>([]);
   const liveBlobUrlsRef = useRef<Set<string>>(new Set());
   autoCleanTempRef.current = autoCleanTemp;
   autoRemoveAfterSendRef.current = autoRemoveAfterSend;
+  autoAcceptTrustedRef.current = autoAcceptTrusted;
+  trustedKeysRef.current = new Set(trustedPeers.map((p) => p.clientKey));
+  connectedRef.current = connected;
+  remoteNameRef.current = remoteName;
   const canPickDirectory = typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function';
 
   useEffect(() => {
@@ -134,7 +187,87 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
     if (tool === 'vault') setVaultOpen(true);
     else if (tool === 'watermark') setWatermarkOpen(true);
     else if (tool === 'compress') setCompressOpen(true);
+    else if (tool === 'pdf') setPdfOpen(true);
   }, [search, navTick]);
+
+  // Native <dialog> lightbox lifecycle + light-dismiss fallback
+  useEffect(() => {
+    const el = lightboxRef.current;
+    if (!el) return;
+    if (previewRec && !el.open) {
+      el.showModal();
+    } else if (!previewRec && el.open) {
+      el.close();
+    }
+  }, [previewRec]);
+
+  useEffect(() => {
+    const el = lightboxRef.current;
+    if (!el) return;
+    const onNativeClose = () => setPreviewRec(null);
+    el.addEventListener('close', onNativeClose);
+    if ('closedBy' in HTMLDialogElement.prototype) {
+      return () => el.removeEventListener('close', onNativeClose);
+    }
+    let downOutside = false;
+    const isOut = (e: PointerEvent) => {
+      const r = el.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    const onDown = (e: PointerEvent) => {
+      downOutside = isOut(e);
+    };
+    const onUp = (e: PointerEvent) => {
+      if (downOutside && isOut(e) && el.open) el.close();
+      downOutside = false;
+    };
+    el.addEventListener('pointerdown', onDown);
+    el.addEventListener('pointerup', onUp);
+    return () => {
+      el.removeEventListener('close', onNativeClose);
+      el.removeEventListener('pointerdown', onDown);
+      el.removeEventListener('pointerup', onUp);
+    };
+  }, []);
+
+  // Global Ctrl+V clipboard paste to instantly send screenshots or copied files
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const target = e.target as HTMLElement | null;
+      const isTextInput =
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+
+      const pastedFiles: File[] = [];
+      for (const item of Array.from(cd.items || [])) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) {
+            if (f.name && f.name !== 'image.png') {
+              pastedFiles.push(f);
+            } else {
+              const ext = (f.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+              const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+              pastedFiles.push(new File([f], `剪贴板截图_${stamp}.${ext}`, { type: f.type || 'image/png' }));
+            }
+          }
+        }
+      }
+      if (pastedFiles.length === 0) return;
+      if (isTextInput && pastedFiles.every((f) => !f.type.startsWith('image/'))) return;
+      e.preventDefault();
+      if (connectedRef.current) {
+        sendVisitBeacon('/transfer', 'tool_use', '快捷键粘贴发送剪贴板文件');
+        void handleFilesSelected(pastedFiles);
+      } else {
+        setPastedQueue((prev) => [...prev, ...pastedFiles].slice(0, 20));
+        setPackingStatus(`已从剪贴板暂存 ${pastedFiles.length} 个文件，完成设备配对后可一键发出`);
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, []);
 
   useEffect(() => {
     const client = new TransferClient(deviceName, isMobile ? 'mobile' : 'desktop', {
@@ -151,11 +284,18 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
         }
       },
       onPeers: (list) => setPeers(list),
-      onPairRequest: (req) => setIncomingPair(req),
+      onPairRequest: (req) => {
+        if (autoAcceptTrustedRef.current && req.fromClientKey && trustedKeysRef.current.has(req.fromClientKey)) {
+          client.acceptPair(req.fromPeerId);
+          return;
+        }
+        setIncomingPair(req);
+      },
       onSessionState: ({
         connected: ok,
         peerName,
         remoteDeviceType: devType,
+        remoteClientKey,
         channelMode: mode,
         serverRelayBytes: relayBytes,
         icePathSummary: icePath
@@ -169,6 +309,9 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
         if (ok) {
           setIncomingPair(null);
           setErrorTip('');
+          if (remoteClientKey) {
+            setTrustedPeers(trustPeer(remoteClientKey, peerName, devType || 'android'));
+          }
         } else {
           setPendingOffer(null);
           setLanTurboUrl('');
@@ -193,23 +336,47 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
       onProgress: (p) => {
         const key = `${p.transferId}_${p.fileId}`;
         setProgressMap((prev) => ({ ...prev, [key]: p }));
-        if (autoRemoveAfterSendRef.current && p.direction === 'send' && p.status === 'done' && p.verified === true) {
-          const tid = window.setTimeout(() => {
-            setProgressMap((prev) => {
-              const cur = prev[key];
-              if (!cur || cur.status !== 'done' || !cur.verified) return prev;
-              const next = { ...prev };
-              delete next[key];
-              return next;
-            });
-          }, 1200);
-          revokeTimersRef.current.push(tid);
+        if (p.direction === 'send' && p.status === 'done' && p.verified === true) {
+          setHistoryList(
+            appendTransferHistory({
+              id: `tx_${p.transferId}_${p.fileId}`,
+              name: p.fileName,
+              size: p.totalBytes,
+              direction: 'send',
+              peerName: remoteNameRef.current || '对端设备',
+              verified: true,
+              timestamp: Date.now()
+            })
+          );
+          if (autoRemoveAfterSendRef.current) {
+            const tid = window.setTimeout(() => {
+              setProgressMap((prev) => {
+                const cur = prev[key];
+                if (!cur || cur.status !== 'done' || !cur.verified) return prev;
+                const next = { ...prev };
+                delete next[key];
+                return next;
+              });
+            }, 1200);
+            revokeTimersRef.current.push(tid);
+          }
         }
       },
       onFileReceived: (rec) => {
         if (rec.blobUrl) {
           liveBlobUrlsRef.current.add(rec.blobUrl);
         }
+        setHistoryList(
+          appendTransferHistory({
+            id: `rx_${rec.id}`,
+            name: rec.name,
+            size: rec.size,
+            direction: 'receive',
+            peerName: remoteNameRef.current || '对端设备',
+            verified: rec.verified,
+            timestamp: rec.receivedAt || Date.now()
+          })
+        );
         // Keep Blob URL alive long enough (10 min) so Chrome/Safari/mobile never truncate multi-hundred-MB downloads!
         if (autoCleanTempRef.current && rec.blobUrl) {
           const urlToFree = rec.blobUrl;
@@ -311,15 +478,99 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
   const handleFilesSelected = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
     const arr = Array.from(files);
-    // Always clear native file input value so selecting the same file a second time still fires onChange
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
     setErrorTip('');
     try {
-      await clientRef.current?.sendFiles(arr);
+      const tid = await clientRef.current?.sendFiles(arr);
+      if (tid) {
+        sentFilesCacheRef.current.set(tid, arr);
+        if (sentFilesCacheRef.current.size > 16) {
+          const oldest = sentFilesCacheRef.current.keys().next().value;
+          if (oldest) sentFilesCacheRef.current.delete(oldest);
+        }
+      }
     } catch (err) {
       setErrorTip(err instanceof Error ? err.message : '发送文件失败，请检查设备连接');
+    }
+  };
+
+  const handleFolderSelected = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const list = Array.from(files);
+    if (folderInputRef.current) folderInputRef.current.value = '';
+    const firstRel = (list[0] as File & { webkitRelativePath?: string }).webkitRelativePath || '';
+    const folderName = firstRel.split('/')[0] || '流匣文件夹';
+    setPackingStatus(`正在本地流式打包文件夹「${folderName}」（共 ${list.length} 个文件）...`);
+    setErrorTip('');
+    try {
+      const zipFile = await packageFolderFilesAsZip(
+        folderName,
+        list.map((f) => ({
+          path: (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name,
+          file: f
+        }))
+      );
+      setPackingStatus(`已打包为 ${zipFile.name}（${formatBytes(zipFile.size)}）`);
+      sendVisitBeacon('/transfer', 'tool_use', '整文件夹本地打包互传');
+      if (connectedRef.current) {
+        await handleFilesSelected([zipFile]);
+      } else {
+        setPastedQueue((prev) => [...prev, zipFile]);
+      }
+    } catch (err) {
+      setPackingStatus('');
+      setErrorTip(err instanceof Error ? err.message : '文件夹本地打包失败');
+    }
+  };
+
+  const handleDropDataTransfer = async (dt: DataTransfer) => {
+    setPackingStatus('正在解析拖入的文件与文件夹...');
+    setErrorTip('');
+    try {
+      const { files, folderCount } = await collectDroppedFilesAndFolders(dt);
+      setPackingStatus(folderCount > 0 ? `已自动将 ${folderCount} 个文件夹本地打包为压缩包` : '');
+      if (files.length === 0) return;
+      if (connectedRef.current) {
+        await handleFilesSelected(files);
+      } else {
+        setPastedQueue((prev) => [...prev, ...files].slice(0, 20));
+        setPackingStatus(`已暂存 ${files.length} 个拖入项目，配对后可一键发出`);
+      }
+    } catch (err) {
+      setPackingStatus('');
+      setErrorTip(err instanceof Error ? err.message : '读取拖入内容失败');
+    }
+  };
+
+  const handleDownloadAllReceivedZip = async () => {
+    const downloadable = receivedList.filter((r) => Boolean(r.blobUrl));
+    if (downloadable.length < 2) return;
+    setBatchZipping(true);
+    setErrorTip('');
+    try {
+      const entries = await Promise.all(
+        downloadable.map(async (rec) => {
+          const resp = await fetch(rec.blobUrl!);
+          const buf = new Uint8Array(await resp.arrayBuffer());
+          return { path: rec.name, data: buf };
+        })
+      );
+      const blob = createStoredZipBlob(entries);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `流匣批量保存_${new Date().toISOString().slice(0, 10)}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      sendVisitBeacon('/transfer', 'tool_use', '收件区一键打包下载全部');
+    } catch {
+      setErrorTip('打包保存失败，部分临时缓存可能已被释放，请点击单个文件重新保存');
+    } finally {
+      setBatchZipping(false);
     }
   };
 
@@ -465,6 +716,17 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
               type="button"
               className="btn btn-secondary btn-sm"
               onClick={() => {
+                setPdfOpen(true);
+                sendVisitBeacon('/transfer', 'tool_use', '使用本地 PDF 与拼长图工坊');
+              }}
+            >
+              <IconFileText size={15} />
+              <span>PDF / 拼长图</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => {
                 setVaultOpen(true);
                 sendVisitBeacon('/transfer', 'tool_use', '使用网页离线加密箱');
               }}
@@ -472,6 +734,11 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
               <IconLock size={15} />
               <span>离线加解密</span>
             </button>
+            {onOpenFeedback && (
+              <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenFeedback}>
+                <span>问题反馈</span>
+              </button>
+            )}
             <span className={`notice-pill ${channelLabel.tone}`} style={{ padding: '7px 14px' }}>
               <span className="status-dot status-dot-pulse" />
               <span>{channelLabel.text}</span>
@@ -678,30 +945,71 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
                 </p>
               ) : (
                 <div style={{ display: 'grid', gap: 8 }}>
-                  {peers.map((peer) => (
-                    <div key={peer.peerId} className="transfer-row">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                        {peer.deviceType === 'desktop' ? <IconDesktop /> : <IconPhone />}
-                        <div>
-                          <div style={{ fontWeight: 500 }}>{peer.name}</div>
-                          <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                            {peer.deviceType === 'android'
-                              ? '安卓客户端'
-                              : peer.deviceType === 'mobile'
-                                ? '手机网页端'
-                                : '电脑网页端'}
+                  {peers.map((peer) => {
+                    const isTrusted = Boolean(peer.clientKey && trustedPeers.some((tp) => tp.clientKey === peer.clientKey));
+                    return (
+                      <div key={peer.peerId} className="transfer-row">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                          {peer.deviceType === 'desktop' ? <IconDesktop /> : <IconPhone />}
+                          <div>
+                            <div style={{ fontWeight: 500, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <span>{peer.name}</span>
+                              {isTrusted && <span className="trusted-chip">常用设备</span>}
+                            </div>
+                            <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+                              {peer.deviceType === 'android'
+                                ? '安卓客户端'
+                                : peer.deviceType === 'mobile'
+                                  ? '手机网页端'
+                                  : '电脑网页端'}
+                            </div>
                           </div>
                         </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => clientRef.current?.requestPairByPeer(peer.peerId)}
+                        >
+                          {isTrusted ? '一键重连' : '连接'}
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() => clientRef.current?.requestPairByPeer(peer.peerId)}
-                      >
-                        连接
-                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {trustedPeers.length > 0 && (
+                <div style={{ marginBlockStart: 12, paddingBlockStart: 10, borderBlockStart: '1px solid var(--border-hairline)', display: 'grid', gap: 8 }}>
+                  <label className="switch-row" style={{ cursor: 'pointer', padding: '6px 8px' }}>
+                    <div>
+                      <div style={{ fontSize: 12.5, fontWeight: 500 }}>常用设备自动同意配对</div>
+                      <div style={{ fontSize: 11.5, color: 'var(--ink-tertiary)' }}>已记住 {trustedPeers.length} 台同网常用设备</div>
                     </div>
-                  ))}
+                    <input
+                      type="checkbox"
+                      {...({ switch: '' } as Record<string, string>)}
+                      checked={autoAcceptTrusted}
+                      onChange={(e) => {
+                        setAutoAcceptTrustedState(e.target.checked);
+                        setAutoAcceptTrusted(e.target.checked);
+                      }}
+                    />
+                  </label>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    {trustedPeers.slice(0, 6).map((tp) => (
+                      <span key={tp.clientKey} className="badge" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <span>{tp.name}</span>
+                        <button
+                          type="button"
+                          aria-label={`移除常用设备 ${tp.name}`}
+                          style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: 'inherit', padding: 0, lineHeight: 1 }}
+                          onClick={() => setTrustedPeers(untrustPeer(tp.clientKey))}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
                 </div>
               )}
             </section>
@@ -905,7 +1213,7 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
                 onDrop={(e) => {
                   e.preventDefault();
                   setIsDragging(false);
-                  void handleFilesSelected(e.dataTransfer.files);
+                  void handleDropDataTransfer(e.dataTransfer);
                 }}
                 onClick={() => fileInputRef.current?.click()}
               >
@@ -917,18 +1225,79 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
                   onClick={(e) => e.stopPropagation()}
                   onChange={(e) => void handleFilesSelected(e.target.files)}
                 />
+                <input
+                  ref={folderInputRef}
+                  type="file"
+                  multiple
+                  {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+                  className="visually-hidden"
+                  onClick={(e) => e.stopPropagation()}
+                  onChange={(e) => void handleFolderSelected(e.target.files)}
+                />
                 <div style={{ display: 'grid', justifyItems: 'center', gap: 10 }}>
                   <span className="icon-tile" style={{ background: '#ffffff' }}>
                     <IconTransfer size={22} />
                   </span>
                   <div style={{ fontSize: 16, fontWeight: 600 }}>
-                    拖拽文件到此处，或点击选择多个文件发送
+                    拖拽文件 / 整个文件夹到此处，或直接按 Ctrl+V 粘贴截图秒传
                   </div>
                   <div style={{ fontSize: 13, color: 'var(--ink-tertiary)' }}>
-                    支持照片、视频、文档、压缩包与安装包，同网零服务器流量并自动完整性校验
+                    支持照片、视频、文档、安装包与整目录自动打包，同网零服务器流量并自动完整性校验
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBlockStart: 4 }} onClick={(e) => e.stopPropagation()}>
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => fileInputRef.current?.click()}>
+                      选择多个文件
+                    </button>
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => folderInputRef.current?.click()}>
+                      <IconFolder size={14} />
+                      <span>选择整个文件夹打包发送</span>
+                    </button>
                   </div>
                 </div>
               </div>
+
+              {(packingStatus || pastedQueue.length > 0) && (
+                <div
+                  className="switch-row"
+                  style={{ marginBlockStart: 12, background: 'var(--surface-console)', flexWrap: 'wrap', gap: 10 }}
+                >
+                  <div style={{ fontSize: 13, minInlineSize: 180, flex: 1 }}>
+                    <strong>{packingStatus || `已暂存 ${pastedQueue.length} 个待发文件`}</strong>
+                    {pastedQueue.length > 0 && (
+                      <div style={{ fontSize: 12, color: 'var(--ink-tertiary)', marginBlockStart: 2 }}>
+                        {pastedQueue.map((f) => `${f.name} (${formatBytes(f.size)})`).join(' · ')}
+                      </div>
+                    )}
+                  </div>
+                  {pastedQueue.length > 0 && (
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={!connected}
+                        onClick={() => {
+                          const toSend = pastedQueue.slice();
+                          setPastedQueue([]);
+                          setPackingStatus('');
+                          void handleFilesSelected(toSend);
+                        }}
+                      >
+                        {connected ? '立即全部发出' : '等待配对后发出'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() => {
+                          setPastedQueue([]);
+                          setPackingStatus('');
+                        }}
+                      >
+                        清空
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Clipboard / Quick Text (IME-safe Enter per Modern Web Guidance) */}
               <div style={{ display: 'flex', gap: 10, marginBlockStart: 16 }}>
@@ -1007,6 +1376,22 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
                                 取消
                               </button>
                             )}
+                            {p.direction === 'send' &&
+                              (p.status === 'error' || p.status === 'cancelled') &&
+                              connected &&
+                              sentFilesCacheRef.current.has(p.transferId) && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  style={{ minBlockSize: 26, padding: '2px 10px' }}
+                                  onClick={() => {
+                                    const cached = sentFilesCacheRef.current.get(p.transferId);
+                                    if (cached) void handleFilesSelected(cached);
+                                  }}
+                                >
+                                  重试
+                                </button>
+                              )}
                           </div>
                         </div>
                         <div className="progress-track">
@@ -1019,56 +1404,158 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
               </section>
             )}
 
-            {/* Received Files with Quick Delete Switch */}
+            {/* Received Files with Lightbox Preview, Batch ZIP Download & Local Persistent History */}
             <section className="panel" aria-labelledby="received-heading">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBlockEnd: 12 }}>
-                <h2 id="received-heading" style={{ fontSize: 17 }}>
-                  已接收文件记录（{receivedList.length}）
-                </h2>
-                {receivedList.length > 0 && (
-                  <button type="button" className="btn btn-danger btn-sm" onClick={handleClearAllRecords}>
-                    <IconTrash size={14} />
-                    <span>一键清空记录</span>
-                  </button>
-                )}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBlockEnd: 12, flexWrap: 'wrap', gap: 10 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <h2 id="received-heading" style={{ fontSize: 17, margin: 0 }}>
+                    收发文件记录
+                  </h2>
+                  <div style={{ display: 'inline-flex', gap: 4 }}>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${recordTab === 'session' ? 'btn-primary' : 'btn-secondary'}`}
+                      onClick={() => setRecordTab('session')}
+                    >
+                      本次已收（{receivedList.length}）
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${recordTab === 'history' ? 'btn-primary' : 'btn-secondary'}`}
+                      onClick={() => setRecordTab('history')}
+                    >
+                      本地历史（{historyList.length}）
+                    </button>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {recordTab === 'session' && receivedList.filter((r) => Boolean(r.blobUrl)).length >= 2 && (
+                    <button
+                      type="button"
+                      className="btn btn-dark btn-sm"
+                      disabled={batchZipping}
+                      onClick={() => void handleDownloadAllReceivedZip()}
+                    >
+                      <IconDownload size={14} />
+                      <span>{batchZipping ? '正在本地打包...' : '一键打包保存全部'}</span>
+                    </button>
+                  )}
+                  {recordTab === 'session' && receivedList.length > 0 && (
+                    <button type="button" className="btn btn-danger btn-sm" onClick={handleClearAllRecords}>
+                      <IconTrash size={14} />
+                      <span>清空本次</span>
+                    </button>
+                  )}
+                  {recordTab === 'history' && historyList.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => {
+                        clearTransferHistory();
+                        setHistoryList([]);
+                      }}
+                    >
+                      <IconTrash size={14} />
+                      <span>清空本地历史</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
-              {receivedList.length === 0 ? (
+              {recordTab === 'session' ? (
+                receivedList.length === 0 ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--ink-tertiary)' }}>
+                    <IconShield size={16} />
+                    <span>暂未收到文件。对方发送文件时将先弹窗由你确认保存，支持图片灯箱预览与多文件一键打包下载。</span>
+                  </div>
+                ) : (
+                  <div style={{ display: 'grid', gap: 10 }}>
+                    {receivedList.map((rec) => {
+                      const isImage = rec.mime.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(rec.name);
+                      const isPdf = rec.mime === 'application/pdf' || /\.pdf$/i.test(rec.name);
+                      return (
+                        <div key={rec.id} className="transfer-row">
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minInlineSize: 0 }}>
+                            {rec.blobUrl && isImage && (
+                              <button
+                                type="button"
+                                className="media-thumb-btn"
+                                aria-label={`放大预览 ${rec.name}`}
+                                onClick={() => setPreviewRec(rec)}
+                              >
+                                <img src={rec.blobUrl} alt={rec.name} />
+                              </button>
+                            )}
+                            <div style={{ minInlineSize: 0 }}>
+                              <div style={{ fontWeight: 500, wordBreak: 'break-all' }}>{rec.name}</div>
+                              <div style={{ fontSize: 12, color: rec.verified ? 'var(--ink-tertiary)' : 'var(--danger)' }}>
+                                {formatBytes(rec.size)} · {rec.verified ? '体积与完整性校验通过' : '校验未通过，已拦截残缺文件'} ·{' '}
+                                {!rec.verified
+                                  ? '未写入磁盘'
+                                  : rec.savedToDirectory
+                                    ? '已直写指定目录'
+                                    : '已触发浏览器保存'}
+                              </div>
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                            {rec.blobUrl && (isImage || isPdf) && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => setPreviewRec(rec)}
+                              >
+                                预览
+                              </button>
+                            )}
+                            {rec.blobUrl && (
+                              <a href={rec.blobUrl} download={rec.name} className="btn btn-secondary btn-sm">
+                                再次下载
+                              </a>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              aria-label={`移除 ${rec.name}`}
+                              onClick={() => handleRemoveReceived(rec)}
+                            >
+                              <IconTrash size={15} />
+                              <span>移除</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )
+              ) : historyList.length === 0 ? (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: 'var(--ink-tertiary)' }}>
                   <IconShield size={16} />
-                  <span>暂未收到文件。对方发送文件时将先弹窗由你确认保存并可随时更改保存目录。</span>
+                  <span>暂无本地传输历史记录（仅保存在当前浏览器本地，服务器不留存任何历史）。</span>
                 </div>
               ) : (
-                <div style={{ display: 'grid', gap: 10 }}>
-                  {receivedList.map((rec) => (
-                    <div key={rec.id} className="transfer-row">
+                <div style={{ display: 'grid', gap: 8 }}>
+                  {historyList.slice(0, 30).map((item) => (
+                    <div key={item.id} className="transfer-row">
                       <div style={{ minInlineSize: 0 }}>
-                        <div style={{ fontWeight: 500, wordBreak: 'break-all' }}>{rec.name}</div>
-                        <div style={{ fontSize: 12, color: rec.verified ? 'var(--ink-tertiary)' : 'var(--danger)' }}>
-                          {formatBytes(rec.size)} · {rec.verified ? '体积与 SHA-256 校验通过' : '校验未通过，已拦截残缺文件'} ·{' '}
-                          {!rec.verified
-                            ? '未写入磁盘'
-                            : rec.savedToDirectory
-                              ? '已直写指定目录'
-                              : '已触发浏览器保存'}
+                        <div style={{ fontWeight: 500, wordBreak: 'break-all', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span className={`badge ${item.direction === 'receive' ? 'badge-success' : ''}`}>
+                            {item.direction === 'receive' ? '已接收' : '已发送'}
+                          </span>
+                          <span>{item.name}</span>
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+                          {formatBytes(item.size)} · 对端：{item.peerName} · {new Date(item.timestamp).toLocaleString('zh-CN')}
                         </div>
                       </div>
-                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                        {rec.blobUrl && (
-                          <a href={rec.blobUrl} download={rec.name} className="btn btn-secondary btn-sm">
-                            再次下载
-                          </a>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          aria-label={`移除 ${rec.name}`}
-                          onClick={() => handleRemoveReceived(rec)}
-                        >
-                          <IconTrash size={15} />
-                          <span>移除</span>
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        aria-label={`删除历史 ${item.name}`}
+                        onClick={() => setHistoryList(removeTransferHistory(item.id))}
+                      >
+                        <IconTrash size={14} />
+                      </button>
                     </div>
                   ))}
                 </div>
@@ -1161,6 +1648,61 @@ export function TransferPage({ search = '', navTick = 0 }: { search?: string; na
         onClose={() => setCompressOpen(false)}
         onSendFile={(f) => void handleFilesSelected([f])}
       />
+
+      <PdfStudioModal
+        open={pdfOpen}
+        connected={connected}
+        onClose={() => setPdfOpen(false)}
+        onSendFile={(f) => void handleFilesSelected([f])}
+      />
+
+      {/* Native <dialog closedby="any"> Media Lightbox Preview */}
+      <dialog
+        ref={lightboxRef}
+        {...({ closedby: 'any' } as Record<string, string>)}
+        aria-label={previewRec ? `预览 ${previewRec.name}` : '媒体预览'}
+        className="native-modal-dialog"
+        style={{ inlineSize: 'min(920px, calc(100vw - 24px))' }}
+      >
+        {previewRec && previewRec.blobUrl && (
+          <div className="native-modal-shell">
+            <header className="native-modal-head">
+              <strong style={{ fontSize: 15, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {previewRec.name}（{formatBytes(previewRec.size)}）
+              </strong>
+              <div style={{ display: 'inline-flex', gap: 8 }}>
+                <a href={previewRec.blobUrl} download={previewRec.name} className="btn btn-primary btn-sm">
+                  <IconDownload size={14} />
+                  <span>保存到本地</span>
+                </a>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  aria-label="关闭预览"
+                  onClick={() => setPreviewRec(null)}
+                >
+                  <IconClose size={16} />
+                </button>
+              </div>
+            </header>
+            <div className="native-modal-body" style={{ display: 'grid', placeItems: 'center', background: '#141517', minBlockSize: 320 }}>
+              {previewRec.mime === 'application/pdf' || /\.pdf$/i.test(previewRec.name) ? (
+                <iframe
+                  src={previewRec.blobUrl}
+                  title={previewRec.name}
+                  style={{ inlineSize: '100%', blockSize: '72dvh', border: 'none', borderRadius: 8, background: '#ffffff' }}
+                />
+              ) : (
+                <img
+                  src={previewRec.blobUrl}
+                  alt={previewRec.name}
+                  style={{ maxInlineSize: '100%', maxBlockSize: '72dvh', objectFit: 'contain', borderRadius: 8 }}
+                />
+              )}
+            </div>
+          </div>
+        )}
+      </dialog>
     </main>
   );
 }

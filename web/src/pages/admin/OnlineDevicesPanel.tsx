@@ -45,6 +45,7 @@ export function OnlineDevicesPanel() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [syncedAtMs, setSyncedAtMs] = useState(() => Date.now());
   const [disconnectingPeerId, setDisconnectingPeerId] = useState<string | null>(null);
+  const [commandingId, setCommandingId] = useState<string | null>(null);
   const [detailDevice, setDetailDevice] = useState<OnlineDeviceInfo | null>(null);
   const [trajectory, setTrajectory] = useState<RecentVisitInfo[]>([]);
   const [trajLoading, setTrajLoading] = useState(false);
@@ -159,6 +160,55 @@ export function OnlineDevicesPanel() {
   const handleCopyAddress = async (ip: string) => {
     const ok = await copyTextReliable(ip);
     if (ok) setNotice(`已复制来源地址 ${ip}`);
+  };
+
+  const handleRequestDiag = async (d: OnlineDeviceInfo) => {
+    setCommandingId(d.deviceId);
+    setError('');
+    setNotice('');
+    try {
+      await api.adminSendDeviceCommand(d.deviceId, {
+        type: 'request_diag',
+        message: '管理员远程请求上传最新脱敏诊断日志'
+      });
+      setNotice(`已向「${d.deviceName}」下发诊断拉取指令，设备将在下次心跳（约 25 秒内）自动上传最新日志至「智能日志」`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '下发远程指令失败');
+    } finally {
+      setCommandingId(null);
+    }
+  };
+
+  const handleSendNotice = async (d: OnlineDeviceInfo) => {
+    const msg = window.prompt(`向在线设备「${d.deviceName}」发送一条即时提醒内容：`, '管理员正在协助排查您的连接状态');
+    if (!msg || !msg.trim()) return;
+    setCommandingId(d.deviceId);
+    setError('');
+    setNotice('');
+    try {
+      await api.adminSendDeviceCommand(d.deviceId, {
+        type: 'toast_notice',
+        message: msg.trim()
+      });
+      setNotice(`已向「${d.deviceName}」推送实时提醒，对方将在下次心跳时立即收到`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '发送提醒失败');
+    } finally {
+      setCommandingId(null);
+    }
+  };
+
+  const handleBlockDeviceIp = async (d: OnlineDeviceInfo) => {
+    if (!d.ip) return;
+    if (!window.confirm(`确认封禁来源地址 ${d.ip}（24 小时）吗？封禁后该地址将无法访问公开接口与互传信令。`)) return;
+    setError('');
+    setNotice('');
+    try {
+      await api.adminAddBlocklist({ ip: d.ip, reason: `在实时在线设备中封禁（${d.deviceName}）`, ttlHours: 24 });
+      setNotice(`已将 ${d.ip} 加入黑名单（24 小时），可在「安全防护与告警」随时解封`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '封禁地址失败');
+    }
   };
 
   return (
@@ -395,7 +445,7 @@ export function OnlineDevicesPanel() {
                       </div>
                     </td>
                     <td data-label="操作" onClick={(e) => e.stopPropagation()}>
-                      <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                      <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
@@ -403,6 +453,26 @@ export function OnlineDevicesPanel() {
                           onClick={() => setDetailDevice(d)}
                         >
                           详情
+                        </button>
+                        {isAndroid && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            style={{ minBlockSize: 28, padding: '0 10px', fontSize: 12 }}
+                            disabled={commandingId === d.deviceId}
+                            onClick={() => void handleRequestDiag(d)}
+                          >
+                            拉取日志
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          style={{ minBlockSize: 28, padding: '0 10px', fontSize: 12 }}
+                          disabled={commandingId === d.deviceId}
+                          onClick={() => void handleSendNotice(d)}
+                        >
+                          发提醒
                         </button>
                         {d.signalOnline && d.peerId && (
                           <button
@@ -455,14 +525,41 @@ export function OnlineDevicesPanel() {
         footer={
           detailDevice ? (
             <>
-              {detailDevice.ip && (
+              {detailDevice.clientType === 'android' && (
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
-                  onClick={() => void handleCopyAddress(detailDevice.ip)}
+                  disabled={commandingId === detailDevice.deviceId}
+                  onClick={() => void handleRequestDiag(detailDevice)}
                 >
-                  复制来源地址
+                  远程拉取诊断日志
                 </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={commandingId === detailDevice.deviceId}
+                onClick={() => void handleSendNotice(detailDevice)}
+              >
+                推送即时提醒
+              </button>
+              {detailDevice.ip && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void handleCopyAddress(detailDevice.ip)}
+                  >
+                    复制来源地址
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => void handleBlockDeviceIp(detailDevice)}
+                  >
+                    封禁此地址
+                  </button>
+                </>
               )}
               {detailDevice.signalOnline && detailDevice.peerId && (
                 <button
