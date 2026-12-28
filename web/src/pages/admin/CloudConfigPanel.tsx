@@ -3,13 +3,13 @@ import { api, type CloudConfigRule } from '../../api/client';
 
 const PRESET_TEMPLATES = [
   {
-    label: '禁用 HEVC 硬编 + 限 1080p',
-    name: '视频硬编安全降级（1080p）',
+    label: '关闭高压缩硬编 + 限全高清',
+    name: '视频硬编安全降级（全高清）',
     json: '{"disableHevcHardware":true,"maxVideoHeight":1080}'
   },
   {
-    label: '旧机型 720p 省流模式',
-    name: '旧机型硬解安全降级（720p）',
+    label: '旧机型标清省流模式',
+    name: '旧机型硬解安全降级（标清）',
     json: '{"disableHevcHardware":true,"maxVideoHeight":720}'
   },
   {
@@ -214,11 +214,11 @@ export function CloudConfigPanel() {
               <input id="cc-model" className="input mono" value={modelPattern} onChange={(e) => setModelPattern(e.target.value)} />
             </div>
             <div className="field">
-              <label htmlFor="cc-min">最低 API</label>
+              <label htmlFor="cc-min">最低系统接口</label>
               <input id="cc-min" type="number" min={21} max={99} className="input" value={minSdk} onChange={(e) => setMinSdk(Number(e.target.value))} />
             </div>
             <div className="field">
-              <label htmlFor="cc-max">最高 API</label>
+              <label htmlFor="cc-max">最高系统接口</label>
               <input id="cc-max" type="number" min={21} max={99} className="input" value={maxSdk} onChange={(e) => setMaxSdk(Number(e.target.value))} />
             </div>
             <div className="field">
@@ -235,7 +235,7 @@ export function CloudConfigPanel() {
           </div>
 
           <div className="field">
-            <label htmlFor="cc-json">下发配置内容（JSON）</label>
+            <label htmlFor="cc-json">下发参数配置</label>
             <textarea id="cc-json" rows={2} className="textarea mono" value={configJson} onChange={(e) => setConfigJson(e.target.value)} />
           </div>
 
@@ -259,7 +259,7 @@ export function CloudConfigPanel() {
         <div>
           <h2 style={{ fontSize: 16 }}>机型云控匹配模拟器</h2>
           <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--ink-tertiary)' }}>
-            输入任意安卓品牌、机型与系统 API，实时验证最终下发给该手机的合并配置 JSON
+            输入任意安卓品牌、机型与系统接口版本，实时验证最终下发给该手机的合并配置参数
           </p>
         </div>
         <form
@@ -275,7 +275,7 @@ export function CloudConfigPanel() {
             <input id="sim-model" className="input" value={simModel} onChange={(e) => setSimModel(e.target.value)} />
           </div>
           <div className="field">
-            <label htmlFor="sim-sdk">系统 API</label>
+            <label htmlFor="sim-sdk">系统接口版本</label>
             <input id="sim-sdk" type="number" min={21} max={99} className="input" value={simSdk} onChange={(e) => setSimSdk(Number(e.target.value))} />
           </div>
           <button type="submit" className="btn btn-secondary" disabled={simBusy}>
@@ -317,7 +317,7 @@ export function CloudConfigPanel() {
                   {r.brandPattern} / {r.modelPattern}
                 </td>
                 <td data-label="系统范围">
-                  API {r.minSdk} ~ {r.maxSdk}
+                  接口 {r.minSdk} ~ {r.maxSdk}
                 </td>
                 <td data-label="下发参数" className="mono" style={{ fontSize: 12 }}>
                   {r.configJson}

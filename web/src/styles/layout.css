@@ -12,19 +12,52 @@
   position: sticky;
   inset-block-start: 0;
   z-index: 40;
-  background: rgba(255, 255, 255, 0.78);
+  background: rgba(250, 249, 247, 0.78);
   backdrop-filter: saturate(160%) blur(14px);
   -webkit-backdrop-filter: saturate(160%) blur(14px);
   border-block-end: 1px solid transparent;
   padding-block-start: env(safe-area-inset-top, 0px);
   transition:
     background-color 200ms ease,
-    border-color 200ms ease;
+    border-color 200ms ease,
+    box-shadow 200ms ease;
 }
 
 .site-header[data-scrolled="true"] {
   background: rgba(255, 255, 255, 0.92);
   border-block-end-color: var(--border-hairline);
+  box-shadow: 0 4px 20px rgba(17, 18, 21, 0.04);
+}
+
+/* Native Scroll-Driven Top Reading Progress Hairline (Compositor-Only, Progressive Enhancement) */
+.scroll-progress-bar {
+  position: fixed;
+  inset-block-start: 0;
+  inset-inline: 0;
+  block-size: 2px;
+  z-index: 60;
+  pointer-events: none;
+  transform-origin: left center;
+  background: linear-gradient(90deg, var(--ink-primary) 0%, var(--brand-celadon) 72%, var(--brand-terracotta) 100%);
+  transform: scaleX(0);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: scroll()) {
+    @keyframes liuxia-read-progress {
+      from {
+        transform: scaleX(0);
+      }
+      to {
+        transform: scaleX(1);
+      }
+    }
+
+    .scroll-progress-bar {
+      animation: liuxia-read-progress auto linear both;
+      animation-timeline: scroll(root block);
+    }
+  }
 }
 
 .header-inner {
@@ -161,12 +194,14 @@
 
 .hero-band {
   position: relative;
-  padding-block: 54px 72px;
+  padding-block: 56px 76px;
   text-align: center;
+  background-color: var(--surface-page);
   background-image:
-    linear-gradient(to right, rgba(24, 24, 27, 0.035) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(24, 24, 27, 0.035) 1px, transparent 1px);
-  background-size: 56px 56px;
+    radial-gradient(ellipse 68% 42% at 50% 0%, rgba(15, 118, 110, 0.065) 0%, transparent 72%),
+    linear-gradient(to right, rgba(24, 24, 27, 0.036) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(24, 24, 27, 0.036) 1px, transparent 1px);
+  background-size: 100% 100%, 56px 56px, 56px 56px;
   background-position: center top;
 }
 
@@ -177,9 +212,9 @@
   pointer-events: none;
   background: linear-gradient(
     to bottom,
-    rgba(255, 255, 255, 0.35) 0%,
-    rgba(255, 255, 255, 0.85) 38%,
-    #ffffff 64%
+    rgba(250, 249, 247, 0.16) 0%,
+    rgba(250, 249, 247, 0.76) 44%,
+    var(--surface-page) 70%
   );
 }
 
@@ -351,7 +386,21 @@
 .admin-main {
   padding: 28px 32px 48px;
   min-inline-size: 0;
-  max-inline-size: 1320px;
+  max-inline-size: 1420px;
+}
+
+/* Data-Visualization Responsive Grid (Map + Leaderboard / Dual Charts) */
+.viz-grid-map {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
+  gap: 18px;
+  align-items: stretch;
+}
+
+@media (max-width: 1080px) {
+  .viz-grid-map {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* Responsive Data Table (container-query stacked mobile layout) */

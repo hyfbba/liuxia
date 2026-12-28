@@ -93,6 +93,31 @@ func Open(dbPath string) (*DB, error) {
 		return nil, fmt.Errorf("upgrade relay_settings.global_max_bytes_per_sec: %w", err)
 	}
 
+	analyticsUpgrades := []struct {
+		col string
+		def string
+	}{
+		{"os_name", "TEXT NOT NULL DEFAULT ''"},
+		{"browser_name", "TEXT NOT NULL DEFAULT ''"},
+		{"device_model", "TEXT NOT NULL DEFAULT ''"},
+		{"screen_res", "TEXT NOT NULL DEFAULT ''"},
+		{"referrer_host", "TEXT NOT NULL DEFAULT ''"},
+		{"language", "TEXT NOT NULL DEFAULT ''"},
+		{"timezone", "TEXT NOT NULL DEFAULT ''"},
+		{"network_type", "TEXT NOT NULL DEFAULT ''"},
+		{"hardware_spec", "TEXT NOT NULL DEFAULT ''"},
+		{"dwell_sec", "INTEGER NOT NULL DEFAULT 0"},
+		{"action_detail", "TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, u := range analyticsUpgrades {
+		if err := ensureColumn(sqlDB, "usage_events", u.col, u.def); err != nil {
+			_ = sqlDB.Close()
+			return nil, fmt.Errorf("upgrade usage_events.%s: %w", u.col, err)
+		}
+	}
+	_, _ = sqlDB.Exec(`CREATE INDEX IF NOT EXISTS idx_usage_events_os ON usage_events(os_name);`)
+	_, _ = sqlDB.Exec(`CREATE INDEX IF NOT EXISTS idx_usage_events_ref ON usage_events(referrer_host);`)
+
 	now := time.Now().UTC().Format(time.RFC3339)
 	if _, err := sqlDB.Exec(
 		`INSERT OR IGNORE INTO relay_settings (id, relay_enabled, max_concurrent_sessions, max_bytes_per_sec, global_max_bytes_per_sec, idle_timeout_sec, updated_at)

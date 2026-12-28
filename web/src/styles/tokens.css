@@ -1,35 +1,40 @@
 :root {
   color-scheme: light;
 
-  /* Architectural Monochrome & Precision Graphite Palette
-     Inspired by Vercel Geist, Linear, Braun & Anthropic frontend-design anti-slop craft */
-  --surface-page: #ffffff;
-  --surface-console: #fafafa;
+  /* Warm Ceramic Alabaster & Precision Obsidian-Celadon Editorial Palette
+     Inspired by Braun industrial hardware, Xiaomi MiMo editorial craft & anti-slop restraint */
+  --surface-page: #faf9f7;
+  --surface-console: #f4f3ef;
   --surface-primary: #ffffff;
-  --surface-secondary: #fafafa;
+  --surface-secondary: #f7f6f2;
   --surface-elevated: #ffffff;
-  --surface-subtle: #f4f4f5;
-  --surface-tile: #fafafa;
-  --surface-tile-hover: #f4f4f5;
-  --surface-obsidian: #0a0a0b;
-  --surface-obsidian-soft: #141417;
-  --surface-obsidian-elevated: #18181b;
+  --surface-subtle: #efeee9;
+  --surface-tile: #f7f6f2;
+  --surface-tile-hover: #efeee9;
+  --surface-obsidian: #0d0e11;
+  --surface-obsidian-soft: #15171c;
+  --surface-obsidian-elevated: #1b1d23;
 
   /* Ink Hierarchy (WCAG AA >= 4.6:1 verified) */
-  --ink-primary: #0a0a0a;
+  --ink-primary: #111215;
   --ink-secondary: #52525b;
   --ink-tertiary: #71717a;
   --ink-inverse: #fafafa;
-  --ink-inverse-muted: rgba(250, 250, 250, 0.64);
+  --ink-inverse-muted: rgba(250, 250, 250, 0.66);
 
-  /* Architectural Primary Accent = Crisp Obsidian Ink (zero AI-SaaS blue) */
-  --accent: #111111;
+  /* Architectural Primary Accent = Crisp Obsidian Ink + Restrained Celadon & Terracotta Craft */
+  --accent: #111215;
   --accent-hover: #27272a;
-  --accent-tint: #f4f4f5;
-  --sage-glass: rgba(17, 17, 17, 0.05);
-  --sage-border: rgba(17, 17, 17, 0.14);
-  --ember: #3f3f46;
-  --ember-tint: #f4f4f5;
+  --accent-tint: #efeee9;
+  --brand-celadon: #0f766e;
+  --brand-celadon-tint: #f0fdfa;
+  --brand-celadon-border: #99f6e4;
+  --brand-terracotta: #c2410c;
+  --brand-terracotta-tint: #fff7ed;
+  --sage-glass: rgba(15, 118, 110, 0.06);
+  --sage-border: rgba(15, 118, 110, 0.22);
+  --ember: #c2410c;
+  --ember-tint: #fff7ed;
 
   /* Restrained Semantic Signals (used for small indicators & status text, never loud blobs) */
   --success: #15803d;
@@ -319,6 +324,14 @@ dialog[open]::backdrop {
   dialog[open]::backdrop {
     background-color: rgba(9, 9, 11, 0);
     backdrop-filter: blur(0px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
   }
 }
 

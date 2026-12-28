@@ -35,7 +35,7 @@ export function ResourcesPanel() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!file) {
-      setError('请选择资源包文件（如 .traineddata 或预设 JSON）');
+      setError('请选择资源包文件（如离线识别词库包或预设配置文件）');
       return;
     }
     setBusy(true);
@@ -55,7 +55,7 @@ export function ResourcesPanel() {
       });
       abortRef.current = abort;
       const saved = await promise;
-      setNotice(`已更新资源包「${saved.name}」（SHA-256: ${saved.sha256.slice(0, 12)}...）`);
+      setNotice(`已更新资源包「${saved.name}」（校验值：${saved.sha256.slice(0, 12)}...）`);
       setFile(null);
       load();
     } catch (err) {
@@ -137,7 +137,7 @@ export function ResourcesPanel() {
             <div style={{ flex: 1, minInlineSize: 240 }}>
               <FileDropInput
                 id="res-file"
-                label="资源包文件（如 .traineddata 或预设配置）"
+                label="资源包文件（词库包或预设配置文件）"
                 hint="上传后自动计算完整校验值并向客户端按需分发"
                 file={file}
                 onChange={setFile}

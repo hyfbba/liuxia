@@ -9,6 +9,17 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
   disabled: { label: '已停用', cls: 'badge-warning' }
 };
 
+const ABI_LABELS: Record<string, string> = {
+  'arm64-v8a': '64 位主流架构',
+  'armeabi-v7a': '32 位兼容架构',
+  universal: '全架构通用'
+};
+
+const CHANNEL_LABELS: Record<string, string> = {
+  stable: '正式通道',
+  beta: '内测通道'
+};
+
 export function ReleasesPanel() {
   const [list, setList] = useState<ReleaseInfo[]>([]);
   const [versionName, setVersionName] = useState('1.3.2');
@@ -109,7 +120,7 @@ export function ReleasesPanel() {
       });
       uploadAbortRef.current = abort;
       const created = await promise;
-      setNotice(`已发布 v${created.versionName}（${created.abi} / ${created.channel}），SHA-256 已自动计算入库`);
+      setNotice(`已发布 v${created.versionName}（${ABI_LABELS[created.abi] || created.abi} / ${CHANNEL_LABELS[created.channel] || created.channel}），完整性校验值已自动入库`);
       setFile(null);
       load();
     } catch (err) {
@@ -184,14 +195,14 @@ export function ReleasesPanel() {
   return (
     <div style={{ display: 'grid', gap: 22 }}>
       <div>
-        <h1 style={{ fontSize: 24 }}>安卓版本发布与按 ABI 灰度管理</h1>
+        <h1 style={{ fontSize: 24 }}>安卓版本发布与分架构灰度管理</h1>
         <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-          上传官方 APK 自动生成 SHA-256，支持按架构精准下发、设备哈希百分比灰度与发布后动态放量
+          上传官方安装包自动生成完整性校验码，支持按架构精准下发、设备哈希百分比灰度与发布后动态放量
         </p>
       </div>
 
       <section className="panel">
-        <h2 style={{ fontSize: 18, marginBlockEnd: 16 }}>上传新版本 APK</h2>
+        <h2 style={{ fontSize: 18, marginBlockEnd: 16 }}>上传新版本安装包</h2>
         <form onSubmit={handleUpload} style={{ display: 'grid', gap: 14 }}>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12 }}>
             <div className="field">
@@ -205,16 +216,16 @@ export function ReleasesPanel() {
             <div className="field">
               <label htmlFor="rel-abi">目标架构</label>
               <select id="rel-abi" className="select" value={abi} onChange={(e) => setAbi(e.target.value)}>
-                <option value="arm64-v8a">arm64-v8a（主推精简）</option>
-                <option value="armeabi-v7a">armeabi-v7a（旧 32 位）</option>
-                <option value="universal">universal（全架构兼容）</option>
+                <option value="arm64-v8a">64 位主流架构（主推精简）</option>
+                <option value="armeabi-v7a">32 位旧机型兼容架构</option>
+                <option value="universal">全架构通用包</option>
               </select>
             </div>
             <div className="field">
               <label htmlFor="rel-channel">发布渠道</label>
               <select id="rel-channel" className="select" value={channel} onChange={(e) => setChannel(e.target.value)}>
-                <option value="stable">正式版（stable）</option>
-                <option value="beta">内测版（beta）</option>
+                <option value="stable">正式通道</option>
+                <option value="beta">内测通道</option>
               </select>
             </div>
             <div className="field">
@@ -222,7 +233,7 @@ export function ReleasesPanel() {
               <input id="rel-rollout" type="number" min={0} max={100} className="input" value={rolloutPercent} onChange={(e) => setRolloutPercent(e.target.value)} />
             </div>
             <div className="field">
-              <label htmlFor="rel-sdk">最低安卓 API</label>
+              <label htmlFor="rel-sdk">最低系统接口版本</label>
               <input id="rel-sdk" type="number" min={21} className="input" value={minOsSdk} onChange={(e) => setMinOsSdk(e.target.value)} />
             </div>
           </div>
@@ -230,12 +241,12 @@ export function ReleasesPanel() {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
             <div className="field">
               <label htmlFor="rel-models">白名单机型（逗号分隔，可留空）</label>
-              <input id="rel-models" className="input" placeholder="例如：Xiaomi 15, Pixel 9 Pro" value={targetModels} onChange={(e) => setTargetModels(e.target.value)} />
+              <input id="rel-models" className="input" placeholder="例如：小米 15, 红米 K80" value={targetModels} onChange={(e) => setTargetModels(e.target.value)} />
             </div>
             <FileDropInput
               id="rel-file"
-              label="正式安装包（APK）"
-              hint="支持点击或拖拽已签名的正式版 .apk 文件"
+              label="正式安装包文件"
+              hint="支持点击或拖拽已签名的正式版安卓安装包"
               accept=".apk,application/vnd.android.package-archive"
               file={file}
               onChange={setFile}
@@ -244,17 +255,17 @@ export function ReleasesPanel() {
 
           <div className="field">
             <label htmlFor="rel-log">版本更新说明</label>
-            <textarea id="rel-log" rows={3} className="textarea" placeholder="填写新特性与修复内容，将直接展示在官网与 App 更新弹窗中" value={changelog} onChange={(e) => setChangelog(e.target.value)} />
+            <textarea id="rel-log" rows={3} className="textarea" placeholder="填写新特性与修复内容，将直接展示在官网与客户端更新弹窗中" value={changelog} onChange={(e) => setChangelog(e.target.value)} />
           </div>
 
           {uploadProgress && (
             <div style={{ display: 'grid', gap: 6 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, color: 'var(--ink-secondary)' }}>
                 <span>
-                  正在上传 APK：{formatBytes(uploadProgress.loaded)} / {formatBytes(uploadProgress.total)}
+                  正在上传安装包：{formatBytes(uploadProgress.loaded)} / {formatBytes(uploadProgress.total)}
                 </span>
-                <span className="mono">
-                  {Math.round(uploadProgress.ratio * 100)}% · {formatBytes(uploadProgress.bytesPerSec)}/s
+                <span className="tabular">
+                  {Math.round(uploadProgress.ratio * 100)}% · {formatBytes(uploadProgress.bytesPerSec)}/秒
                 </span>
               </div>
               <div className="progress-track">
@@ -319,8 +330,8 @@ export function ReleasesPanel() {
                       </span>
                     )}
                   </th>
-                  <td data-label="架构 / 渠道" className="mono" style={{ fontSize: 12 }}>
-                    {rel.abi} · {rel.channel || 'stable'}
+                  <td data-label="架构 / 渠道" style={{ fontSize: 12.5 }}>
+                    {ABI_LABELS[rel.abi] || rel.abi} · {CHANNEL_LABELS[rel.channel || 'stable'] || rel.channel}
                   </td>
                   <td data-label="体积">{formatBytes(rel.fileSize)}</td>
                   <td data-label="灰度比例">{rel.rolloutPercent}%</td>
@@ -387,10 +398,10 @@ export function ReleasesPanel() {
           <form onSubmit={handleSaveEdit} style={{ display: 'contents' }}>
             <div className="modal-header">
               <h2 id={editTitleId} style={{ fontSize: 18 }}>
-                调整版本灰度与说明 · v{editing.versionName}（{editing.abi}）
+                调整版本灰度与说明 · v{editing.versionName}（{ABI_LABELS[editing.abi] || editing.abi}）
               </h2>
               <p className="mono" style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                SHA-256: {editing.sha256.slice(0, 24)}...
+                完整性校验码：{editing.sha256.slice(0, 24)}...
               </p>
             </div>
             <div className="modal-body">

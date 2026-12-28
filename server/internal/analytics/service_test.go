@@ -114,4 +114,56 @@ func TestAnalyticsRecordingAndProvinceNormalization(t *testing.T) {
 	if _, err := svc.ClearVisits(context.Background(), ClearOptions{Mode: "ip", IP: "   "}); !errors.Is(err, ErrInvalidClearMode) {
 		t.Fatalf("expected ErrInvalidClearMode for blank IP, got %v", err)
 	}
+
+	// Rich visitor telemetry: OS/browser/device/screen/referrer/dwell update & multi-dimension stats
+	svc.RecordEventWithMeta(
+		"113.108.1.1",
+		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+		"web_visit",
+		"desktop",
+		"",
+		"/",
+		"vis_rich_1",
+		VisitMeta{
+			ScreenRes:    "2560×1440",
+			Referrer:     "https://github.com/hyfbba/liuxia",
+			Language:     "zh-CN",
+			Timezone:     "Asia/Shanghai",
+			NetworkType:  "4g",
+			HardwareSpec: "16核 · 8GB内存",
+			ActionDetail: "访问流匣官网首页",
+		},
+	)
+	// Dwell heartbeat updates previous web_visit without inflating TotalEvents
+	svc.RecordEventWithMeta("113.108.1.1", "", "page_dwell", "desktop", "", "/", "vis_rich_1", VisitMeta{DwellSec: 42})
+	svc.RecordEventWithMeta("113.108.1.1", "", "tool_use", "desktop", "", "/", "vis_rich_1", VisitMeta{ActionDetail: "打开证件水印工坊"})
+
+	richOv, err := svc.GetOverview(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("get rich overview: %v", err)
+	}
+	if richOv.Summary.TotalEvents != 2 {
+		t.Fatalf("expected 2 events (page_dwell must not inflate count), got %d", richOv.Summary.TotalEvents)
+	}
+	if richOv.Summary.AvgDwellSec != 42 {
+		t.Fatalf("expected avgDwellSec 42, got %d", richOv.Summary.AvgDwellSec)
+	}
+	if len(richOv.HourlyTrend) != 24 {
+		t.Fatalf("expected 24 hourly buckets, got %d", len(richOv.HourlyTrend))
+	}
+	if len(richOv.OSStats) == 0 || richOv.OSStats[0].Label != "Windows 10/11" {
+		t.Fatalf("expected Windows 10/11 OS stat, got %+v", richOv.OSStats)
+	}
+	if len(richOv.BrowserStats) == 0 || richOv.BrowserStats[0].Label != "微软 Edge" {
+		t.Fatalf("expected 微软 Edge browser stat, got %+v", richOv.BrowserStats)
+	}
+	if len(richOv.ReferrerStats) == 0 || richOv.ReferrerStats[0].Label != "开源代码库跳转" {
+		t.Fatalf("expected 开源代码库跳转 referrer stat, got %+v", richOv.ReferrerStats)
+	}
+	if len(richOv.FunnelStats) != 4 || richOv.FunnelStats[2].Count != 1 {
+		t.Fatalf("expected 4-step funnel with tool/transfer count 1, got %+v", richOv.FunnelStats)
+	}
+	if len(richOv.RecentVisits) != 2 || richOv.RecentVisits[1].DwellSec != 42 || richOv.RecentVisits[1].ScreenRes != "2560×1440" {
+		t.Fatalf("expected enriched recent visit with dwell=42 and screenRes, got %+v", richOv.RecentVisits)
+	}
 }

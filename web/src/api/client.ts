@@ -164,6 +164,10 @@ export interface AnalyticsSummary {
   totalEvents: number;
   todayEvents: number;
   provinceCount: number;
+  avgDwellSec?: number;
+  returnVisitorRate?: number;
+  totalDownloads?: number;
+  toolUses?: number;
 }
 
 export interface DailyTrendPoint {
@@ -171,6 +175,12 @@ export interface DailyTrendPoint {
   uniqueVisitors: number;
   totalEvents: number;
   downloads: number;
+}
+
+export interface HourlyTrendPoint {
+  hour: string;
+  uniqueVisitors: number;
+  totalEvents: number;
 }
 
 export interface ProvinceStat {
@@ -188,6 +198,7 @@ export interface BreakdownItem {
 
 export interface RecentVisitInfo {
   id: number;
+  visitorHash?: string;
   ip: string;
   country: string;
   province: string;
@@ -197,16 +208,52 @@ export interface RecentVisitInfo {
   clientType: string;
   appVersion: string;
   path: string;
+  osName?: string;
+  browserName?: string;
+  deviceModel?: string;
+  screenRes?: string;
+  referrerHost?: string;
+  language?: string;
+  timezone?: string;
+  networkType?: string;
+  hardwareSpec?: string;
+  dwellSec?: number;
+  actionDetail?: string;
+  visitCount?: number;
   createdAt: string;
 }
 
 export interface AnalyticsOverview {
   summary: AnalyticsSummary;
   dailyTrend: DailyTrendPoint[];
+  hourlyTrend?: HourlyTrendPoint[];
   provinceStats: ProvinceStat[];
   clientStats: BreakdownItem[];
   eventStats: BreakdownItem[];
+  osStats?: BreakdownItem[];
+  browserStats?: BreakdownItem[];
+  referrerStats?: BreakdownItem[];
+  resolutionStats?: BreakdownItem[];
+  actionStats?: BreakdownItem[];
+  funnelStats?: BreakdownItem[];
   recentVisits: RecentVisitInfo[];
+}
+
+export interface PingVisitPayload {
+  path: string;
+  eventType?: 'web_visit' | 'tool_use' | 'transfer_enter' | 'download_click' | 'page_dwell';
+  clientType?: string;
+  appVersion?: string;
+  visitorId?: string;
+  actionDetail?: string;
+  referrer?: string;
+  screenRes?: string;
+  language?: string;
+  timezone?: string;
+  networkType?: string;
+  hardwareSpec?: string;
+  deviceModel?: string;
+  dwellSec?: number;
 }
 
 export interface DashboardData {
@@ -336,12 +383,15 @@ export function uploadFormWithProgress<T>(
 }
 
 export const api = {
-  pingVisit: (path: string) =>
-    fetch('/api/v1/public/ping', {
+  pingVisit: (payload: string | PingVisitPayload) => {
+    const body = typeof payload === 'string' ? { path: payload } : payload;
+    return fetch('/api/v1/public/ping', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path })
-    }).catch(() => {}),
+      body: JSON.stringify(body),
+      keepalive: body.eventType === 'page_dwell'
+    }).catch(() => {});
+  },
 
   getLatestRelease: (abi = 'arm64-v8a') =>
     requestJSON<ReleaseInfo>(`/api/v1/public/latest?abi=${encodeURIComponent(abi)}`),

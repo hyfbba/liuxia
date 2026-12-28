@@ -19,6 +19,15 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    target: 'es2022'
+    target: 'es2022',
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('china-map-geojson')) return 'china-map';
+          if (id.includes('echarts') || id.includes('zrender')) return 'echarts-core';
+          return undefined;
+        }
+      }
+    }
   }
 });

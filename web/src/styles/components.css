@@ -1023,6 +1023,7 @@
 }
 
 .story-card {
+  position: relative;
   background: #ffffff;
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
@@ -1030,6 +1031,150 @@
   display: grid;
   gap: 10px;
   box-shadow: var(--shadow-hairline);
+  overflow: hidden;
+  transition:
+    transform 240ms var(--ease-out),
+    border-color 180ms ease,
+    box-shadow 240ms var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .story-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-hover);
+  }
+}
+
+/* Tactile Pointer-Specular Surface & Interactive Architecture Flow */
+.craft-spotlight-card {
+  position: relative;
+  overflow: hidden;
+  background: #ffffff;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  padding: 20px 22px;
+  display: grid;
+  gap: 10px;
+  transition:
+    transform 240ms var(--ease-out),
+    border-color 180ms ease,
+    box-shadow 240ms var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .craft-spotlight-card::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0;
+    background: radial-gradient(
+      260px circle at var(--mx, 50%) var(--my, 50%),
+      rgba(15, 118, 110, 0.085),
+      transparent 72%
+    );
+    transition: opacity 220ms ease;
+  }
+
+  .craft-spotlight-card:hover {
+    transform: translateY(-3px);
+    border-color: rgba(15, 118, 110, 0.34);
+    box-shadow: var(--shadow-hover);
+  }
+
+  .craft-spotlight-card:hover::before {
+    opacity: 1;
+  }
+}
+
+.scan-compare-box {
+  position: relative;
+  inline-size: 100%;
+  block-size: 176px;
+  border-radius: 10px;
+  background: #0f1014;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+  user-select: none;
+}
+
+.scan-compare-layer {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+
+.scan-compare-divider {
+  position: absolute;
+  inset-block: 0;
+  inline-size: 2px;
+  background: #5eead4;
+  box-shadow: 0 0 12px rgba(94, 234, 212, 0.65);
+  pointer-events: none;
+}
+
+.scan-compare-knob {
+  position: absolute;
+  inset-block-start: 50%;
+  transform: translate(-50%, -50%);
+  inline-size: 26px;
+  block-size: 26px;
+  border-radius: 50%;
+  background: #ffffff;
+  color: #111215;
+  border: 2px solid #0f766e;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.arch-flow-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  align-items: center;
+}
+
+.arch-node {
+  padding: 18px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: #ffffff;
+  display: grid;
+  gap: 6px;
+}
+
+.arch-pipe {
+  position: relative;
+  block-size: 3px;
+  border-radius: 999px;
+  background: var(--border-hairline);
+  overflow: hidden;
+  margin-block: 8px;
+}
+
+.arch-pipe-pulse {
+  position: absolute;
+  inset-block: 0;
+  inline-size: 42%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--brand-celadon), var(--ink-primary), transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .arch-pipe-pulse {
+    animation: liuxia-stream-flow 2.1s linear infinite;
+  }
+}
+
+@media (max-width: 860px) {
+  .arch-flow-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .story-card-head {

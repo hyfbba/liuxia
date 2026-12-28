@@ -1,12 +1,17 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { api, type AnnouncementInfo, type ReleaseInfo } from './api/client';
 import { Navbar, type RoutePath } from './components/Navbar';
 import { EditorialFooter } from './components/EditorialFooter';
 import { WeChatGuideOverlay } from './components/WeChatGuideOverlay';
 import { detectCurrentInAppBrowser } from './protocol/ua';
+import { sendDwellBeacon, sendVisitBeacon } from './protocol/telemetryBeacon';
 import { HomePage } from './pages/HomePage';
 import { TransferPage } from './pages/TransferPage';
-import { AdminLayout } from './pages/admin/AdminLayout';
+
+const AdminLayout = lazy(() =>
+  import('./pages/admin/AdminLayout').then((m) => ({ default: m.AdminLayout }))
+);
 
 function normalizeRoute(pathname: string): RoutePath {
   if (pathname.startsWith('/transfer')) return '/transfer';
@@ -26,6 +31,7 @@ export function App() {
   const [wechatGuideUrl, setWechatGuideUrl] = useState<string | null>(null);
   const [autoDownloadHandled, setAutoDownloadHandled] = useState(false);
   const inAppKind = detectCurrentInAppBrowser();
+  const routeEnteredAtRef = useRef<number>(Date.now());
 
   useEffect(() => {
     const onPop = () => {
@@ -52,9 +58,32 @@ export function App() {
       .catch(() => setAnnouncements([]));
   }, []);
 
+  // Rich visitor beacon on page enter + genuine dwell time beacon on leave/hide
   useEffect(() => {
     if (route === '/admin') return;
-    api.pingVisit(route);
+    routeEnteredAtRef.current = Date.now();
+    sendVisitBeacon(
+      route,
+      route === '/transfer' ? 'transfer_enter' : 'web_visit',
+      route === '/transfer' ? '进入网页互传工作台' : '访问流匣官网首页'
+    );
+
+    const flushDwell = () => {
+      const elapsedSec = Math.round((Date.now() - routeEnteredAtRef.current) / 1000);
+      if (elapsedSec >= 2) {
+        sendDwellBeacon(route, elapsedSec);
+      }
+    };
+    const onVisChange = () => {
+      if (document.visibilityState === 'hidden') flushDwell();
+    };
+    window.addEventListener('pagehide', flushDwell);
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      flushDwell();
+      window.removeEventListener('pagehide', flushDwell);
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
   }, [route]);
 
   useEffect(() => {
@@ -72,16 +101,42 @@ export function App() {
     const queryPart = nextSearch ? (nextSearch.startsWith('?') ? nextSearch : `?${nextSearch}`) : '';
     const targetUrl = `${next}${queryPart}${hash ? `#${hash}` : ''}`;
     setNavTick((n) => n + 1);
+
     if (next !== route || window.location.search !== queryPart) {
-      window.history.pushState({}, '', targetUrl);
-      setRoute(next);
-      setSearch(queryPart);
-      if (hash) {
-        window.setTimeout(() => {
-          document.getElementById(hash)?.scrollIntoView({ behavior: 'smooth' });
-        }, 60);
+      const applyRouteChange = () => {
+        window.history.pushState({}, '', targetUrl);
+        flushSync(() => {
+          setRoute(next);
+          setSearch(queryPart);
+        });
+      };
+
+      const finishScrollAndFocus = () => {
+        if (hash) {
+          window.setTimeout(() => {
+            document.getElementById(hash)?.scrollIntoView({ behavior: 'smooth' });
+          }, 60);
+        } else {
+          window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
+          const mainEl = document.getElementById('main-content');
+          mainEl?.focus({ preventScroll: true });
+        }
+      };
+
+      const prefersReduced =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const docWithVt = document as Document & {
+        startViewTransition?: (cb: () => void) => { finished: Promise<void> };
+      };
+
+      if (!prefersReduced && next !== route && next !== '/admin' && route !== '/admin' && typeof docWithVt.startViewTransition === 'function') {
+        const vt = docWithVt.startViewTransition(applyRouteChange);
+        vt.finished.finally(finishScrollAndFocus);
       } else {
-        window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
+        applyRouteChange();
+        finishScrollAndFocus();
       }
       return;
     }
@@ -110,6 +165,7 @@ export function App() {
           .getLatestRelease(targetAbi)
           .then(() => {
             setDownloadNotice(null);
+            sendVisitBeacon(route, 'download_click', '下载 32 位兼容安装包');
             const absUrl = `${window.location.origin}${url}`;
             if (inAppKind !== 'none') {
               setWechatGuideUrl(absUrl);
@@ -118,12 +174,13 @@ export function App() {
             window.location.href = url;
           })
           .catch(() => {
-            setDownloadNotice(`暂未发布 ${targetAbi} 架构安装包，建议下载主流 64 位版本（arm64-v8a）。`);
+            setDownloadNotice('暂未发布该架构安装包，建议下载主流 64 位版本。');
           });
         return;
       }
     }
     setDownloadNotice(null);
+    sendVisitBeacon(route, 'download_click', '下载 64 位主流安装包');
     const absUrl = url.startsWith('http') ? url : `${window.location.origin}${url}`;
     if (inAppKind !== 'none') {
       setWechatGuideUrl(absUrl);
@@ -143,6 +200,7 @@ export function App() {
 
   return (
     <div style={{ minBlockSize: '100dvh', display: 'flex', flexDirection: 'column' }}>
+      {route !== '/admin' && <div className="scroll-progress-bar" aria-hidden="true" />}
       <Navbar currentPath={route} onNavigate={navigate} onDownload={() => triggerDownload()} />
 
       {(() => {
@@ -157,13 +215,13 @@ export function App() {
                   ? 'var(--danger-tint)'
                   : visibleAnn.level === 'warning'
                     ? 'var(--warning-tint)'
-                    : 'var(--accent-tint)',
+                    : 'var(--brand-celadon-tint)',
               color:
                 visibleAnn.level === 'urgent'
                   ? 'var(--danger)'
                   : visibleAnn.level === 'warning'
                     ? 'var(--warning)'
-                    : 'var(--accent)',
+                    : 'var(--brand-celadon)',
               padding: '9px 16px',
               fontSize: 13,
               display: 'flex',
@@ -229,10 +287,23 @@ export function App() {
             latestRelease={latestRelease}
             onNavigate={navigate}
             onTriggerDownload={() => triggerDownload()}
+            onTrackTool={(detail) => sendVisitBeacon('/', 'tool_use', detail)}
           />
         )}
         {route === '/transfer' && <TransferPage search={search} navTick={navTick} />}
-        {route === '/admin' && <AdminLayout />}
+        {route === '/admin' && (
+          <Suspense
+            fallback={
+              <main className="band">
+                <div className="container">
+                  <p style={{ color: 'var(--ink-tertiary)', fontSize: 14 }}>正在加载可视化管理控制台...</p>
+                </div>
+              </main>
+            }
+          >
+            <AdminLayout />
+          </Suspense>
+        )}
       </div>
 
       {route !== '/admin' && (

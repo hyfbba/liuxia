@@ -5,6 +5,7 @@ import type { RoutePath } from '../components/Navbar';
 import { HeroKineticStage } from '../components/HeroKineticStage';
 import { HomeQuickToolsBand } from '../components/HomeQuickToolsBand';
 import { ProductMatrixAccordion } from '../components/ProductMatrixAccordion';
+import { ImageCompressModal } from '../components/ImageCompressModal';
 import { WatermarkStudioModal } from '../components/WatermarkStudioModal';
 import { VaultDrawer } from '../components/VaultDrawer';
 import { useScrollReveal } from '../hooks/useScrollReveal';
@@ -30,14 +31,15 @@ interface HomePageProps {
   latestRelease: ReleaseInfo | null;
   onNavigate: (path: RoutePath, hash?: string, search?: string) => void;
   onTriggerDownload: () => void;
+  onTrackTool?: (detail: string) => void;
 }
 
 const WORKFLOW_STEPS = [
   {
     num: '01',
     title: '同网自动发现，跨网扫码即连',
-    desc: '电脑打开本网页、手机打开流匣，同一 Wi-Fi 自动发现附近设备；跨网络时扫描二维码或输入 6 位一次性配对码即可建立端到端加密通道。',
-    highlight: '同网优先 WebRTC 内网直连，跨网可按需切换纯内存加密转发'
+    desc: '电脑打开本网页、手机打开流匣，同一局域网自动发现附近设备；跨网络时扫描二维码或输入 6 位一次性配对码即可建立端到端加密通道。',
+    highlight: '同网优先点对点内网直连，跨网可按需切换纯内存加密转发'
   },
   {
     num: '02',
@@ -47,7 +49,7 @@ const WORKFLOW_STEPS = [
   },
   {
     num: '03',
-    title: 'SHA-256 校验与缓存自动回收',
+    title: '完整性逐块校验与缓存自动回收',
     desc: '每个文件流式落盘后自动比对完整哈希，发送端仅在收到对方校验确认后才按开关清理临时缓存，让手机和电脑始终保持清爽不膨胀。',
     highlight: '校验失败自动剔除残片文件，全程不在服务器保存任何字节'
   }
@@ -55,31 +57,46 @@ const WORKFLOW_STEPS = [
 
 const CAPABILITY_TILES = [
   { label: '相册原图无损互传', icon: IconTransfer },
-  { label: '提取已安装 APK 分享', icon: IconPhone },
+  { label: '提取已装安装包分享', icon: IconPhone },
   { label: '自定义本地保存目录', icon: IconFolder },
-  { label: 'SHA-256 逐块校验', icon: IconShield },
+  { label: '全链路完整性逐块校验', icon: IconShield },
   { label: '透视拉正与去阴影', icon: IconScan },
-  { label: '双层可检索 PDF', icon: IconFileText },
+  { label: '双层可检索高清文档', icon: IconFileText },
   { label: '按需离线文字识别', icon: IconLayers },
   { label: '证件防盗平铺水印', icon: IconCheck },
-  { label: '打码与清除 EXIF', icon: IconLock },
+  { label: '打码与清除拍摄定位', icon: IconLock },
   { label: '按目标体积压视频', icon: IconMedia },
-  { label: '帧级裁剪与转 GIF', icon: IconSliders },
-  { label: '实时折射液态玻璃栏', icon: IconSparkClean }
+  { label: '帧级裁剪与视频转动图', icon: IconSliders },
+  { label: '实时折射液态玻璃底栏', icon: IconSparkClean }
 ];
 
-export function HomePage({ latestRelease, onNavigate, onTriggerDownload }: HomePageProps) {
+function updateSpotlight(e: React.PointerEvent<HTMLElement>) {
+  const rect = e.currentTarget.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  e.currentTarget.style.setProperty('--mx', `${e.clientX - rect.left}px`);
+  e.currentTarget.style.setProperty('--my', `${e.clientY - rect.top}px`);
+}
+
+export function HomePage({ latestRelease, onNavigate, onTriggerDownload, onTrackTool }: HomePageProps) {
   useScrollReveal('home');
   const [activeStep, setActiveStep] = useState(0);
+  const [archMode, setArchMode] = useState<'lan' | 'relay'>('lan');
   const [watermarkOpen, setWatermarkOpen] = useState(false);
+  const [compressOpen, setCompressOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
 
   const versionText = latestRelease ? `v${latestRelease.versionName}` : '最新版';
   const sizeText = latestRelease ? formatBytes(latestRelease.fileSize) : '精简轻量化包体';
+  const archLabel =
+    latestRelease?.abi === 'armeabi-v7a'
+      ? '32 位兼容版'
+      : latestRelease?.abi === 'universal'
+        ? '全架构通用版'
+        : '64 位主流版';
 
   return (
-    <main className="has-mobile-sticky">
-      {/* Hero Band — Clean Architectural Typography + Anodized Obsidian Instrument Stage */}
+    <main id="main-content" tabIndex={-1} className="has-mobile-sticky">
+      {/* Hero Band — Warm Ceramic Architectural Canvas + Anodized Obsidian Instrument Stage */}
       <section className="hero-band">
         <div className="container">
           <h1 className="hero-title hero-enter">
@@ -107,7 +124,7 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload }: HomeP
 
           <div className="hero-meta-strip hero-enter hero-enter-delay-2" role="list" aria-label="客户端关键参数">
             <span className="hero-meta-item" role="listitem">
-              架构 {latestRelease?.abi || 'arm64-v8a'}
+              {archLabel}
             </span>
             <span className="hero-meta-item" role="listitem">
               体积 {sizeText}
@@ -116,7 +133,7 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload }: HomeP
               安卓 8.0 及以上
             </span>
             <span className="hero-meta-item" role="listitem">
-              <span className="status-dot status-dot-live" />
+              <span className="status-dot status-dot-live status-dot-pulse" />
               <span>服务器留存 0 字节</span>
             </span>
           </div>
@@ -158,12 +175,83 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload }: HomeP
       {/* Band 3 — Zero-Upload Instant Browser Local Tools */}
       <HomeQuickToolsBand
         onOpenWatermark={() => setWatermarkOpen(true)}
+        onOpenCompress={() => setCompressOpen(true)}
         onOpenVault={() => setVaultOpen(true)}
         onOpenTransfer={() => onNavigate('/transfer')}
+        onTrackTool={onTrackTool}
       />
 
-      {/* Band 4 — Sticky Editorial Split: 3-Step Transfer & Guarantees */}
-      <section id="workflow" className="band" aria-labelledby="section-workflow-title">
+      {/* Band 4 — Interactive Zero-Disk Architecture Data-Flow Showcase */}
+      <section className="band" aria-labelledby="section-arch-title">
+        <div className="container">
+          <div className="section-header-row" data-reveal="">
+            <div>
+              <h2 id="section-arch-title" className="section-title">
+                为什么服务器能做到严格零落盘？
+              </h2>
+              <p className="section-desc">
+                点击切换两种传输路径，直观查看每一个数据包如何在设备间流动。
+              </p>
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${archMode === 'lan' ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => setArchMode('lan')}
+              >
+                同局域网直连（默认）
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${archMode === 'relay' ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => setArchMode('relay')}
+              >
+                跨网纯内存加密转发
+              </button>
+            </div>
+          </div>
+
+          <div className="panel" data-reveal="" style={{ background: 'var(--surface-console)', display: 'grid', gap: 18 }}>
+            <div className="arch-flow-grid">
+              <div className="arch-node">
+                <span className="badge badge-accent" style={{ justifySelf: 'start' }}>发送端设备</span>
+                <strong style={{ fontSize: 16 }}>流匣安卓端 / 网页工作台</strong>
+                <span style={{ fontSize: 13, color: 'var(--ink-secondary)' }}>
+                  本地分片读取并实时计算完整性校验码，不产生双份缓存副本。
+                </span>
+              </div>
+
+              <div className="arch-node" style={{ borderColor: archMode === 'lan' ? 'var(--brand-celadon)' : 'var(--border-strong)' }}>
+                <span className={`badge ${archMode === 'lan' ? 'badge-success' : ''}`} style={{ justifySelf: 'start' }}>
+                  {archMode === 'lan' ? '内网直通通道' : '端到端密文内存流'}
+                </span>
+                <strong style={{ fontSize: 15.5 }}>
+                  {archMode === 'lan' ? '路由器局域网直接互通' : '服务端有界内存实时中转'}
+                </strong>
+                <div className="arch-pipe" aria-hidden="true">
+                  <span className="arch-pipe-pulse" />
+                </div>
+                <span style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+                  {archMode === 'lan'
+                    ? '仅交换握手信令，文件本体 0 字节经过云服务器，跑满内网真实速率。'
+                    : '由收发双方先完成端到端密钥协商，服务器只透传密文、不落盘、断开即清零。'}
+                </span>
+              </div>
+
+              <div className="arch-node">
+                <span className="badge badge-success" style={{ justifySelf: 'start' }}>接收端设备</span>
+                <strong style={{ fontSize: 16 }}>确认保存并校验落盘</strong>
+                <span style={{ fontSize: 13, color: 'var(--ink-secondary)' }}>
+                  先弹窗核对文件清单与目录，收齐后比对指纹，残缺文件自动拦截清除。
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Band 5 — Sticky Editorial Split: 3-Step Transfer & Guarantees */}
+      <section id="workflow" className="band band-tinted" aria-labelledby="section-workflow-title">
         <div className="container">
           <div className="section-header centered" data-reveal="">
             <h2 id="section-workflow-title" className="section-title">
@@ -236,72 +324,66 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload }: HomeP
             </div>
 
             <div className="editorial-story-stack">
-              <article className="story-card" data-reveal="">
-                <div className="story-card-head">
-                  <div>
-                    <span className="badge badge-success">防误存防覆盖</span>
-                    <h3 style={{ fontSize: 18, marginBlockStart: 8 }}>接收前必弹确认保存</h3>
-                  </div>
-                  <span className="icon-tile">
-                    <IconFolder size={18} />
-                  </span>
-                </div>
-                <p style={{ margin: 0, fontSize: 14, color: 'var(--ink-secondary)', lineHeight: 1.72 }}>
-                  不管是电脑接收手机照片，还是手机接收电脑文档，正式传输前都会清晰展示文件清单与总大小，由你指定保存文件夹并点击确认保存后才写入磁盘。
-                </p>
-              </article>
-
-              <article className="story-card" data-reveal="">
-                <div className="story-card-head">
-                  <div>
-                    <span className="badge">纯内存转发</span>
-                    <h3 style={{ fontSize: 18, marginBlockStart: 8 }}>服务器只传输，绝不保存文件</h3>
-                  </div>
-                  <span className="icon-tile">
-                    <IconShield size={18} />
-                  </span>
-                </div>
-                <p style={{ margin: 0, fontSize: 14, color: 'var(--ink-secondary)', lineHeight: 1.72 }}>
-                  同一局域网走端到端加密点对点直连；跨网中继时服务器仅以有界内存缓冲区实时流式转发加密分块，不建文件存储表、不写临时文件，断开即清零。
-                </p>
-              </article>
-
-              <article className="story-card" data-reveal="">
-                <div className="story-card-head">
-                  <div>
-                    <span className="badge">轻盈不膨胀</span>
-                    <h3 style={{ fontSize: 18, marginBlockStart: 8 }}>删除与自动回收开关</h3>
-                  </div>
-                  <span className="icon-tile">
-                    <IconSparkClean size={18} />
-                  </span>
-                </div>
-                <p style={{ margin: 0, fontSize: 14, color: 'var(--ink-secondary)', lineHeight: 1.72 }}>
-                  电脑与手机均内置删除开关和缓存自动释放选项。单次传完自动回收临时内存，也可一键清除历史记录或卸载按需文字识别语言包，长期使用依然轻快。
-                </p>
-              </article>
-
-              <article className="story-card" data-reveal="">
-                <div className="story-card-head">
-                  <div>
-                    <span className="badge">一键分享下载</span>
-                    <h3 style={{ fontSize: 18, marginBlockStart: 8 }}>复制链接给好友，微信内自动引导</h3>
-                  </div>
-                  <span className="icon-tile">
-                    <IconDesktop size={18} />
-                  </span>
-                </div>
-                <p style={{ margin: 0, fontSize: 14, color: 'var(--ink-secondary)', lineHeight: 1.72 }}>
-                  流匣安卓端内置应用分享卡片，可一键复制官方下载链接发给同事或朋友；若对方在微信或 QQ 内直接点开，网页会自动浮层引导前往系统浏览器高速下载。
-                </p>
-              </article>
+              {[
+                {
+                  badge: '防误存防覆盖',
+                  badgeCls: 'badge-success',
+                  title: '接收前必弹确认保存',
+                  icon: IconFolder,
+                  desc: '不管是电脑接收手机照片，还是手机接收电脑文档，正式传输前都会清晰展示文件清单与总大小，由你指定保存文件夹并点击确认保存后才写入磁盘。'
+                },
+                {
+                  badge: '纯内存转发',
+                  badgeCls: '',
+                  title: '服务器只传输，绝不保存文件',
+                  icon: IconShield,
+                  desc: '同一局域网走端到端加密点对点直连；跨网中继时服务器仅以有界内存缓冲区实时流式转发加密分块，不建文件存储表、不写临时文件，断开即清零。'
+                },
+                {
+                  badge: '轻盈不膨胀',
+                  badgeCls: '',
+                  title: '删除与自动回收开关',
+                  icon: IconSparkClean,
+                  desc: '电脑与手机均内置删除开关和缓存自动释放选项。单次传完自动回收临时内存，也可一键清除历史记录或卸载按需文字识别语言包，长期使用依然轻快。'
+                },
+                {
+                  badge: '一键分享下载',
+                  badgeCls: '',
+                  title: '复制链接给好友，内置浏览器自动引导',
+                  icon: IconDesktop,
+                  desc: '流匣安卓端内置应用分享卡片，可一键复制官方下载链接发给同事或朋友；若对方在聊天软件内置窗口直接点开，网页会自动浮层引导前往系统浏览器高速下载。'
+                }
+              ].map((card) => {
+                const CardIcon = card.icon;
+                return (
+                  <article
+                    key={card.title}
+                    className="craft-spotlight-card"
+                    data-reveal=""
+                    onPointerMove={updateSpotlight}
+                  >
+                    <div className="story-card-head">
+                      <div>
+                        <span className={`badge ${card.badgeCls}`}>{card.badge}</span>
+                        <h3 style={{ fontSize: 18, marginBlockStart: 8 }}>{card.title}</h3>
+                      </div>
+                      <span className="icon-tile">
+                        <CardIcon size={18} />
+                      </span>
+                    </div>
+                    <p style={{ margin: 0, fontSize: 14, color: 'var(--ink-secondary)', lineHeight: 1.72 }}>
+                      {card.desc}
+                    </p>
+                  </article>
+                );
+              })}
             </div>
           </div>
         </div>
       </section>
 
-      {/* Band 5 — Seamless 1px Architectural Hairline Capability Matrix */}
-      <section className="band band-tinted" aria-labelledby="section-tiles-title">
+      {/* Band 6 — Seamless 1px Architectural Hairline Capability Matrix */}
+      <section className="band" aria-labelledby="section-tiles-title">
         <div className="container">
           <div className="section-header centered" data-reveal="">
             <h2 id="section-tiles-title" className="section-title">
@@ -330,8 +412,8 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload }: HomeP
         </div>
       </section>
 
-      {/* Band 6 — Focused Closing Manifesto */}
-      <section className="band" aria-labelledby="section-manifesto-title">
+      {/* Band 7 — Focused Closing Manifesto */}
+      <section className="band band-tinted" aria-labelledby="section-manifesto-title">
         <div className="container">
           <div className="manifesto-wrap" data-reveal="">
             <h2 id="section-manifesto-title" className="section-title">
@@ -369,6 +451,7 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload }: HomeP
         </button>
       </div>
       <WatermarkStudioModal open={watermarkOpen} connected={false} onClose={() => setWatermarkOpen(false)} />
+      <ImageCompressModal open={compressOpen} connected={false} onClose={() => setCompressOpen(false)} />
       <VaultDrawer open={vaultOpen} onClose={() => setVaultOpen(false)} />
     </main>
   );

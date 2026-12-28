@@ -68,9 +68,9 @@ func NewHandler(deps Deps) http.Handler {
 		})
 	})
 
-	pingLimiter := newSimpleIPRateLimiter(60, time.Minute)
+	pingLimiter := newSimpleIPRateLimiter(120, time.Minute)
 
-	// Lightweight visitor usage beacon (web/mobile)
+	// Rich privacy-respecting visitor usage & dwell beacon (web/mobile)
 	mux.HandleFunc("POST /api/v1/public/ping", func(w http.ResponseWriter, r *http.Request) {
 		ip := extractClientIP(r, deps.Config.TrustProxy)
 		if !pingLimiter.allow(ip) {
@@ -78,13 +78,53 @@ func NewHandler(deps Deps) http.Handler {
 			return
 		}
 		var body struct {
-			Path       string `json:"path"`
-			ClientType string `json:"clientType"`
-			AppVersion string `json:"appVersion"`
+			Path         string `json:"path"`
+			EventType    string `json:"eventType"`
+			ClientType   string `json:"clientType"`
+			AppVersion   string `json:"appVersion"`
+			VisitorID    string `json:"visitorId"`
+			ActionDetail string `json:"actionDetail"`
+			Referrer     string `json:"referrer"`
+			ScreenRes    string `json:"screenRes"`
+			Language     string `json:"language"`
+			Timezone     string `json:"timezone"`
+			NetworkType  string `json:"networkType"`
+			HardwareSpec string `json:"hardwareSpec"`
+			DeviceModel  string `json:"deviceModel"`
+			DwellSec     int64  `json:"dwellSec"`
 		}
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024)).Decode(&body)
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 8*1024)).Decode(&body)
+		evType := strings.TrimSpace(body.EventType)
+		switch evType {
+		case "web_visit", "tool_use", "transfer_enter", "download_click", "page_dwell":
+		default:
+			evType = "web_visit"
+		}
+		ref := strings.TrimSpace(body.Referrer)
+		if ref == "" {
+			ref = strings.TrimSpace(r.Referer())
+		}
 		if deps.Analytics != nil {
-			deps.Analytics.RecordEvent(ip, r.UserAgent(), "web_visit", body.ClientType, body.AppVersion, body.Path, "")
+			deps.Analytics.RecordEventWithMeta(
+				ip,
+				r.UserAgent(),
+				evType,
+				body.ClientType,
+				body.AppVersion,
+				body.Path,
+				body.VisitorID,
+				analytics.VisitMeta{
+					DeviceModel:  body.DeviceModel,
+					ScreenRes:    body.ScreenRes,
+					Referrer:     ref,
+					Language:     body.Language,
+					Timezone:     body.Timezone,
+					NetworkType:  body.NetworkType,
+					HardwareSpec: body.HardwareSpec,
+					DwellSec:     body.DwellSec,
+					ActionDetail: body.ActionDetail,
+				},
+			)
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -192,7 +232,27 @@ func NewHandler(deps Deps) http.Handler {
 			q := r.URL.Query()
 			curVer, _ := strconv.Atoi(q.Get("versionCode"))
 			sdk, _ := strconv.Atoi(q.Get("sdk"))
-			recordUsage(r, "app_launch", "android", strconv.Itoa(curVer), q.Get("deviceHash"))
+			if deps.Analytics != nil {
+				osStr := "安卓系统"
+				if sdk > 0 {
+					osStr = fmt.Sprintf("安卓系统（接口 %d）", sdk)
+				}
+				deps.Analytics.RecordEventWithMeta(
+					extractClientIP(r, deps.Config.TrustProxy),
+					r.UserAgent(),
+					"app_launch",
+					"android",
+					strconv.Itoa(curVer),
+					r.URL.Path,
+					q.Get("deviceHash"),
+					analytics.VisitMeta{
+						OSName:       osStr,
+						BrowserName:  "流匣安卓端",
+						DeviceModel:  strings.TrimSpace(q.Get("model")),
+						ActionDetail: "安卓端启动更新检测",
+					},
+				)
+			}
 			matched, err := deps.Releases.CheckUpdate(r.Context(), release.CheckQuery{
 				CurrentVersionCode: curVer,
 				DeviceHash:         q.Get("deviceHash"),

@@ -1,6 +1,15 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import type { EChartsOption } from 'echarts';
 import { api, type DashboardData } from '../../api/client';
 import { formatBytes } from '../../protocol/filename';
+import { EChartCanvas } from '../../components/EChartCanvas';
+
+interface TelemetrySample {
+  timeLabel: string;
+  heapMB: number;
+  goroutines: number;
+  relayMBps: number;
+}
 
 function formatUptime(sec: number): string {
   if (!sec || sec < 60) return `${sec || 0} 秒`;
@@ -14,6 +23,7 @@ function formatUptime(sec: number): string {
 
 export function DashboardPanel() {
   const [data, setData] = useState<DashboardData | null>(null);
+  const [samples, setSamples] = useState<TelemetrySample[]>([]);
   const [relayEnabled, setRelayEnabled] = useState(true);
   const [maxSessions, setMaxSessions] = useState(64);
   const [maxRateMB, setMaxRateMB] = useState(8);
@@ -32,6 +42,21 @@ export function DashboardPanel() {
       .then((d) => {
         setData(d);
         setError('');
+        const now = new Date();
+        const pad = (n: number) => String(n).padStart(2, '0');
+        const label = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+        setSamples((prev) => {
+          const next = [
+            ...prev,
+            {
+              timeLabel: label,
+              heapMB: Math.round(((d.system?.heapAllocBytes ?? 0) / (1024 * 1024)) * 10) / 10,
+              goroutines: d.system?.goroutines ?? 0,
+              relayMBps: Math.round(((d.relay.currentBytesPerSec ?? 0) / (1024 * 1024)) * 100) / 100
+            }
+          ];
+          return next.slice(-24);
+        });
         if (syncForm || !formInitializedRef.current) {
           formInitializedRef.current = true;
           setRelayEnabled(d.relay.relayEnabled !== false);
@@ -76,8 +101,8 @@ export function DashboardPanel() {
       });
       setSavedTip(
         relayEnabled
-          ? '流控配置已热更新并立即生效'
-          : '已全服关闭跨网中继总闸：服务端现已 100% 拒绝中继并断开现有中继管道，0 流量消耗'
+          ? '流控策略已热更新并立即生效'
+          : '已全服关闭跨网中继总闸：服务端现已彻底拒绝中继并断开现有中继管道，零流量消耗'
       );
       load(true);
     } catch (err) {
@@ -108,10 +133,123 @@ export function DashboardPanel() {
   const resBytes = sys?.diskResourcesBytes ?? 0;
   const dbBytes = sys?.diskDbBytes ?? 0;
   const actualTotalDisk = relBytes + resBytes + dbBytes;
-  const diskDenom = Math.max(1, actualTotalDisk);
   const openDiag = data?.diagnostics?.openCount ?? data?.crashCount ?? 0;
   const relaySessions = data?.relay.sessions || [];
   const serverRelayEnabled = data?.relay.relayEnabled !== false;
+
+  const runtimeWaveOption = useMemo<EChartsOption>(() => {
+    return {
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: '#111215',
+        borderColor: '#27272a',
+        textStyle: { color: '#fafafa', fontSize: 12 }
+      },
+      legend: {
+        top: 0,
+        right: 6,
+        itemWidth: 12,
+        itemHeight: 8,
+        textStyle: { color: '#52525b', fontSize: 12 }
+      },
+      grid: { top: 34, left: 44, right: 44, bottom: 26 },
+      xAxis: {
+        type: 'category',
+        data: samples.map((s) => s.timeLabel),
+        axisLine: { lineStyle: { color: '#e4e4e7' } },
+        axisTick: { show: false },
+        axisLabel: { color: '#71717a', fontSize: 10.5 }
+      },
+      yAxis: [
+        {
+          type: 'value',
+          name: '内存（兆）',
+          nameTextStyle: { color: '#71717a', fontSize: 11 },
+          splitLine: { lineStyle: { color: '#f1f1f3', type: 'dashed' } },
+          axisLabel: { color: '#71717a', fontSize: 10.5 }
+        },
+        {
+          type: 'value',
+          name: '协程数',
+          minInterval: 1,
+          nameTextStyle: { color: '#71717a', fontSize: 11 },
+          splitLine: { show: false },
+          axisLabel: { color: '#71717a', fontSize: 10.5 }
+        }
+      ],
+      series: [
+        {
+          name: '堆内存占用',
+          type: 'line',
+          smooth: 0.35,
+          symbolSize: 5,
+          lineStyle: { width: 2.4, color: '#0f766e' },
+          itemStyle: { color: '#0f766e' },
+          areaStyle: {
+            color: {
+              type: 'linear',
+              x: 0,
+              y: 0,
+              x2: 0,
+              y2: 1,
+              colorStops: [
+                { offset: 0, color: 'rgba(15, 118, 110, 0.22)' },
+                { offset: 1, color: 'rgba(15, 118, 110, 0.01)' }
+              ]
+            }
+          },
+          data: samples.map((s) => s.heapMB)
+        },
+        {
+          name: '活跃协程',
+          type: 'line',
+          yAxisIndex: 1,
+          smooth: 0.35,
+          symbolSize: 4,
+          lineStyle: { width: 2, color: '#c2410c', type: 'dashed' },
+          itemStyle: { color: '#c2410c' },
+          data: samples.map((s) => s.goroutines)
+        }
+      ]
+    };
+  }, [samples]);
+
+  const diskDonutOption = useMemo<EChartsOption>(() => {
+    const relMB = Math.round((relBytes / (1024 * 1024)) * 100) / 100;
+    const resMB = Math.round((resBytes / (1024 * 1024)) * 100) / 100;
+    const dbMB = Math.max(0.01, Math.round((dbBytes / (1024 * 1024)) * 100) / 100);
+    return {
+      tooltip: {
+        trigger: 'item',
+        backgroundColor: '#111215',
+        borderColor: '#27272a',
+        textStyle: { color: '#fafafa', fontSize: 12 },
+        formatter: '{b}：<strong>{c} 兆字节</strong>（{d}%）'
+      },
+      legend: {
+        bottom: 0,
+        itemWidth: 10,
+        itemHeight: 10,
+        textStyle: { color: '#52525b', fontSize: 12 }
+      },
+      color: ['#111215', '#0f766e', '#c2410c'],
+      series: [
+        {
+          name: '服务器存储构成',
+          type: 'pie',
+          radius: ['52%', '76%'],
+          center: ['50%', '43%'],
+          itemStyle: { borderRadius: 6, borderColor: '#ffffff', borderWidth: 2 },
+          label: { show: false },
+          data: [
+            { name: '安装包仓储', value: relMB },
+            { name: '按需资源包', value: resMB },
+            { name: '系统元数据库', value: dbMB }
+          ]
+        }
+      ]
+    };
+  }, [relBytes, resBytes, dbBytes]);
 
   return (
     <div style={{ display: 'grid', gap: 22 }}>
@@ -119,7 +257,7 @@ export function DashboardPanel() {
         <div>
           <h1 style={{ fontSize: 22 }}>运行概览与实时监控</h1>
           <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-            每 5 秒自动同步信令在线设备、用户规模、内存与存储构成及零落盘转发速率
+            每 5 秒自动采集在线设备、访客规模、服务内存波形、存储构成与零落盘转发速率
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -129,28 +267,28 @@ export function DashboardPanel() {
           </div>
           <div className="badge" style={{ padding: '5px 11px', background: '#ffffff' }}>
             <span className="status-dot status-dot-live" />
-            <span className="tabular">用户文件落盘：{data?.relay.storedUserBytes ?? 0} B</span>
+            <span className="tabular">用户文件落盘：{data?.relay.storedUserBytes ?? 0} 字节</span>
           </div>
         </div>
       </div>
 
-      {/* Balanced 4x2 Architectural Hairline Metric Strip */}
+      {/* Balanced 4x2 Architectural Hairline Metric Strip (Pure Chinese) */}
       <div className="metric-strip" role="region" aria-label="核心运行指标">
         <div className="metric-cell">
           <div className="metric-cell-head">
-            <span>累计独立用户（UV）</span>
+            <span>累计独立访客</span>
           </div>
           <div className="metric-cell-value">{data?.analytics?.totalUniqueUsers ?? 0}</div>
-          <div className="metric-cell-sub">近 7 日活跃 {data?.analytics?.weekUniqueUsers ?? 0}</div>
+          <div className="metric-cell-sub">近七日活跃 {data?.analytics?.weekUniqueUsers ?? 0} 人</div>
         </div>
 
         <div className="metric-cell">
           <div className="metric-cell-head">
-            <span>今日活跃用户（DAU）</span>
-            <span className="status-dot status-dot-live" />
+            <span>今日活跃访客</span>
+            <span className="status-dot status-dot-live status-dot-pulse" />
           </div>
           <div className="metric-cell-value">{data?.analytics?.todayUniqueUsers ?? 0}</div>
-          <div className="metric-cell-sub">今日事件 {data?.analytics?.todayEvents ?? 0} 次</div>
+          <div className="metric-cell-sub">今日操作 {data?.analytics?.todayEvents ?? 0} 次</div>
         </div>
 
         <div className="metric-cell">
@@ -168,7 +306,7 @@ export function DashboardPanel() {
             <span>安装包累计下载</span>
           </div>
           <div className="metric-cell-value">{data?.totalDownloads ?? 0}</div>
-          <div className="metric-cell-sub">覆盖 {data?.analytics?.provinceCount ?? 0} 个省份/地区</div>
+          <div className="metric-cell-sub">覆盖 {data?.analytics?.provinceCount ?? 0} 个省份与地区</div>
         </div>
 
         <div className="metric-cell">
@@ -185,21 +323,21 @@ export function DashboardPanel() {
           <div className="metric-cell-head">
             <span>实时转发速率</span>
           </div>
-          <div className="metric-cell-value">{formatBytes(data?.relay.currentBytesPerSec ?? 0)}/s</div>
+          <div className="metric-cell-value">{formatBytes(data?.relay.currentBytesPerSec ?? 0)}/秒</div>
           <div className="metric-cell-sub">
-            全局上限 {formatBytes(data?.relay.globalMaxBytesPerSec ?? 16 * 1024 * 1024)}/s
+            全局上限 {formatBytes(data?.relay.globalMaxBytesPerSec ?? 16 * 1024 * 1024)}/秒
           </div>
         </div>
 
         <div className="metric-cell">
           <div className="metric-cell-head">
-            <span>待处理诊断问题</span>
+            <span>待处理诊断工单</span>
             {openDiag > 0 && <span className="status-dot" style={{ color: 'var(--danger)' }} />}
           </div>
           <div className="metric-cell-value" style={{ color: openDiag > 0 ? 'var(--danger)' : undefined }}>
             {openDiag}
           </div>
-          <div className="metric-cell-sub">聚类问题组 {data?.diagnostics?.uniqueGroups ?? 0}</div>
+          <div className="metric-cell-sub">聚合问题组 {data?.diagnostics?.uniqueGroups ?? 0}</div>
         </div>
 
         <div className="metric-cell">
@@ -207,63 +345,40 @@ export function DashboardPanel() {
             <span>生效中全局公告</span>
           </div>
           <div className="metric-cell-value">{data?.activeAnnouncements ?? 0}</div>
-          <div className="metric-cell-sub">同步推送至官网与安卓端</div>
+          <div className="metric-cell-sub">实时推送至官网与安卓端</div>
         </div>
       </div>
 
-      {/* System Runtime & Monochrome Disk Composition */}
-      <section className="panel" style={{ display: 'grid', gap: 16 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-          <h2 style={{ fontSize: 15.5 }}>服务端运行时与磁盘构成</h2>
-          <span className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
-            {sys?.goVersion || 'Go Runtime'} · 连续运行 {formatUptime(sys?.uptimeSec ?? 0)}
-          </span>
-        </div>
-
-        <div className="metric-strip" style={{ boxShadow: 'none' }}>
-          <div className="metric-cell" style={{ padding: '14px 16px' }}>
-            <div className="metric-cell-head"><span>活跃协程</span></div>
-            <div className="mono" style={{ fontSize: 19, fontWeight: 600 }}>{sys?.goroutines ?? 0}</div>
-          </div>
-          <div className="metric-cell" style={{ padding: '14px 16px' }}>
-            <div className="metric-cell-head"><span>堆内存占用</span></div>
-            <div className="mono" style={{ fontSize: 19, fontWeight: 600 }}>{formatBytes(sys?.heapAllocBytes ?? 0)}</div>
-          </div>
-          <div className="metric-cell" style={{ padding: '14px 16px' }}>
-            <div className="metric-cell-head"><span>APK 安装包仓储</span></div>
-            <div className="mono" style={{ fontSize: 19, fontWeight: 600 }}>{formatBytes(relBytes)}</div>
-          </div>
-          <div className="metric-cell" style={{ padding: '14px 16px' }}>
-            <div className="metric-cell-head"><span>资源包与数据库</span></div>
-            <div className="mono" style={{ fontSize: 19, fontWeight: 600 }}>{formatBytes(resBytes + dbBytes)}</div>
-          </div>
-        </div>
-
-        <div style={{ display: 'grid', gap: 8 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, fontSize: 12, color: 'var(--ink-tertiary)' }}>
-            <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ inlineSize: 8, blockSize: 8, borderRadius: 2, background: '#18181b' }} />
-                <span>APK 仓储 {formatBytes(relBytes)}</span>
-              </span>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ inlineSize: 8, blockSize: 8, borderRadius: 2, background: '#71717a' }} />
-                <span>资源包 {formatBytes(resBytes)}</span>
-              </span>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ inlineSize: 8, blockSize: 8, borderRadius: 2, background: '#d4d4d8' }} />
-                <span>元数据库 {formatBytes(dbBytes)}</span>
-              </span>
+      {/* Live ECharts Runtime Waveform + Disk Composition Ring */}
+      <div className="viz-grid-map">
+        <section className="panel" style={{ display: 'grid', gap: 12 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <div>
+              <h2 style={{ fontSize: 15.5 }}>服务端实时负载波形</h2>
+              <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
+                连续运行 {formatUptime(sys?.uptimeSec ?? 0)} · 实时监测堆内存与并发协程数
+              </p>
             </div>
-            <span className="mono">总计 {formatBytes(actualTotalDisk)}（用户文件 0 B）</span>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <span className="badge">堆内存 {formatBytes(sys?.heapAllocBytes ?? 0)}</span>
+              <span className="badge">活跃协程 {sys?.goroutines ?? 0}</span>
+            </div>
           </div>
-          <div style={{ display: 'flex', blockSize: 6, borderRadius: 999, overflow: 'hidden', background: 'var(--surface-subtle)' }}>
-            <div style={{ width: `${(relBytes / diskDenom) * 100}%`, background: '#18181b' }} />
-            <div style={{ width: `${(resBytes / diskDenom) * 100}%`, background: '#71717a' }} />
-            <div style={{ width: `${(dbBytes / diskDenom) * 100}%`, background: '#d4d4d8' }} />
+          <EChartCanvas option={runtimeWaveOption} height={240} ariaLabel="服务端实时内存与协程监控波形图" />
+        </section>
+
+        <section className="panel" style={{ display: 'grid', gap: 12 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <div>
+              <h2 style={{ fontSize: 15.5 }}>服务器磁盘占用构成</h2>
+              <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
+                总计 {formatBytes(actualTotalDisk)} · 用户传输文件永久保持 0 字节
+              </p>
+            </div>
           </div>
-        </div>
-      </section>
+          <EChartCanvas option={diskDonutOption} height={240} ariaLabel="服务器磁盘构成环形图" />
+        </section>
+      </div>
 
       {/* Active Server Relay Pipes with 1-click Disconnect */}
       <section className="panel" style={{ display: 'grid', gap: 14 }}>
@@ -271,10 +386,10 @@ export function DashboardPanel() {
           <div>
             <h2 style={{ fontSize: 15.5 }}>当前活跃跨网中继会话（{relaySessions.length}）</h2>
             <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
-              仅当双端手动开启「临时跨网转发」时才会出现；同 Wi-Fi 局域网直连不会占用此处任何带宽
+              仅当双端手动开启「临时跨网转发」时才会出现；同局域网点对点直连不占用此处任何带宽
             </p>
           </div>
-          <span className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+          <span className="tabular" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
             本进程累计中继：{formatBytes(data?.relay.totalForwardedBytes ?? 0)}
           </span>
         </div>
@@ -284,7 +399,7 @@ export function DashboardPanel() {
               <tr>
                 <th>会话标识</th>
                 <th>已持续时长</th>
-                <th>已转发字节</th>
+                <th>已转发体积</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -293,7 +408,7 @@ export function DashboardPanel() {
                 <tr key={sess.sessionId}>
                   <th className="mono" style={{ fontSize: 12 }}>{sess.sessionId}</th>
                   <td data-label="已持续时长">{formatUptime(sess.durationSec)}</td>
-                  <td data-label="已转发字节" className="mono">{formatBytes(sess.forwardedBytes)}</td>
+                  <td data-label="已转发体积" className="tabular">{formatBytes(sess.forwardedBytes)}</td>
                   <td data-label="操作">
                     <button
                       type="button"
@@ -309,7 +424,7 @@ export function DashboardPanel() {
               {relaySessions.length === 0 && (
                 <tr>
                   <td colSpan={4} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 20 }}>
-                    当前无活跃服务器中继会话（服务器流量消耗 0 B/s）
+                    当前无活跃服务器中继会话（服务器转发流量消耗为 0）
                   </td>
                 </tr>
               )}
@@ -322,7 +437,7 @@ export function DashboardPanel() {
       <section className="panel" style={{ display: 'grid', gap: 14 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
           <h2 style={{ fontSize: 15.5 }}>当前在线信令设备（{data?.livePeers?.length ?? 0}）</h2>
-          <span className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+          <span className="tabular" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
             同网房间 {data?.signaling.activeLanRooms ?? 0} · 已配对 {data?.signaling.pairedSessions ?? 0}
           </span>
         </div>
@@ -332,7 +447,7 @@ export function DashboardPanel() {
               <tr>
                 <th>设备名称</th>
                 <th>终端类型</th>
-                <th>局域网分组</th>
+                <th>同网分组编号</th>
                 <th>在线时长</th>
                 <th>连接状态</th>
               </tr>
@@ -342,10 +457,10 @@ export function DashboardPanel() {
                 <tr key={peer.peerId}>
                   <th>{peer.name}</th>
                   <td data-label="终端类型">
-                    {peer.deviceType === 'android' ? '安卓 App' : peer.deviceType === 'mobile' ? '手机网页' : '电脑网页'}
+                    {peer.deviceType === 'android' ? '安卓客户端' : peer.deviceType === 'mobile' ? '手机网页端' : '电脑网页端'}
                   </td>
-                  <td data-label="局域网分组" className="mono" style={{ fontSize: 12.5 }}>
-                    LAN-{peer.lanRoomTag}
+                  <td data-label="同网分组编号" className="mono" style={{ fontSize: 12.5 }}>
+                    分组-{peer.lanRoomTag}
                   </td>
                   <td data-label="在线时长">{formatUptime(peer.connectedSec)}</td>
                   <td data-label="连接状态">
@@ -383,7 +498,7 @@ export function DashboardPanel() {
               <span style={{ fontWeight: 600 }}>允许跨网加密中继（服务端总闸）</span>
               <span style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
                 {relayEnabled
-                  ? '已开启：仅当客户端明确授权临时跨网时才转发密文流，零落盘'
+                  ? '已开启：仅当客户端明确授权临时跨网时才转发密文流，绝不落盘'
                   : '已关闭：全局硬阻断一切中继请求，彻底保护云服务器流量包'}
               </span>
             </label>
@@ -417,7 +532,7 @@ export function DashboardPanel() {
               />
             </div>
             <div className="field">
-              <label htmlFor="cfg-max-rate">单会话速率上限（MB/s，最大 256）</label>
+              <label htmlFor="cfg-max-rate">单会话速率上限（兆/秒，最大 256）</label>
               <input
                 id="cfg-max-rate"
                 type="number"
@@ -429,7 +544,7 @@ export function DashboardPanel() {
               />
             </div>
             <div className="field">
-              <label htmlFor="cfg-global-rate">全局总带宽上限（MB/s，最大 512）</label>
+              <label htmlFor="cfg-global-rate">全局总带宽上限（兆/秒，最大 512）</label>
               <input
                 id="cfg-global-rate"
                 type="number"

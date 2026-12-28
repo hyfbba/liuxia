@@ -165,4 +165,19 @@ describe('website visual copy compliance and mandatory UX safeguards', () => {
     expect(layoutCss).toMatch(/\.btn\.header-desktop-cta[\s\S]*display:\s*none/);
     expect(tokensCss).not.toContain('animation-duration: 0.01ms');
   });
+
+  it('keeps admin dashboard and analytics free of raw English UV/DAU/WAU/Go Runtime micro-labels', () => {
+    const analyticsSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/pages/admin/AnalyticsPanel.tsx'),
+      'utf8'
+    );
+    const dashboardSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/pages/admin/DashboardPanel.tsx'),
+      'utf8'
+    );
+    for (const bad of ['（UV）', '（DAU）', '（WAU）', 'Go Runtime', 'LAN-{peer']) {
+      expect(analyticsSrc).not.toContain(bad);
+      expect(dashboardSrc).not.toContain(bad);
+    }
+  });
 });

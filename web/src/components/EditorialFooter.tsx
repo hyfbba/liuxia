@@ -96,12 +96,12 @@ export function EditorialFooter({ onNavigate, onTriggerDownload }: EditorialFoot
             <ul className="footer-link-list">
               <li>
                 <button type="button" onClick={() => onTriggerDownload('/dl/latest?abi=arm64-v8a')}>
-                  下载主流 64 位版（arm64-v8a）
+                  下载主流 64 位版（推荐）
                 </button>
               </li>
               <li>
                 <button type="button" onClick={() => onTriggerDownload('/dl/latest?abi=armeabi-v7a')}>
-                  下载老机型兼容版（armeabi-v7a）
+                  下载老机型 32 位兼容版
                 </button>
               </li>
               <li>
@@ -112,7 +112,7 @@ export function EditorialFooter({ onNavigate, onTriggerDownload }: EditorialFoot
                     onNavigate('/transfer', undefined, '?tool=vault');
                   }}
                 >
-                  网页离线解密（.lxvault）
+                  网页离线加密箱
                 </a>
               </li>
             </ul>

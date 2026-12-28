@@ -145,7 +145,7 @@ export function CrashesPanel() {
       const configJson = isGlassOrRender
         ? JSON.stringify({ lowPowerGlass: true })
         : JSON.stringify({ disableHevcHardware: true, maxVideoHeight: 1080 });
-      const desc = isGlassOrRender ? '低功耗液态玻璃模式' : '禁用 HEVC 硬编并限制 1080p';
+      const desc = isGlassOrRender ? '低功耗液态玻璃模式' : '关闭高压缩视频硬编并限制全高清画质';
       await api.adminCreateCloudConfig({
         ruleName: `自动降级_${c.deviceBrand || 'all'}_${c.deviceModel || 'all'}`.slice(0, 48),
         brandPattern: c.deviceBrand || '*',
@@ -235,7 +235,7 @@ export function CrashesPanel() {
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportJson}>
-            导出 JSON
+            导出日志数据
           </button>
           <button type="button" className="btn btn-outline btn-sm" disabled={busy} onClick={() => void handlePruneResolved()}>
             清理已解决
@@ -461,8 +461,8 @@ export function CrashesPanel() {
                       </td>
                       <td data-label="机型与版本">
                         {c.deviceBrand} {c.deviceModel}
-                        <div className="mono" style={{ fontSize: 11.5, color: 'var(--ink-tertiary)' }}>
-                          v{c.appVersion} · API {c.androidSdk}
+                        <div className="tabular" style={{ fontSize: 11.5, color: 'var(--ink-tertiary)' }}>
+                          版本 {c.appVersion} · 系统接口 {c.androidSdk}
                         </div>
                       </td>
                       <td data-label="定位代码" className="mono" style={{ fontSize: 12 }}>
@@ -501,9 +501,9 @@ export function CrashesPanel() {
                   <h2 style={{ fontSize: 17 }}>
                     工单 #{selectedCrash.id} · {selectedCrash.category}
                   </h2>
-                  <div className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)', marginBlockStart: 3 }}>
-                    指纹 #{selectedCrash.fingerprint} · {selectedCrash.deviceBrand} {selectedCrash.deviceModel} · API{' '}
-                    {selectedCrash.androidSdk} · v{selectedCrash.appVersion} · {formatLocalTime(selectedCrash.createdAt)}
+                  <div className="tabular" style={{ fontSize: 12, color: 'var(--ink-tertiary)', marginBlockStart: 3 }}>
+                    指纹 #{selectedCrash.fingerprint} · {selectedCrash.deviceBrand} {selectedCrash.deviceModel} · 系统接口{' '}
+                    {selectedCrash.androidSdk} · 版本 {selectedCrash.appVersion} · {formatLocalTime(selectedCrash.createdAt)}
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -550,7 +550,7 @@ export function CrashesPanel() {
 
               {selectedCrash.highlightedFrames && selectedCrash.highlightedFrames.length > 0 && (
                 <div style={{ display: 'grid', gap: 6 }}>
-                  <div style={{ fontSize: 13, fontWeight: 600 }}>关键调用栈（已高亮 com.liuxia.* 业务代码行）</div>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>关键调用栈（已高亮业务代码定位行）</div>
                   <div className="stack-terminal mono">
                     {selectedCrash.highlightedFrames.map((f, i) => (
                       <div key={i} className={f.isAppFrame ? 'stack-frame-app' : undefined}>
@@ -617,14 +617,14 @@ export function CrashesPanel() {
           <div>
             <h2 style={{ fontSize: 16 }}>在线原始日志智能解析器</h2>
             <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-              拖入 .txt/.log 日志文件或粘贴 Android / WebRTC / Media3 堆栈，实时返回中文根因定位与修复建议
+              拖入本地日志文件或粘贴客户端崩溃堆栈与传输轨迹，实时返回中文根因定位与修复建议
             </p>
           </div>
 
           <FileDropInput
             id="admin-raw-log-file"
-            label="拖入本地诊断日志文件（.txt / .log），或在下方直接粘贴"
-            hint="文件仅在当前解析请求中处理，超出 64 KB 会自动截取前段，不会落盘保存"
+            label="拖入本地诊断日志文件（纯文本日志），或在下方直接粘贴"
+            hint="文件仅在当前解析请求中处理，超出 64 千字节会自动截取前段，不会落盘保存"
             accept=".txt,.log,text/plain"
             file={rawLogFile}
             onChange={async (f) => {
@@ -645,7 +645,7 @@ export function CrashesPanel() {
           <textarea
             className="textarea mono"
             rows={8}
-            placeholder="在此粘贴崩溃堆栈、logcat 输出或流匣运行轨迹..."
+            placeholder="在此粘贴崩溃堆栈、系统日志输出或流匣运行轨迹..."
             value={rawLogInput}
             onChange={(e) => setRawLogInput(e.target.value)}
           />
