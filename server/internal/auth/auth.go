@@ -50,12 +50,37 @@ type failBucket struct {
 	resetAt time.Time
 }
 
+type ActiveSession struct {
+	ID         string `json:"id"`
+	Username   string `json:"username"`
+	IP         string `json:"ip"`
+	LastSeenAt string `json:"lastSeenAt"`
+	ExpiresAt  string `json:"expiresAt"`
+}
+
+type SessionSummary struct {
+	Username     string          `json:"username"`
+	TokenVersion int64           `json:"tokenVersion"`
+	LastLoginAt  string          `json:"lastLoginAt"`
+	ActiveCount  int             `json:"activeCount"`
+	Sessions     []ActiveSession `json:"sessions"`
+}
+
+type activeSessionEntry struct {
+	username  string
+	ip        string
+	tokenVer  int64
+	lastSeen  time.Time
+	expiresAt time.Time
+}
+
 type Manager struct {
 	db      *store.DB
 	secret  []byte
 	mu      sync.Mutex
 	failed  map[string]*failBucket
 	revoked map[string]time.Time
+	active  map[string]activeSessionEntry
 }
 
 func NewManager(db *store.DB, secret []byte) *Manager {
@@ -64,6 +89,7 @@ func NewManager(db *store.DB, secret []byte) *Manager {
 		secret:  append([]byte(nil), secret...),
 		failed:  make(map[string]*failBucket),
 		revoked: make(map[string]time.Time),
+		active:  make(map[string]activeSessionEntry),
 	}
 }
 
@@ -132,7 +158,12 @@ func (m *Manager) Login(ctx context.Context, username, password, clientIP string
 	_, _ = m.db.SQL().ExecContext(ctx, `UPDATE admin_users SET last_login_at = ? WHERE username = ?;`, now, username)
 	_ = m.RecordAudit(ctx, username, "admin.login", username, map[string]any{"status": "ok"}, clientIP)
 
-	return m.issueToken(username, tokenVer)
+	tok, err := m.issueToken(username, tokenVer)
+	if err != nil {
+		return "", err
+	}
+	m.trackActiveSession(tok, username, clientIP, tokenVer)
+	return tok, nil
 }
 
 func (m *Manager) UpdateCredentials(
@@ -211,7 +242,113 @@ func (m *Manager) UpdateCredentials(
 	if err != nil {
 		return "", "", err
 	}
+	m.clearUserActiveSessions(currentUsername)
+	m.clearUserActiveSessions(targetUser)
+	m.trackActiveSession(freshToken, targetUser, clientIP, nextVer)
 	return freshToken, targetUser, nil
+}
+
+func (m *Manager) SessionInfo(ctx context.Context, username string) (SessionSummary, error) {
+	var out SessionSummary
+	out.Username = username
+	out.Sessions = []ActiveSession{}
+	if err := m.db.SQL().QueryRowContext(
+		ctx,
+		`SELECT token_version, last_login_at FROM admin_users WHERE username = ?;`,
+		username,
+	).Scan(&out.TokenVersion, &out.LastLoginAt); err != nil {
+		return out, err
+	}
+
+	now := time.Now().UTC()
+	m.mu.Lock()
+	for id, entry := range m.active {
+		if now.After(entry.expiresAt) {
+			delete(m.active, id)
+			continue
+		}
+		if entry.username == username && entry.tokenVer == out.TokenVersion {
+			out.Sessions = append(out.Sessions, ActiveSession{
+				ID:         id,
+				Username:   entry.username,
+				IP:         entry.ip,
+				LastSeenAt: entry.lastSeen.Format(time.RFC3339),
+				ExpiresAt:  entry.expiresAt.Format(time.RFC3339),
+			})
+		}
+	}
+	m.mu.Unlock()
+	out.ActiveCount = len(out.Sessions)
+	return out, nil
+}
+
+func (m *Manager) RevokeOtherSessions(ctx context.Context, username, currentToken, clientIP string) (string, int64, error) {
+	var tokenVer int64
+	if err := m.db.SQL().QueryRowContext(
+		ctx,
+		`SELECT token_version FROM admin_users WHERE username = ?;`,
+		username,
+	).Scan(&tokenVer); err != nil {
+		return "", 0, err
+	}
+	nextVer := tokenVer + 1
+	if _, err := m.db.SQL().ExecContext(
+		ctx,
+		`UPDATE admin_users SET token_version = ? WHERE username = ?;`,
+		nextVer, username,
+	); err != nil {
+		return "", 0, err
+	}
+	if currentToken != "" {
+		m.RevokeSession(currentToken)
+	}
+	m.clearUserActiveSessions(username)
+	freshToken, err := m.issueToken(username, nextVer)
+	if err != nil {
+		return "", 0, err
+	}
+	m.trackActiveSession(freshToken, username, clientIP, nextVer)
+	_ = m.RecordAudit(ctx, username, "admin.sessions.revoke_others", username, map[string]any{"tokenVersion": nextVer}, clientIP)
+	return freshToken, nextVer, nil
+}
+
+func sessionHashID(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:6])
+}
+
+func (m *Manager) trackActiveSession(token, username, ip string, tokenVer int64) {
+	if token == "" {
+		return
+	}
+	id := sessionHashID(token)
+	now := time.Now().UTC()
+	m.mu.Lock()
+	if len(m.active) > 256 {
+		for k, v := range m.active {
+			if now.After(v.expiresAt) {
+				delete(m.active, k)
+			}
+		}
+	}
+	m.active[id] = activeSessionEntry{
+		username:  username,
+		ip:        ip,
+		tokenVer:  tokenVer,
+		lastSeen:  now,
+		expiresAt: now.Add(sessionTTL),
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) clearUserActiveSessions(username string) {
+	m.mu.Lock()
+	for id, entry := range m.active {
+		if entry.username == username {
+			delete(m.active, id)
+		}
+	}
+	m.mu.Unlock()
 }
 
 func (m *Manager) issueToken(username string, tokenVersion int64) (string, error) {
@@ -287,6 +424,7 @@ func (m *Manager) RevokeSession(token string) {
 		}
 	}
 	m.revoked[token] = now.Add(sessionTTL)
+	delete(m.active, sessionHashID(token))
 }
 
 func (m *Manager) RecordAudit(ctx context.Context, adminUser, action, target string, detail any, ip string) error {
@@ -317,6 +455,17 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"error":"未登录或会话已过期"}`))
 			return
+		}
+		// Refresh in-memory active session lastSeen for this valid token
+		var dbVer int64
+		if qErr := m.db.SQL().QueryRow(`SELECT token_version FROM admin_users WHERE username = ?;`, user).Scan(&dbVer); qErr == nil {
+			ip := r.RemoteAddr
+			if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+				ip = strings.TrimSpace(strings.Split(xff, ",")[0])
+			} else if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+				ip = xri
+			}
+			m.trackActiveSession(cookie.Value, user, ip, dbVer)
 		}
 		ctx := context.WithValue(r.Context(), adminUserKey, user)
 		next.ServeHTTP(w, r.WithContext(ctx))

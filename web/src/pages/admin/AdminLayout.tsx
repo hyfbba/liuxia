@@ -31,10 +31,12 @@ import { AnnouncementsPanel } from './AnnouncementsPanel';
 import { AccountSecurityPanel } from './AccountSecurityPanel';
 import { HealthCheckupPanel } from './HealthCheckupPanel';
 import {
-  ACCENT_PRESETS,
+  ADMIN_THEME_PRESETS,
   AdminAppearanceDrawer,
   AdminCommandPalette,
+  AdminThemeProvider,
   type AdminPreferences,
+  type AdminThemePresetKey,
   type CommandEntry
 } from './AdminWidgets';
 
@@ -64,45 +66,45 @@ const TAB_ITEMS: TabMeta[] = [
     id: 'dashboard',
     label: '工作台概览',
     shortLabel: '工作台',
-    desc: '运营总览、双周期趋势、快捷入口与近 30 分钟实时负载',
+    desc: '运营总览、实时事件流、双周期趋势与近 30 分钟服务端负载',
     group: '观测与分析',
-    keywords: '首页 概览 工作台 监控 趋势 中继',
+    keywords: '首页 概览 工作台 监控 趋势 中继 实时 事件',
     icon: IconActivity
   },
   {
     id: 'analytics',
     label: '访客与地域大屏',
     shortLabel: '访客大屏',
-    desc: '全国热力地图、24 小时高峰、转化漏斗、访客画像与 Excel 导出',
+    desc: '全国热力地图、24 小时高峰、转化漏斗、访客轨迹与表格导出',
     group: '观测与分析',
-    keywords: '访客 地图 省份 来源 转化 画像 导出 excel',
+    keywords: '访客 地图 省份 来源 转化 画像 导出 excel 轨迹',
     icon: IconGlobe
   },
   {
     id: 'crashes',
     label: '智能日志与审计',
     shortLabel: '智能日志',
-    desc: '崩溃根因聚合、日志即时解析与后台安全审计轨迹',
+    desc: '崩溃根因聚合、侧滑诊断抽屉、批量处置与后台安全审计轨迹',
     group: '观测与分析',
-    keywords: '崩溃 闪退 日志 审计 排查 工单',
+    keywords: '崩溃 闪退 日志 审计 排查 工单 抽屉',
     icon: IconTerminal
   },
   {
     id: 'announcements',
     label: '公告通知管理',
     shortLabel: '公告管理',
-    desc: '发布与管理官网及安卓客户端实时同步的全局通告',
+    desc: '双端实时预览、快捷模板与官网/安卓客户端全局通告',
     group: '发布与运营',
-    keywords: '公告 通知 弹窗 维护 推送',
+    keywords: '公告 通知 弹窗 维护 推送 预览 模板',
     icon: IconBell
   },
   {
     id: 'releases',
     label: '版本与灰度发布',
     shortLabel: '版本发布',
-    desc: '分架构上传正式安装包、调整灰度比例与强制更新策略',
+    desc: '分架构上传正式安装包、二维码直链分发与灰度策略',
     group: '发布与运营',
-    keywords: '版本 发布 安装包 更新 灰度 下载',
+    keywords: '版本 发布 安装包 更新 灰度 下载 二维码',
     icon: IconPackage
   },
   {
@@ -127,7 +129,7 @@ const TAB_ITEMS: TabMeta[] = [
     id: 'checkup',
     label: '系统体检与简报',
     shortLabel: '系统体检',
-    desc: '一键巡检零落盘与安装包完整性，导出多表 Excel 运营简报',
+    desc: '一键巡检零落盘与安装包完整性，导出多表运营简报',
     group: '运维与安全',
     keywords: '体检 健康 巡检 简报 日报 导出 excel 报告',
     icon: IconHeartPulse
@@ -136,20 +138,46 @@ const TAB_ITEMS: TabMeta[] = [
     id: 'account',
     label: '账号与安全',
     shortLabel: '账号安全',
-    desc: '修改管理员账号密码并自动吊销旧会话凭证',
+    desc: '密码强度检测、活跃会话管控与一键下线其他设备',
     group: '运维与安全',
-    keywords: '密码 账号 登录 安全 修改',
+    keywords: '密码 账号 登录 安全 修改 会话 下线',
     icon: IconLock
   }
 ];
 
+const VALID_TABS = new Set<AdminTab>(TAB_ITEMS.map((t) => t.id));
 const GROUPS = ['观测与分析', '发布与运营', '运维与安全'];
-const PREFS_KEY = 'liuxia_admin_prefs_v2';
+const PREFS_KEY = 'liuxia_admin_prefs_v3';
+
+function readTabFromUrl(): AdminTab {
+  if (typeof window === 'undefined') return 'dashboard';
+  try {
+    const t = new URLSearchParams(window.location.search).get('tab') as AdminTab | null;
+    if (t && VALID_TABS.has(t)) return t;
+  } catch {
+    // ignore
+  }
+  return 'dashboard';
+}
+
+function writeTabToUrl(tab: AdminTab) {
+  if (typeof window === 'undefined') return;
+  try {
+    const url = new URL(window.location.href);
+    if (tab === 'dashboard') {
+      url.searchParams.delete('tab');
+    } else {
+      url.searchParams.set('tab', tab);
+    }
+    window.history.replaceState(null, '', url.pathname + url.search);
+  } catch {
+    // ignore
+  }
+}
 
 function loadPrefs(): AdminPreferences {
   const defaults: AdminPreferences = {
-    sidebarTheme: 'navy',
-    accent: 'blue',
+    themePreset: 'obsidian-warm',
     density: 'comfortable',
     showTabsBar: true
   };
@@ -158,9 +186,12 @@ function loadPrefs(): AdminPreferences {
     const raw = window.localStorage.getItem(PREFS_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<AdminPreferences>;
+    const preset =
+      parsed.themePreset && parsed.themePreset in ADMIN_THEME_PRESETS
+        ? (parsed.themePreset as AdminThemePresetKey)
+        : 'obsidian-warm';
     return {
-      sidebarTheme: parsed.sidebarTheme === 'dark' || parsed.sidebarTheme === 'light' ? parsed.sidebarTheme : 'navy',
-      accent: parsed.accent && parsed.accent in ACCENT_PRESETS ? parsed.accent : 'blue',
+      themePreset: preset,
       density: parsed.density === 'compact' ? 'compact' : 'comfortable',
       showTabsBar: parsed.showTabsBar !== false
     };
@@ -177,10 +208,13 @@ interface SidebarStats {
 }
 
 export function AdminLayout({ onNavigate }: { onNavigate?: (path: RoutePath) => void }) {
+  const initialTab = useMemo(readTabFromUrl, []);
   const [adminUser, setAdminUser] = useState<string | null>(null);
   const [checking, setChecking] = useState(true);
-  const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
-  const [openTabs, setOpenTabs] = useState<AdminTab[]>(['dashboard']);
+  const [activeTab, setActiveTab] = useState<AdminTab>(initialTab);
+  const [openTabs, setOpenTabs] = useState<AdminTab[]>(
+    initialTab === 'dashboard' ? ['dashboard'] : ['dashboard', initialTab]
+  );
   const [collapsed, setCollapsed] = useState(false);
   const [prefs, setPrefs] = useState<AdminPreferences>(loadPrefs);
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -205,6 +239,10 @@ export function AdminLayout({ onNavigate }: { onNavigate?: (path: RoutePath) => 
       .finally(() => setChecking(false));
     return unsub;
   }, []);
+
+  useEffect(() => {
+    writeTabToUrl(activeTab);
+  }, [activeTab]);
 
   useEffect(() => {
     if (!adminUser) return;
@@ -327,10 +365,10 @@ export function AdminLayout({ onNavigate }: { onNavigate?: (path: RoutePath) => 
       })),
       {
         id: 'act:appearance',
-        title: '打开外观与布局设置',
-        desc: '切换深海蓝/浅白侧栏、主题强调色、多页签栏与紧凑模式',
+        title: '切换高定配色与界面布局',
+        desc: '在暖瓷曜石、极简冷墨、松烟青墨与曜石深侧栏之间切换',
         group: '快捷操作',
-        keywords: '主题 皮肤 颜色 侧栏 布局',
+        keywords: '主题 皮肤 颜色 侧栏 布局 暖瓷 曜石',
         onSelect: () => setDrawerOpen(true)
       },
       {
@@ -366,9 +404,9 @@ export function AdminLayout({ onNavigate }: { onNavigate?: (path: RoutePath) => 
     return <AdminLoginPage onSuccess={setAdminUser} />;
   }
 
-  const accentPreset = ACCENT_PRESETS[prefs.accent];
   const avatarGlyph = (adminUser.trim().slice(0, 1) || '管').toUpperCase();
-  const notifCount = stats.openDiagnostics + stats.activeAnnouncements;
+  // Only show actionable alert badge when there are open diagnostics (never fake alarm for 0 issues)
+  const alertCount = stats.openDiagnostics;
 
   const renderBadge = (id: AdminTab) => {
     if (id === 'dashboard' && stats.onlinePeers > 0) {
@@ -384,306 +422,298 @@ export function AdminLayout({ onNavigate }: { onNavigate?: (path: RoutePath) => 
   };
 
   return (
-    <div
-      className="admin-shell"
-      data-sidebar-theme={prefs.sidebarTheme}
-      data-density={prefs.density}
-      data-collapsed={collapsed ? 'true' : 'false'}
-      style={
-        {
-          '--adm-accent': accentPreset.color,
-          '--adm-accent-soft': accentPreset.soft
-        } as React.CSSProperties
-      }
-    >
-      {/* Full-Height Collapsible Enterprise Sidebar (Zero Vertical Bars, Clean Solid Active Pill) */}
-      <aside className="admin-sidebar" aria-label="后台导航菜单">
-        <div className="admin-sidebar-brand">
-          <span className="admin-sidebar-logo">
-            <IconTransfer size={16} />
-          </span>
-          <div className="admin-brand-text" style={{ display: 'grid', lineHeight: 1.2, minInlineSize: 0 }}>
-            <span
-              style={{
-                fontSize: 15,
-                fontWeight: 600,
-                color: prefs.sidebarTheme === 'light' ? '#0f172a' : '#ffffff',
-                whiteSpace: 'nowrap'
-              }}
-            >
-              流匣管理平台
+    <AdminThemeProvider preset={prefs.themePreset}>
+      <div
+        className="admin-shell"
+        data-theme-preset={prefs.themePreset}
+        data-density={prefs.density}
+        data-collapsed={collapsed ? 'true' : 'false'}
+      >
+        <aside className="admin-sidebar" aria-label="后台导航菜单">
+          <div className="admin-sidebar-brand">
+            <span className="admin-sidebar-logo">
+              <IconTransfer size={15} />
             </span>
-            <span style={{ fontSize: 11, color: 'var(--adm-sidebar-muted)', whiteSpace: 'nowrap' }}>
-              全端运维与数据中心
-            </span>
-          </div>
-        </div>
-
-        <nav className="admin-sidebar-nav">
-          {GROUPS.map((group) => (
-            <div key={group} style={{ display: 'contents' }}>
-              <div className="admin-sidebar-section">{group}</div>
-              {TAB_ITEMS.filter((item) => item.group === group).map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className="admin-nav-btn"
-                    title={collapsed ? item.label : undefined}
-                    aria-current={activeTab === item.id ? 'page' : undefined}
-                    onClick={() => openTab(item.id)}
-                  >
-                    <Icon size={16} />
-                    <span className="admin-nav-label">{item.label}</span>
-                    {renderBadge(item.id)}
-                  </button>
-                );
-              })}
+            <div className="admin-brand-text" style={{ display: 'grid', lineHeight: 1.2, minInlineSize: 0 }}>
+              <span
+                style={{
+                  fontSize: 14.5,
+                  fontWeight: 600,
+                  color: 'var(--adm-sidebar-title)',
+                  whiteSpace: 'nowrap'
+                }}
+              >
+                流匣管理平台
+              </span>
+              <span style={{ fontSize: 11, color: 'var(--adm-sidebar-muted)', whiteSpace: 'nowrap' }}>
+                全端运维与数据中心
+              </span>
             </div>
-          ))}
-        </nav>
-
-        <div className="admin-sidebar-footer">
-          <div className="admin-sidebar-zero-card">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
-              <IconShield size={14} />
-              <span>零落盘实时保护中</span>
-            </div>
-            <span style={{ fontSize: 11.5, opacity: 0.78 }}>传输与导出均不保存至服务器</span>
           </div>
-          <button
-            type="button"
-            className="admin-nav-btn"
-            title={collapsed ? '退出登录' : undefined}
-            onClick={() => void handleLogout()}
-          >
-            <IconLogOut size={16} />
-            <span className="admin-sidebar-foot-text">退出当前登录</span>
-          </button>
-        </div>
-      </aside>
 
-      {/* Right Full-Width Fluid Workspace */}
-      <div className="admin-workspace">
-        <header className="admin-topbar">
-          <div className="admin-topbar-left">
+          <nav className="admin-sidebar-nav">
+            {GROUPS.map((group) => (
+              <div key={group} style={{ display: 'contents' }}>
+                <div className="admin-sidebar-section">{group}</div>
+                {TAB_ITEMS.filter((item) => item.group === group).map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="admin-nav-btn"
+                      title={collapsed ? item.label : undefined}
+                      aria-current={activeTab === item.id ? 'page' : undefined}
+                      onClick={() => openTab(item.id)}
+                    >
+                      <Icon size={16} />
+                      <span className="admin-nav-label">{item.label}</span>
+                      {renderBadge(item.id)}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </nav>
+
+          <div className="admin-sidebar-footer">
+            <div className="admin-sidebar-zero-card">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+                <IconShield size={14} />
+                <span>零落盘实时保护</span>
+              </div>
+              <span style={{ fontSize: 11.5, opacity: 0.78 }}>传输与导出均不保存至服务器</span>
+            </div>
             <button
               type="button"
-              className="admin-icon-btn"
-              aria-label={collapsed ? '展开左侧菜单' : '收起左侧菜单'}
-              title={collapsed ? '展开左侧菜单' : '收起左侧菜单'}
-              onClick={() => setCollapsed((v) => !v)}
+              className="admin-nav-btn"
+              title={collapsed ? '退出登录' : undefined}
+              onClick={() => void handleLogout()}
             >
-              <IconSidebarToggle size={17} />
+              <IconLogOut size={16} />
+              <span className="admin-sidebar-foot-text">退出当前登录</span>
             </button>
-            <div className="admin-breadcrumb">
-              <span>{currentMeta.group}</span>
-              <span>/</span>
-              <strong>{currentMeta.label}</strong>
-            </div>
           </div>
+        </aside>
 
-          <div className="admin-topbar-right">
-            <button
-              type="button"
-              className="admin-search-trigger"
-              onClick={() => setCmdOpen(true)}
-            >
-              <IconSearch size={14} />
-              <span>搜索功能、菜单或操作...</span>
-              <kbd className="admin-kbd">Ctrl K</kbd>
-            </button>
+        <div className="admin-workspace">
+          <header className="admin-topbar">
+            <div className="admin-topbar-left">
+              <button
+                type="button"
+                className="admin-icon-btn admin-sidebar-toggle-btn"
+                aria-label={collapsed ? '展开左侧菜单' : '收起左侧菜单'}
+                title={collapsed ? '展开左侧菜单' : '收起左侧菜单'}
+                onClick={() => setCollapsed((v) => !v)}
+              >
+                <IconSidebarToggle size={16} />
+              </button>
+              <div className="admin-breadcrumb">
+                <span>{currentMeta.group}</span>
+                <span>/</span>
+                <strong>{currentMeta.label}</strong>
+              </div>
+            </div>
 
-            <div ref={notifRef} className="admin-notif-wrap">
+            <div className="admin-topbar-right">
+              <button
+                type="button"
+                className="admin-search-trigger"
+                onClick={() => setCmdOpen(true)}
+              >
+                <IconSearch size={14} />
+                <span>搜索功能、菜单或操作...</span>
+                <kbd className="admin-kbd">Ctrl K</kbd>
+              </button>
+
+              <div ref={notifRef} className="admin-notif-wrap">
+                <button
+                  type="button"
+                  className="admin-icon-btn"
+                  aria-label="打开消息通知"
+                  aria-expanded={notifOpen}
+                  onClick={() => setNotifOpen((v) => !v)}
+                >
+                  <IconBell size={16} />
+                  {alertCount > 0 && <span className="admin-notif-count">{Math.min(99, alertCount)}</span>}
+                </button>
+
+                {notifOpen && (
+                  <div className="admin-notif-popover" role="region" aria-label="系统通知与待办">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <strong style={{ fontSize: 14 }}>系统消息与待办</strong>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ minBlockSize: 26, padding: '0 8px', fontSize: 12 }}
+                        onClick={() => openTab('checkup')}
+                      >
+                        去体检
+                      </button>
+                    </div>
+
+                    <div className="admin-feed-list">
+                      <button type="button" className="admin-feed-row" onClick={() => openTab('crashes')}>
+                        <div style={{ display: 'grid', gap: 2 }}>
+                          <span style={{ fontSize: 13, fontWeight: 600 }}>待处理客户端诊断工单</span>
+                          <span style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>
+                            {stats.openDiagnostics > 0 ? `当前有 ${stats.openDiagnostics} 条待排查` : '运行平稳，暂无待处理异常'}
+                          </span>
+                        </div>
+                        <span className={`badge ${stats.openDiagnostics > 0 ? 'badge-danger' : 'badge-success'}`}>
+                          {stats.openDiagnostics}
+                        </span>
+                      </button>
+
+                      {stats.recentAnnouncements.slice(0, 2).map((ann) => (
+                        <button
+                          key={ann.id}
+                          type="button"
+                          className="admin-feed-row"
+                          onClick={() => openTab('announcements')}
+                        >
+                          <div style={{ display: 'grid', gap: 2, minInlineSize: 0 }}>
+                            <span style={{ fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {ann.title}
+                            </span>
+                            <span style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>
+                              {ann.enabled ? '正在官网与客户端展示' : '已下线存档'}
+                            </span>
+                          </div>
+                          <span className="badge">{ann.enabled ? '生效中' : '已下线'}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <button
                 type="button"
                 className="admin-icon-btn"
-                aria-label="打开消息通知"
-                aria-expanded={notifOpen}
-                onClick={() => setNotifOpen((v) => !v)}
+                aria-label="切换全屏显示"
+                title="切换全屏显示"
+                onClick={toggleFullscreen}
               >
-                <IconBell size={16} />
-                {notifCount > 0 && <span className="admin-notif-count">{Math.min(99, notifCount)}</span>}
+                <IconMaximize size={15} />
               </button>
 
-              {notifOpen && (
-                <div className="admin-notif-popover" role="region" aria-label="系统通知与待办">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <strong style={{ fontSize: 14 }}>系统消息与待办</strong>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      style={{ minBlockSize: 26, padding: '0 8px', fontSize: 12 }}
-                      onClick={() => openTab('checkup')}
-                    >
-                      去体检
-                    </button>
-                  </div>
-
-                  <div className="admin-feed-list">
-                    <button type="button" className="admin-feed-row" onClick={() => openTab('crashes')}>
-                      <div style={{ display: 'grid', gap: 2 }}>
-                        <span style={{ fontSize: 13, fontWeight: 600 }}>待处理客户端诊断工单</span>
-                        <span style={{ fontSize: 11.5, color: 'var(--ink-tertiary)' }}>
-                          {stats.openDiagnostics > 0 ? `当前有 ${stats.openDiagnostics} 条待排查` : '运行平稳，暂无待处理异常'}
-                        </span>
-                      </div>
-                      <span className={`badge ${stats.openDiagnostics > 0 ? 'badge-danger' : 'badge-success'}`}>
-                        {stats.openDiagnostics}
-                      </span>
-                    </button>
-
-                    {stats.recentAnnouncements.slice(0, 2).map((ann) => (
-                      <button
-                        key={ann.id}
-                        type="button"
-                        className="admin-feed-row"
-                        onClick={() => openTab('announcements')}
-                      >
-                        <div style={{ display: 'grid', gap: 2, minInlineSize: 0 }}>
-                          <span style={{ fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {ann.title}
-                          </span>
-                          <span style={{ fontSize: 11.5, color: 'var(--ink-tertiary)' }}>
-                            {ann.enabled ? '正在官网与客户端展示' : '已下线存档'}
-                          </span>
-                        </div>
-                        <span className="badge">{ann.enabled ? '生效中' : '已下线'}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <button
-              type="button"
-              className="admin-icon-btn"
-              aria-label="切换全屏显示"
-              title="切换全屏显示"
-              onClick={toggleFullscreen}
-            >
-              <IconMaximize size={16} />
-            </button>
-
-            <button
-              type="button"
-              className="admin-icon-btn"
-              aria-label="外观与布局设置"
-              title="外观与布局设置"
-              onClick={() => setDrawerOpen(true)}
-            >
-              <IconPalette size={16} />
-            </button>
-
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => goPublic('/transfer')}>
-              网页互传
-            </button>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => goPublic('/')}>
-              返回官网
-            </button>
-
-            <button
-              type="button"
-              className="admin-user-chip"
-              title="修改账号与安全设置"
-              onClick={() => openTab('account')}
-            >
-              <span className="admin-user-avatar" aria-hidden="true">{avatarGlyph}</span>
-              <span>{adminUser}</span>
-            </button>
-          </div>
-        </header>
-
-        {/* Multi-Tab Workspace Bar */}
-        {prefs.showTabsBar && (
-          <div className="admin-tabs-bar" role="tablist" aria-label="已打开的工作区页签">
-            <div className="admin-tabs-scroll">
-              {openTabs.map((tabId) => {
-                const meta = TAB_ITEMS.find((t) => t.id === tabId);
-                if (!meta) return null;
-                const active = tabId === activeTab;
-                return (
-                  <div
-                    key={tabId}
-                    role="tab"
-                    tabIndex={0}
-                    aria-selected={active}
-                    className="admin-work-tab"
-                    onClick={() => setActiveTab(tabId)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        setActiveTab(tabId);
-                      }
-                    }}
-                  >
-                    <span>{meta.shortLabel}</span>
-                    {openTabs.length > 1 && (
-                      <button
-                        type="button"
-                        className="admin-work-tab-close"
-                        aria-label={`关闭 ${meta.shortLabel}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          closeTab(tabId);
-                        }}
-                      >
-                        <IconClose size={11} />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-            {openTabs.length > 1 && (
               <button
                 type="button"
-                className="btn btn-ghost btn-sm"
-                style={{ minBlockSize: 28, padding: '0 8px', fontSize: 12 }}
-                onClick={closeOtherTabs}
+                className="admin-icon-btn"
+                aria-label="切换高定配色与布局"
+                title="切换高定配色与布局"
+                onClick={() => setDrawerOpen(true)}
               >
-                关闭其他
+                <IconPalette size={15} />
               </button>
-            )}
-          </div>
-        )}
 
-        {/* 100% Full-Width Workspace Content with Smooth Transition Key */}
-        <main className="admin-main">
-          <div key={activeTab} className="admin-view-enter">
-            {activeTab === 'dashboard' && (
-              <DashboardPanel
-                adminUser={adminUser}
-                onJumpTab={openTab}
-                onOpenTransfer={() => goPublic('/transfer')}
-              />
-            )}
-            {activeTab === 'analytics' && <AnalyticsPanel />}
-            {activeTab === 'crashes' && <CrashesPanel />}
-            {activeTab === 'announcements' && <AnnouncementsPanel />}
-            {activeTab === 'releases' && <ReleasesPanel />}
-            {activeTab === 'resources' && <ResourcesPanel />}
-            {activeTab === 'cloud' && <CloudConfigPanel />}
-            {activeTab === 'checkup' && <HealthCheckupPanel onJumpTab={openTab} />}
-            {activeTab === 'account' && (
-              <AccountSecurityPanel
-                currentUsername={adminUser}
-                onUsernameUpdated={(next) => setAdminUser(next)}
-              />
-            )}
-          </div>
-        </main>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm admin-topbar-link-btn"
+                onClick={() => goPublic('/transfer')}
+              >
+                网页互传
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm admin-topbar-link-btn"
+                onClick={() => goPublic('/')}
+              >
+                返回官网
+              </button>
+
+              <button
+                type="button"
+                className="admin-user-chip"
+                title="修改账号与安全设置"
+                onClick={() => openTab('account')}
+              >
+                <span className="admin-user-avatar" aria-hidden="true">{avatarGlyph}</span>
+                <span>{adminUser}</span>
+              </button>
+            </div>
+          </header>
+
+          {prefs.showTabsBar && (
+            <div className="admin-tabs-bar" aria-label="已打开的工作区页签">
+              <div className="admin-tabs-scroll" role="tablist">
+                {openTabs.map((tabId) => {
+                  const meta = TAB_ITEMS.find((t) => t.id === tabId);
+                  if (!meta) return null;
+                  const active = tabId === activeTab;
+                  return (
+                    <div key={tabId} className="admin-work-tab-wrap" data-active={active ? 'true' : 'false'}>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        className="admin-work-tab"
+                        onClick={() => setActiveTab(tabId)}
+                      >
+                        {meta.shortLabel}
+                      </button>
+                      {openTabs.length > 1 && (
+                        <button
+                          type="button"
+                          className="admin-work-tab-close"
+                          aria-label={`关闭 ${meta.shortLabel}`}
+                          onClick={() => closeTab(tabId)}
+                        >
+                          <IconClose size={11} />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              {openTabs.length > 1 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ minBlockSize: 28, padding: '0 8px', fontSize: 12 }}
+                  onClick={closeOtherTabs}
+                >
+                  关闭其他
+                </button>
+              )}
+            </div>
+          )}
+
+          <main className="admin-main">
+            <div key={activeTab} className="admin-view-enter">
+              {activeTab === 'dashboard' && (
+                <DashboardPanel
+                  adminUser={adminUser}
+                  onJumpTab={openTab}
+                  onOpenTransfer={() => goPublic('/transfer')}
+                />
+              )}
+              {activeTab === 'analytics' && <AnalyticsPanel />}
+              {activeTab === 'crashes' && <CrashesPanel />}
+              {activeTab === 'announcements' && <AnnouncementsPanel />}
+              {activeTab === 'releases' && <ReleasesPanel />}
+              {activeTab === 'resources' && <ResourcesPanel />}
+              {activeTab === 'cloud' && <CloudConfigPanel />}
+              {activeTab === 'checkup' && <HealthCheckupPanel onJumpTab={openTab} />}
+              {activeTab === 'account' && (
+                <AccountSecurityPanel
+                  currentUsername={adminUser}
+                  onUsernameUpdated={(next) => setAdminUser(next)}
+                />
+              )}
+            </div>
+          </main>
+        </div>
+
+        <AdminCommandPalette open={cmdOpen} entries={commandEntries} onClose={() => setCmdOpen(false)} />
+        <AdminAppearanceDrawer
+          open={drawerOpen}
+          prefs={prefs}
+          onChange={updatePrefs}
+          onClose={() => setDrawerOpen(false)}
+        />
       </div>
-
-      <AdminCommandPalette open={cmdOpen} entries={commandEntries} onClose={() => setCmdOpen(false)} />
-      <AdminAppearanceDrawer
-        open={drawerOpen}
-        prefs={prefs}
-        onChange={updatePrefs}
-        onClose={() => setDrawerOpen(false)}
-      />
-    </div>
+    </AdminThemeProvider>
   );
 }

@@ -114,33 +114,33 @@ function buildStylesXml(): string {
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <fonts count="4">
-    <font><sz val="10"/><color rgb="FF1E293B"/><name val="微软雅黑"/></font>
+    <font><sz val="10"/><color rgb="FF18181B"/><name val="微软雅黑"/></font>
     <font><b/><sz val="10.5"/><color rgb="FFFFFFFF"/><name val="微软雅黑"/></font>
-    <font><b/><sz val="12.5"/><color rgb="FF0F172A"/><name val="微软雅黑"/></font>
-    <font><sz val="9.5"/><color rgb="FF64748B"/><name val="微软雅黑"/></font>
+    <font><b/><sz val="12.5"/><color rgb="FF18181B"/><name val="微软雅黑"/></font>
+    <font><sz val="9.5"/><color rgb="FF71717A"/><name val="微软雅黑"/></font>
   </fonts>
   <fills count="6">
     <fill><patternFill patternType="none"/></fill>
     <fill><patternFill patternType="gray125"/></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FF1E3A5F"/><bgColor indexed="64"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFF8FAFC"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF18181B"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFAF9F6"/><bgColor indexed="64"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFFFFFFF"/><bgColor indexed="64"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFEFF6FF"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFF3F2EE"/><bgColor indexed="64"/></patternFill></fill>
   </fills>
   <borders count="3">
     <border><left/><right/><top/><bottom/><diagonal/></border>
     <border>
-      <left style="thin"><color rgb="FFE2E8F0"/></left>
-      <right style="thin"><color rgb="FFE2E8F0"/></right>
-      <top style="thin"><color rgb="FFE2E8F0"/></top>
-      <bottom style="thin"><color rgb="FFE2E8F0"/></bottom>
+      <left style="thin"><color rgb="FFE6E4DE"/></left>
+      <right style="thin"><color rgb="FFE6E4DE"/></right>
+      <top style="thin"><color rgb="FFE6E4DE"/></top>
+      <bottom style="thin"><color rgb="FFE6E4DE"/></bottom>
       <diagonal/>
     </border>
     <border>
-      <left style="thin"><color rgb="FF1E3A5F"/></left>
-      <right style="thin"><color rgb="FF1E3A5F"/></right>
-      <top style="thin"><color rgb="FF1E3A5F"/></top>
-      <bottom style="thin"><color rgb="FF1E3A5F"/></bottom>
+      <left style="thin"><color rgb="FF18181B"/></left>
+      <right style="thin"><color rgb="FF18181B"/></right>
+      <top style="thin"><color rgb="FF18181B"/></top>
+      <bottom style="thin"><color rgb="FF18181B"/></bottom>
       <diagonal/>
     </border>
   </borders>

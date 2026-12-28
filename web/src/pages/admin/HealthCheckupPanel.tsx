@@ -9,6 +9,7 @@ import {
 } from '../../api/client';
 import { formatBytes } from '../../protocol/filename';
 import { downloadXlsxWorkbook } from '../../protocol/excelExport';
+import { copyTextReliable } from '../../protocol/clipboard';
 import { IconCopy, IconHeartPulse, IconRefresh, IconSheet } from '../../components/Icons';
 import type { AdminTab } from './AdminLayout';
 
@@ -51,8 +52,9 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
     runCheckup();
   }, []);
 
-  const score = checkup?.score ?? 0;
-  const ringColor = score >= 90 ? '#059669' : score >= 70 ? '#d97706' : '#dc2626';
+  const score = checkup?.score ?? null;
+  const ringColor =
+    score === null ? '#d4d1c7' : score >= 90 ? '#2d6a4f' : score >= 70 ? '#9a6523' : '#b91c1c';
 
   const dailyReportText = useMemo(() => {
     const todayStr = new Date().toLocaleDateString('zh-CN', {
@@ -67,12 +69,12 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
     const lines = [
       `【流匣系统运营与体检简报】`,
       `生成日期：${todayStr}`,
-      `系统健康评分：${score} 分（用户传输文件服务端落盘：${checkup?.storedUserBytes ?? 0} 字节）`,
+      `系统健康评分：${score ?? '巡检中'} 分（用户传输文件服务端落盘：${checkup?.storedUserBytes ?? 0} 字节）`,
       ``,
       `一、核心访问与转化`,
-      `- 累计独立访客：${sum?.totalUniqueUsers ?? 0} 人（今日新增/活跃 ${sum?.todayUniqueUsers ?? 0} 人，近七日 ${sum?.weekUniqueUsers ?? 0} 人）`,
+      `- 累计独立访客：${sum?.totalUniqueUsers ?? 0} 人（今日活跃 ${sum?.todayUniqueUsers ?? 0} 人，近七日 ${sum?.weekUniqueUsers ?? 0} 人）`,
       `- 累计功能与页面互动：${sum?.totalEvents ?? 0} 次（今日 ${sum?.todayEvents ?? 0} 次，平均停留 ${sum?.avgDwellSec ?? 0} 秒）`,
-      `- 安卓安装包累计下载：${dashboard?.totalDownloads ?? 0} 次（覆盖全国 ${sum?.provinceCount ?? 0} 个省份与地区）`,
+      `- 安卓安装包累计下载：${dashboard?.totalDownloads ?? 0} 次（覆盖 ${sum?.provinceCount ?? 0} 个省份与地区）`,
       topProv ? `- 最活跃地域：${topProv.province}（${topProv.uniqueVisitors} 人，占比 ${topProv.sharePercent}%）` : `- 最活跃地域：暂无数据`,
       topAct ? `- 最热门功能：${topAct.label}（${topAct.count} 次）` : `- 最热门功能：暂无数据`,
       ``,
@@ -85,10 +87,10 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
   }, [analytics, checkup, dashboard, score]);
 
   const handleCopyReport = async () => {
-    try {
-      await navigator.clipboard.writeText(dailyReportText);
+    const ok = await copyTextReliable(dailyReportText);
+    if (ok) {
       setNotice('已复制纯中文运营简报到剪贴板');
-    } catch {
+    } else {
       setError('浏览器拒绝访问剪贴板，请手动选中下方简报文本复制');
     }
   };
@@ -106,10 +108,10 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
           { header: '详细说明', width: 54 }
         ],
         rows: [
-          ['系统综合健康分', `${score} 分`, `巡检时间：${formatLocalTime(checkup?.checkedAt)}`],
+          ['系统综合健康分', `${score ?? 0} 分`, `巡检时间：${formatLocalTime(checkup?.checkedAt)}`],
           ['用户传输文件服务端落盘', `${checkup?.storedUserBytes ?? 0} 字节`, '所有直连与流式转发均不写入磁盘'],
           ['累计独立访客', sum?.totalUniqueUsers ?? 0, `今日活跃 ${sum?.todayUniqueUsers ?? 0} 人 · 近七日 ${sum?.weekUniqueUsers ?? 0} 人`],
-          ['安装包累计下载', dashboard?.totalDownloads ?? 0, `今日下载 ${sum?.todayDownloads ?? 0} 次 · 覆盖 ${sum?.provinceCount ?? 0} 省份`],
+          ['安装包累计下载', dashboard?.totalDownloads ?? 0, `今日下载 ${sum?.todayDownloads ?? 0} 次 · 覆盖 ${sum?.provinceCount ?? 0} 地区`],
           ['平均页面停留（秒）', sum?.avgDwellSec ?? 0, `老访客回访占比 ${sum?.returnVisitorRate ?? 0}%`],
           ...(checkup?.checks || []).map((c) => [c.title, STATUS_META[c.status]?.label || c.status, c.detail])
         ]
@@ -179,7 +181,7 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
       <header className="admin-page-hero">
         <div className="admin-hero-title-group">
           <span className="admin-hero-icon">
-            <IconHeartPulse size={20} />
+            <IconHeartPulse size={19} />
           </span>
           <div>
             <h1 className="admin-hero-title">系统深度体检与运营简报中心</h1>
@@ -203,32 +205,39 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
       {notice && <div className="notice-banner notice-banner-success">{notice}</div>}
       {error && <div className="notice-banner notice-banner-danger">{error}</div>}
 
-      {/* Score Overview Card */}
       <section className="admin-card">
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 20 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 22, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 20, flexWrap: 'wrap' }}>
             <div
               className="admin-score-ring"
               style={{
-                background: `conic-gradient(${ringColor} ${score * 3.6}deg, #e2e8f0 0deg)`
+                background: `conic-gradient(${ringColor} ${(score ?? 0) * 3.6}deg, var(--adm-tile, #f3f2ee) 0deg)`
               }}
             >
               <div className="admin-score-inner">
-                <strong className="tabular" style={{ fontSize: 30, color: '#0f172a', lineHeight: 1.1 }}>
-                  {score}
+                <strong className="tabular" style={{ fontSize: 28, color: 'var(--adm-ink)', lineHeight: 1.1 }}>
+                  {score === null ? '—' : score}
                 </strong>
-                <span style={{ fontSize: 11.5, color: '#64748b' }}>健康评分</span>
+                <span style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>
+                  {score === null ? '巡检中' : '健康评分'}
+                </span>
               </div>
             </div>
 
             <div style={{ display: 'grid', gap: 6 }}>
               <h2 style={{ fontSize: 18 }}>
-                {score >= 90 ? '系统整体运行状态优秀' : score >= 70 ? '系统运行平稳，存在少量待优化项' : '检测到高优先级待处理风险'}
+                {score === null
+                  ? '正在执行全链路系统体检...'
+                  : score >= 90
+                    ? '系统整体运行状态优秀'
+                    : score >= 70
+                      ? '系统运行平稳，存在少量待优化项'
+                      : '检测到高优先级待处理风险'}
               </h2>
-              <p style={{ margin: 0, fontSize: 13.5, color: '#64748b' }}>
+              <p style={{ margin: 0, fontSize: 13, color: 'var(--adm-ink-2)' }}>
                 最近巡检时间：{formatLocalTime(checkup?.checkedAt)} · 共完成 {checkup?.checks.length ?? 0} 项核心维度校验
               </p>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBlockStart: 4 }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBlockStart: 2 }}>
                 <span className="badge badge-success">用户文件服务端落盘：{checkup?.storedUserBytes ?? 0} 字节</span>
                 <span className="badge">导出表格全部在浏览器本地生成，绝不占用服务器空间</span>
               </div>
@@ -237,7 +246,6 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
         </div>
       </section>
 
-      {/* 6 Itemized Checkup Grid */}
       <div className="admin-kpi-grid admin-kpi-grid-3">
         {(checkup?.checks || []).map((item) => {
           const meta = STATUS_META[item.status] || STATUS_META.ok;
@@ -247,7 +255,7 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
                 <h3 style={{ fontSize: 15, fontWeight: 600 }}>{item.title}</h3>
                 <span className={`badge ${meta.cls}`}>{meta.label}</span>
               </div>
-              <p style={{ margin: 0, fontSize: 13, color: '#475569', lineHeight: 1.65 }}>{item.detail}</p>
+              <p style={{ margin: 0, fontSize: 13, color: 'var(--adm-ink-2)', lineHeight: 1.65 }}>{item.detail}</p>
               <div style={{ marginBlockStart: 'auto', paddingBlockStart: 4 }}>
                 <button
                   type="button"
@@ -262,7 +270,6 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
         })}
       </div>
 
-      {/* Pure-Chinese Daily Operations Report */}
       <section className="admin-card">
         <div className="admin-card-head">
           <div>
@@ -277,13 +284,13 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
         <pre
           style={{
             margin: 0,
-            padding: '16px 18px',
+            padding: '15px 18px',
             borderRadius: 10,
-            background: '#f8fafc',
-            border: '1px solid #e2e8f0',
+            background: 'var(--adm-surface-soft)',
+            border: '1px solid var(--adm-border)',
             fontSize: 13,
             lineHeight: 1.75,
-            color: '#1e293b',
+            color: 'var(--adm-ink)',
             whiteSpace: 'pre-wrap',
             fontFamily: 'var(--font-sans)'
           }}

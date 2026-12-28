@@ -350,6 +350,49 @@ func (s *Service) UpdateGroupStatus(ctx context.Context, fingerprint, status, ad
 	return n, nil
 }
 
+func (s *Service) BatchUpdateStatus(ctx context.Context, ids []int64, status, adminNote string) (int64, error) {
+	cleanStatus := strings.TrimSpace(strings.ToLower(status))
+	switch cleanStatus {
+	case "open", "investigating", "resolved", "ignored":
+	default:
+		return 0, errors.New("状态无效，仅支持 open / investigating / resolved / ignored")
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	args := make([]any, 0, len(ids)+4)
+	note := strings.TrimSpace(adminNote)
+	now := time.Now().UTC().Format(time.RFC3339)
+	args = append(args, cleanStatus, note, truncate(note, 500), now)
+
+	placeholders := make([]string, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		args = append(args, id)
+		placeholders = append(placeholders, "?")
+		if len(placeholders) >= 200 {
+			break
+		}
+	}
+	if len(placeholders) == 0 {
+		return 0, nil
+	}
+	query := `UPDATE crash_reports SET status = ?, admin_note = CASE WHEN ? != '' THEN ? ELSE admin_note END, updated_at = ? WHERE id IN (` + strings.Join(placeholders, ",") + `);`
+	res, err := s.db.SQL().ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 func (s *Service) DeleteCrash(ctx context.Context, id int64) error {
 	res, err := s.db.SQL().ExecContext(ctx, `DELETE FROM crash_reports WHERE id = ?;`, id)
 	if err != nil {

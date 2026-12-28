@@ -1,10 +1,12 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import { api, formatLocalTime, uploadFormWithProgress, type ReleaseInfo } from '../../api/client';
 import { formatBytes } from '../../protocol/filename';
+import { copyTextReliable } from '../../protocol/clipboard';
 import { FileDropInput } from '../../components/FileDropInput';
-import { IconPackage, IconSheet } from '../../components/Icons';
+import { IconCopy, IconPackage, IconQr, IconSheet } from '../../components/Icons';
 import { downloadXlsxWorkbook } from '../../protocol/excelExport';
-import { AnimatedNumber } from './AdminWidgets';
+import { AnimatedNumber, useDialogLightDismiss } from './AdminWidgets';
 
 const STATUS_META: Record<string, { label: string; cls: string }> = {
   published: { label: '已发布', cls: 'badge-success' },
@@ -23,10 +25,18 @@ const CHANNEL_LABELS: Record<string, string> = {
   beta: '内测通道'
 };
 
+function bumpPatchVersion(ver: string): string {
+  const parts = ver.split('.').map((p) => Number(p));
+  if (parts.length === 3 && parts.every((n) => Number.isFinite(n))) {
+    return `${parts[0]}.${parts[1]}.${parts[2] + 1}`;
+  }
+  return ver || '1.0.0';
+}
+
 export function ReleasesPanel() {
   const [list, setList] = useState<ReleaseInfo[]>([]);
-  const [versionName, setVersionName] = useState('1.3.2');
-  const [versionCode, setVersionCode] = useState('110');
+  const [versionName, setVersionName] = useState('1.3.3');
+  const [versionCode, setVersionCode] = useState('111');
   const [abi, setAbi] = useState('arm64-v8a');
   const [channel, setChannel] = useState('stable');
   const [rolloutPercent, setRolloutPercent] = useState('100');
@@ -43,11 +53,13 @@ export function ReleasesPanel() {
     bytesPerSec: number;
   } | null>(null);
   const uploadAbortRef = useRef<(() => void) | null>(null);
+  const versionSyncedRef = useRef(false);
   const [rowBusyId, setRowBusyId] = useState<number | null>(null);
+  const [abiFilter, setAbiFilter] = useState<'all' | 'arm64-v8a' | 'armeabi-v7a' | 'universal'>('all');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
-  // Edit release rollout/metadata modal state
+  // Edit modal
   const [editing, setEditing] = useState<ReleaseInfo | null>(null);
   const [editRollout, setEditRollout] = useState(100);
   const [editModels, setEditModels] = useState('');
@@ -58,11 +70,29 @@ export function ReleasesPanel() {
   const [editError, setEditError] = useState('');
   const editDialogRef = useRef<HTMLDialogElement | null>(null);
   const editTitleId = useId();
+  useDialogLightDismiss(editDialogRef, Boolean(editing), () => setEditing(null));
+
+  // QR Distribution modal
+  const [qrRelease, setQrRelease] = useState<ReleaseInfo | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState('');
+  const qrDialogRef = useRef<HTMLDialogElement | null>(null);
+  const qrTitleId = useId();
+  useDialogLightDismiss(qrDialogRef, Boolean(qrRelease), () => setQrRelease(null));
 
   const load = () => {
     api
       .adminListReleases()
-      .then((res) => setList(res.releases || []))
+      .then((res) => {
+        const rows = res.releases || [];
+        setList(rows);
+        if (!versionSyncedRef.current && rows.length > 0) {
+          versionSyncedRef.current = true;
+          const maxCode = Math.max(...rows.map((r) => r.versionCode || 0));
+          const latest = rows.find((r) => r.versionCode === maxCode) || rows[0];
+          setVersionCode(String(maxCode + 1));
+          setVersionName(bumpPatchVersion(latest.versionName));
+        }
+      })
       .catch((e) => setError(e instanceof Error ? e.message : '加载版本列表失败'));
   };
 
@@ -84,6 +114,43 @@ export function ReleasesPanel() {
     }
   }, [editing]);
 
+  useEffect(() => {
+    const el = qrDialogRef.current;
+    if (!el) return;
+    if (qrRelease && !el.open && typeof el.showModal === 'function') {
+      el.showModal();
+    } else if (!qrRelease && el.open) {
+      el.close();
+    }
+  }, [qrRelease]);
+
+  const buildDownloadAbsUrl = (rel: ReleaseInfo) => {
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://bbaai.top';
+    const path = rel.downloadUrl || `/api/v1/public/releases/${rel.id}/download`;
+    return path.startsWith('http') ? path : `${origin}${path}`;
+  };
+
+  const openQrModal = async (rel: ReleaseInfo) => {
+    setQrRelease(rel);
+    setQrDataUrl('');
+    try {
+      const url = buildDownloadAbsUrl(rel);
+      const dataUrl = await QRCode.toDataURL(url, {
+        width: 240,
+        margin: 2,
+        color: { dark: '#18181b', light: '#ffffff' }
+      });
+      setQrDataUrl(dataUrl);
+    } catch {
+      setQrDataUrl('');
+    }
+  };
+
+  const handleCopy = async (text: string, label: string) => {
+    const ok = await copyTextReliable(text);
+    if (ok) setNotice(`已复制${label}到剪贴板`);
+  };
+
   const stats = useMemo(() => {
     const published = list.filter((r) => r.status === 'published');
     const totalDownloads = list.reduce((sum, r) => sum + (r.downloadCount || 0), 0);
@@ -95,6 +162,11 @@ export function ReleasesPanel() {
       totalBytes
     };
   }, [list]);
+
+  const filteredList = useMemo(() => {
+    if (abiFilter === 'all') return list;
+    return list.filter((r) => r.abi === abiFilter);
+  }, [list, abiFilter]);
 
   const openEditModal = (rel: ReleaseInfo) => {
     setEditing(rel);
@@ -249,12 +321,12 @@ export function ReleasesPanel() {
       <header className="admin-page-hero">
         <div className="admin-hero-title-group">
           <span className="admin-hero-icon">
-            <IconPackage size={20} />
+            <IconPackage size={19} />
           </span>
           <div>
             <h1 className="admin-hero-title">安卓版本发布与分架构灰度管理</h1>
             <p className="admin-hero-sub">
-              上传官方签名安装包自动生成完整性校验码，支持按架构精准下发、设备哈希百分比灰度与动态放量
+              自动递增版本编码、一键生成扫码直链二维码与复制校验码，支持按架构精准下发与动态放量
             </p>
           </div>
         </div>
@@ -294,7 +366,7 @@ export function ReleasesPanel() {
         <div className="admin-card-head">
           <div>
             <h2 className="admin-card-title">上传新版本安装包</h2>
-            <p className="admin-card-sub">支持按 64 位与 32 位架构分别上传，官网下载入口会自动为不同手机匹配最小体积</p>
+            <p className="admin-card-sub">已自动预填下一推荐版本号与编码，支持按 64 位与 32 位架构分别上传</p>
           </div>
         </div>
         <form onSubmit={handleUpload} style={{ display: 'grid', gap: 14 }}>
@@ -354,7 +426,7 @@ export function ReleasesPanel() {
 
           {uploadProgress && (
             <div style={{ display: 'grid', gap: 6 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, color: 'var(--adm-ink-2)' }}>
                 <span>
                   正在上传安装包：{formatBytes(uploadProgress.loaded)} / {formatBytes(uploadProgress.total)}
                 </span>
@@ -396,26 +468,46 @@ export function ReleasesPanel() {
         {error && <div className="notice-banner notice-banner-danger">{error}</div>}
       </section>
 
-      <section className="admin-card" style={{ padding: 0 }}>
-        <div style={{ padding: '18px 22px 12px', borderBlockEnd: '1px solid rgba(17,18,21,0.06)' }}>
-          <h2 className="admin-card-title">已发布版本仓储（{list.length}）</h2>
+      <section className="admin-card admin-card-flush">
+        <div className="admin-card-flush-head">
+          <h2 className="admin-card-title">已发布版本仓储（{filteredList.length}）</h2>
+          <div className="admin-segmented" role="group" aria-label="按架构筛选">
+            {(
+              [
+                ['all', '全部架构'],
+                ['arm64-v8a', '64 位主流'],
+                ['armeabi-v7a', '32 位兼容'],
+                ['universal', '通用包']
+              ] as const
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                className="admin-segmented-btn"
+                aria-pressed={abiFilter === k}
+                onClick={() => setAbiFilter(k)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
-        <div tabIndex={0} role="region" aria-label="已发布版本列表" className="table-wrapper" style={{ border: 'none' }}>
+        <div tabIndex={0} role="region" aria-label="已发布版本列表" className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
           <table className="data-table">
             <thead>
               <tr>
-                <th>版本</th>
-                <th>架构与渠道</th>
-                <th>体积</th>
-                <th>灰度比例</th>
-                <th>下载次数</th>
-                <th>发布时间</th>
-                <th>状态</th>
-                <th>操作</th>
+                <th scope="col">版本</th>
+                <th scope="col">架构与渠道</th>
+                <th scope="col">体积</th>
+                <th scope="col">灰度比例</th>
+                <th scope="col">下载次数</th>
+                <th scope="col">发布时间</th>
+                <th scope="col">状态</th>
+                <th scope="col">分发与操作</th>
               </tr>
             </thead>
             <tbody>
-              {list.map((rel) => {
+              {filteredList.map((rel) => {
                 const st = STATUS_META[rel.status] || { label: rel.status, cls: '' };
                 const isRowBusy = rowBusyId === rel.id;
                 return (
@@ -440,8 +532,17 @@ export function ReleasesPanel() {
                     <td data-label="状态">
                       <span className={`badge ${st.cls}`}>{st.label}</span>
                     </td>
-                    <td data-label="操作">
+                    <td data-label="分发与操作">
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          title="弹出手机扫码下载二维码与校验码"
+                          onClick={() => void openQrModal(rel)}
+                        >
+                          <IconQr size={13} />
+                          <span>扫码分发</span>
+                        </button>
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
@@ -471,10 +572,10 @@ export function ReleasesPanel() {
                   </tr>
                 );
               })}
-              {list.length === 0 && (
+              {filteredList.length === 0 && (
                 <tr>
-                  <td colSpan={8} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 26 }}>
-                    暂无已上传版本
+                  <td colSpan={8} style={{ textAlign: 'center', color: 'var(--adm-ink-3)', padding: 26 }}>
+                    暂无符合条件的已上传版本
                   </td>
                 </tr>
               )}
@@ -482,6 +583,104 @@ export function ReleasesPanel() {
           </table>
         </div>
       </section>
+
+      {/* QR Code & Direct Distribution Modal */}
+      <dialog
+        ref={qrDialogRef}
+        aria-labelledby={qrTitleId}
+        {...({ closedby: 'any' } as Record<string, string>)}
+        onClose={() => {
+          if (qrDialogRef.current) qrDialogRef.current.returnValue = '';
+          setQrRelease(null);
+        }}
+      >
+        {qrRelease && (
+          <>
+            <div className="modal-header">
+              <h2 id={qrTitleId} style={{ fontSize: 18 }}>
+                扫码直链分发 · 版本 {qrRelease.versionName}（{ABI_LABELS[qrRelease.abi] || qrRelease.abi}）
+              </h2>
+              <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--adm-ink-3)' }}>
+                手机浏览器扫描下方二维码即可直接下载当前安装包（体积 {formatBytes(qrRelease.fileSize)}）
+              </p>
+            </div>
+            <div className="modal-body" style={{ alignItems: 'center', textAlign: 'center', gap: 14 }}>
+              {qrDataUrl ? (
+                <img
+                  src={qrDataUrl}
+                  alt={`版本 ${qrRelease.versionName} 下载二维码`}
+                  style={{
+                    inlineSize: 210,
+                    blockSize: 210,
+                    borderRadius: 12,
+                    border: '1px solid var(--adm-border)',
+                    padding: 8,
+                    background: '#ffffff'
+                  }}
+                />
+              ) : (
+                <div className="admin-empty-state" style={{ width: '100%' }}>正在生成二维码...</div>
+              )}
+
+              <div
+                style={{
+                  width: '100%',
+                  display: 'grid',
+                  gap: 8,
+                  textAlign: 'start',
+                  padding: '12px 14px',
+                  borderRadius: 10,
+                  background: 'var(--adm-surface-soft)',
+                  border: '1px solid var(--adm-border)'
+                }}
+              >
+                <div style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>直链下载地址</div>
+                <div className="mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>
+                  {buildDownloadAbsUrl(qrRelease)}
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--adm-ink-3)', marginBlockStart: 4 }}>SHA-256 完整性校验码</div>
+                <div className="mono" style={{ fontSize: 11.5, wordBreak: 'break-all', color: 'var(--adm-ink-2)' }}>
+                  {qrRelease.sha256}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => void handleCopy(buildDownloadAbsUrl(qrRelease), '直链下载地址')}
+                >
+                  <IconCopy size={13} />
+                  <span>复制下载直链</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => void handleCopy(qrRelease.sha256, 'SHA-256 校验码')}
+                >
+                  <IconCopy size={13} />
+                  <span>复制校验码</span>
+                </button>
+                {qrRelease.changelog && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void handleCopy(qrRelease.changelog, '版本更新说明')}
+                  >
+                    <IconCopy size={13} />
+                    <span>复制更新说明</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => setQrRelease(null)}>
+                关闭
+              </button>
+            </div>
+          </>
+        )}
+      </dialog>
 
       {/* Edit Release Rollout & Changelog Dialog */}
       <dialog
@@ -499,7 +698,7 @@ export function ReleasesPanel() {
               <h2 id={editTitleId} style={{ fontSize: 18 }}>
                 调整版本灰度与说明 · 版本 {editing.versionName}（{ABI_LABELS[editing.abi] || editing.abi}）
               </h2>
-              <p className="mono" style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
+              <p className="mono" style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--adm-ink-3)' }}>
                 完整性校验码：{editing.sha256.slice(0, 24)}...
               </p>
             </div>

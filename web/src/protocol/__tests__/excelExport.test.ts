@@ -99,6 +99,6 @@ describe('pure-browser OOXML .xlsx generator (zero server storage)', () => {
 
     const stylesXml = files.get('xl/styles.xml')!;
     expect(stylesXml).toContain('微软雅黑');
-    expect(stylesXml).toContain('1E3A5F');
+    expect(stylesXml).toContain('18181B');
   });
 });

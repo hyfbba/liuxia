@@ -305,3 +305,141 @@ func TestLegacyRawPathsAndEnglishMetadataNormalizedToChinese(t *testing.T) {
 		t.Fatalf("expected 7 sparkline points, got %d", len(sum.Sparkline7d))
 	}
 }
+
+func TestTaiwanHKMacauOverseasCleaningAndBatchAndTrajectory(t *testing.T) {
+	// 1. Taiwan, Hong Kong, Macau & overseas normalization
+	if got := NormalizeProvince("新竹市"); got != "台湾省" {
+		t.Fatalf("expected 台湾省 for 新竹市, got %q", got)
+	}
+	if got := NormalizeProvince("台北市"); got != "台湾省" {
+		t.Fatalf("expected 台湾省 for 台北市, got %q", got)
+	}
+	if got := normalizeDisplayProvince("Taiwan", "Hsinchu"); got != "台湾省" {
+		t.Fatalf("expected 台湾省 for Taiwan/Hsinchu, got %q", got)
+	}
+	if got := normalizeDisplayProvince("中国香港", "九龙"); got != "香港特别行政区" {
+		t.Fatalf("expected 香港特别行政区 for 九龙, got %q", got)
+	}
+	if got := normalizeDisplayProvince("中国澳门", "澳门"); got != "澳门特别行政区" {
+		t.Fatalf("expected 澳门特别行政区 for 澳门, got %q", got)
+	}
+	if got := normalizeDisplayProvince("美国", "加利福尼亚"); got != "海外 · 美国" {
+		t.Fatalf("expected 海外 · 美国 for 美国/加利福尼亚, got %q", got)
+	}
+	if got := normalizeDisplayProvince("United States", "California"); got != "海外 · 美国" {
+		t.Fatalf("expected 海外 · 美国 for United States/California, got %q", got)
+	}
+	if got := normalizeCountry("China"); got != "中国" {
+		t.Fatalf("expected 中国 for China, got %q", got)
+	}
+	if got := normalizeISP("Chunghwa Telecom Co., Ltd."); got != "中华电信（台湾）" {
+		t.Fatalf("expected 中华电信（台湾）, got %q", got)
+	}
+	if got := normalizeISP("HKBN Enterprise Solutions"); got != "香港宽频" {
+		t.Fatalf("expected 香港宽频, got %q", got)
+	}
+	if got := normalizeBrowserName("MiuiBrowser/18.2"); got != "小米浏览器" {
+		t.Fatalf("expected 小米浏览器, got %q", got)
+	}
+	if got := humanizeActionDetail("web_visit", "/?download=arm64-v8a", ""); got != "下载安卓安装包" {
+		t.Fatalf("expected 下载安卓安装包 for /?download=arm64-v8a, got %q", got)
+	}
+	if got := normalizeDisplayCity("北京市", "北京市"); got != "" {
+		t.Fatalf("expected empty city when equal to province 北京市, got %q", got)
+	}
+	if got := normalizeDisplayCity("台湾省", "新竹市"); got != "新竹市" {
+		t.Fatalf("expected 新竹市 kept under 台湾省, got %q", got)
+	}
+
+	db, err := store.Open(filepath.Join(t.TempDir(), "analytics-v2.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() {
+		_, _ = db.SQL().Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+		_, _ = db.SQL().Exec(`PRAGMA journal_mode=DELETE;`)
+		_ = db.Close()
+	}()
+	svc := NewService(db)
+	svc.DisableRemoteGeoLookup()
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	// Seed an older Taiwan row BEFORE 410 Guangdong rows so we verify province filter does NOT miss rows beyond LIMIT 400
+	_, err = db.SQL().Exec(`
+		INSERT INTO usage_events (visitor_hash, ip, country, province, city, isp, event_type, client_type, app_version, path, os_name, browser_name, action_detail, created_at)
+		VALUES ('tw_user_1', '61.220.1.1', 'China', '新竹市', '新竹市', 'Chunghwa Telecom', 'download_click', 'mobile', '1.3.2', '/?download=arm64-v8a', '安卓 14', 'MiuiBrowser', '', ?);`,
+		now,
+	)
+	if err != nil {
+		t.Fatalf("seed tw row: %v", err)
+	}
+	_, err = db.SQL().Exec(`
+		INSERT INTO usage_events (visitor_hash, ip, country, province, city, isp, event_type, client_type, app_version, path, os_name, browser_name, action_detail, created_at)
+		VALUES ('tw_user_1', '61.220.1.1', 'China', '新竹市', '新竹市', 'Chunghwa Telecom', 'web_visit', 'mobile', '1.3.2', '/', '安卓系统（接口 35）', '流匣安卓端', '访问流匣官网首页', ?);`,
+		now,
+	)
+	if err != nil {
+		t.Fatalf("seed tw row 2: %v", err)
+	}
+	for i := 0; i < 405; i++ {
+		_, err = db.SQL().Exec(`
+			INSERT INTO usage_events (visitor_hash, ip, country, province, city, isp, event_type, client_type, app_version, path, os_name, browser_name, action_detail, created_at)
+			VALUES ('gd_bulk', '113.108.1.9', '中国', '广东省', '深圳市', '中国电信', 'web_visit', 'desktop', '', '/', '微软桌面系统', '谷歌内核浏览器', '访问流匣官网首页', ?);`,
+			now,
+		)
+		if err != nil {
+			t.Fatalf("seed bulk gd: %v", err)
+		}
+	}
+
+	// Verify DailyTrend counts download_click too
+	ov, err := svc.GetOverviewWithFilter(context.Background(), 7, "台湾省")
+	if err != nil {
+		t.Fatalf("GetOverviewWithFilter 台湾省: %v", err)
+	}
+	if len(ov.RecentVisits) != 2 {
+		t.Fatalf("expected 2 Taiwan visits even behind 405 newer rows, got %d", len(ov.RecentVisits))
+	}
+	if ov.RecentVisits[0].Country != "中国" || ov.RecentVisits[0].Province != "台湾省" || ov.RecentVisits[0].City != "新竹市" {
+		t.Fatalf("expected normalized 中国 / 台湾省 / 新竹市, got %+v", ov.RecentVisits[0])
+	}
+	var trendDl int64
+	for _, pt := range ov.DailyTrend {
+		trendDl += pt.Downloads
+	}
+	if trendDl != 1 {
+		t.Fatalf("expected DailyTrend to include download_click (=1), got %d", trendDl)
+	}
+
+	// Verify OSStats merges Android variants cleanly into 安卓系统
+	var androidSlices int
+	for _, o := range ov.OSStats {
+		if o.Label == "安卓 14" || o.Label == "安卓系统（接口 35）" {
+			t.Fatalf("expected Android variants merged into 安卓系统 in OSStats, got %+v", ov.OSStats)
+		}
+		if o.Label == "安卓系统" {
+			androidSlices++
+		}
+	}
+	if androidSlices != 1 {
+		t.Fatalf("expected exactly 1 merged 安卓系统 slice, got %+v", ov.OSStats)
+	}
+
+	// Verify Visitor Trajectory
+	traj, err := svc.GetVisitorTrajectory(context.Background(), "tw_user_1", "", 50)
+	if err != nil {
+		t.Fatalf("GetVisitorTrajectory: %v", err)
+	}
+	if len(traj) != 2 {
+		t.Fatalf("expected 2 trajectory rows for tw_user_1, got %d", len(traj))
+	}
+
+	// Verify BatchDeleteVisits
+	delCount, err := svc.BatchDeleteVisits(context.Background(), []int64{traj[0].ID, traj[1].ID})
+	if err != nil {
+		t.Fatalf("BatchDeleteVisits: %v", err)
+	}
+	if delCount != 2 {
+		t.Fatalf("expected 2 rows batch deleted, got %d", delCount)
+	}
+}

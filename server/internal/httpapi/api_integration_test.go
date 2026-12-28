@@ -32,6 +32,7 @@ func TestFullAdminAndClientLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	_, _ = db.SQL().Exec(`PRAGMA journal_mode=DELETE;`)
 	defer db.Close()
 
 	mgr := auth.NewManager(db, []byte("secret-32-bytes-0123456789abcdef"))
@@ -348,6 +349,7 @@ func TestSecurityAndRolloutEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	_, _ = db.SQL().Exec(`PRAGMA journal_mode=DELETE;`)
 	defer db.Close()
 
 	relSvc := release.NewService(db, filepath.Join(dataDir, "releases"))

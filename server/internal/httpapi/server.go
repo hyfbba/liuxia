@@ -122,6 +122,10 @@ func NewHandler(deps Deps) http.Handler {
 		}
 	}()
 
+	// Pure in-memory 100-event real-time ring buffer & SSE hub (0 disk bytes)
+	liveHub := NewLiveEventHub(100)
+	liveHub.Publish("admin", "服务端进程就绪", "零落盘实时事件流已启动", "success")
+
 	recordUsage := func(r *http.Request, eventType, clientType, appVersion, visitorSeed string) {
 		if deps.Analytics == nil {
 			return
@@ -198,6 +202,27 @@ func NewHandler(deps Deps) http.Handler {
 				},
 			)
 		}
+		if evType != "page_dwell" {
+			kind := "visit"
+			title := "官网新访问"
+			if evType == "download_click" {
+				kind = "download"
+				title = "点击下载安装包"
+			} else if evType == "transfer_enter" {
+				kind = "signal"
+				title = "进入网页互传"
+			} else if evType == "tool_use" {
+				kind = "visit"
+				title = "使用在线工具"
+			}
+			det := strings.TrimSpace(body.ActionDetail)
+			if det == "" {
+				det = ip
+			} else {
+				det = det + " · " + ip
+			}
+			liveHub.Publish(kind, title, det, "info")
+		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
@@ -205,7 +230,9 @@ func NewHandler(deps Deps) http.Handler {
 	if deps.Signaling != nil {
 		mux.HandleFunc("GET /api/v1/ws/signal", func(w http.ResponseWriter, r *http.Request) {
 			if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-				recordUsage(r, "signal_connect", r.URL.Query().Get("deviceType"), "", strings.TrimSpace(r.URL.Query().Get("clientId")))
+				devType := r.URL.Query().Get("deviceType")
+				recordUsage(r, "signal_connect", devType, "", strings.TrimSpace(r.URL.Query().Get("clientId")))
+				liveHub.Publish("signal", "局域网设备上线", fmt.Sprintf("终端类型 %s · %s", devType, extractClientIP(r, deps.Config.TrustProxy)), "info")
 			}
 			deps.Signaling.ServeWS(w, r)
 		})
@@ -214,6 +241,7 @@ func NewHandler(deps Deps) http.Handler {
 		mux.HandleFunc("GET /api/v1/ws/relay/{sessionId}", func(w http.ResponseWriter, r *http.Request) {
 			if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") && deps.Relay.Settings().RelayEnabled {
 				recordUsage(r, "relay_connect", "", "", "")
+				liveHub.Publish("relay", "建立跨网流式转发", "会话 "+r.PathValue("sessionId"), "warn")
 			}
 			deps.Relay.ServeWS(w, r)
 		})
@@ -275,6 +303,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			if isInitialDownloadRequest(r) {
 				recordUsage(r, "apk_download", "", rel.VersionName, "")
+				liveHub.Publish("download", "安装包拉取下载", fmt.Sprintf("v%s (%s) · %s", rel.VersionName, rel.ABI, extractClientIP(r, deps.Config.TrustProxy)), "success")
 			}
 			serveReleaseAPK(w, r, deps.Releases, rel)
 		})
@@ -296,6 +325,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			if isInitialDownloadRequest(r) {
 				recordUsage(r, "apk_download", "", rel.VersionName, "")
+				liveHub.Publish("download", "安装包拉取下载", fmt.Sprintf("v%s (%s) · %s", rel.VersionName, rel.ABI, extractClientIP(r, deps.Config.TrustProxy)), "success")
 			}
 			serveReleaseAPK(w, r, deps.Releases, rel)
 		})
@@ -450,6 +480,7 @@ func NewHandler(deps Deps) http.Handler {
 				return
 			}
 			recordUsage(r, "diagnostic_upload", "android", rep.AppVersion, "")
+			liveHub.Publish("diagnostic", "收到客户端诊断上报", fmt.Sprintf("%s · %s (%s)", saved.Category, saved.ErrorType, rep.AppVersion), "warn")
 			writeJSON(w, http.StatusAccepted, map[string]any{
 				"status":           "accepted",
 				"reportId":         saved.ID,
@@ -497,6 +528,7 @@ func NewHandler(deps Deps) http.Handler {
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   86400,
 		})
+		liveHub.Publish("admin", "管理员登录控制台", fmt.Sprintf("%s · %s", strings.TrimSpace(body.Username), ip), "info")
 		writeJSON(w, http.StatusOK, map[string]any{"username": strings.TrimSpace(body.Username)})
 	})
 
@@ -523,6 +555,85 @@ func NewHandler(deps Deps) http.Handler {
 
 	mux.Handle("GET /api/v1/admin/me", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"username": auth.AdminUserFromContext(r.Context())})
+	})))
+
+	mux.Handle("GET /api/v1/admin/sessions", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user := auth.AdminUserFromContext(r.Context())
+		info, err := deps.Auth.SessionInfo(r.Context(), user)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "查询会话状态失败")
+			return
+		}
+		writeJSON(w, http.StatusOK, info)
+	})))
+
+	mux.Handle("POST /api/v1/admin/sessions/revoke-others", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user := auth.AdminUserFromContext(r.Context())
+		curTok := ""
+		if c, err := r.Cookie(auth.SessionCookieName); err == nil {
+			curTok = c.Value
+		}
+		ip := extractClientIP(r, deps.Config.TrustProxy)
+		freshToken, nextVer, err := deps.Auth.RevokeOtherSessions(r.Context(), user, curTok, ip)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "吊销其他设备会话失败")
+			return
+		}
+		secureCookie := r.TLS != nil || (deps.Config.TrustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
+		http.SetCookie(w, &http.Cookie{
+			Name:     auth.SessionCookieName,
+			Value:    freshToken,
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   secureCookie,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   86400,
+		})
+		liveHub.Publish("admin", "已下线其他管理员会话", fmt.Sprintf("凭证版本升至 v%d · %s", nextVer, ip), "warn")
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "tokenVersion": nextVer})
+	})))
+
+	// Real-time Server-Sent Events (SSE) & JSON snapshot for Live Activity Stream (pure RAM, 0 disk bytes)
+	mux.Handle("GET /api/v1/admin/events/recent", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"events": liveHub.Recent()})
+	})))
+
+	mux.Handle("GET /api/v1/admin/events/stream", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeError(w, http.StatusInternalServerError, "当前连接不支持实时流")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+
+		snapshot, ch, unsub := liveHub.Subscribe()
+		defer unsub()
+
+		if b, err := json.Marshal(map[string]any{"events": snapshot}); err == nil {
+			_, _ = fmt.Fprintf(w, "event: snapshot\ndata: %s\n\n", b)
+			flusher.Flush()
+		}
+
+		keepalive := time.NewTicker(25 * time.Second)
+		defer keepalive.Stop()
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case ev := <-ch:
+				if b, err := json.Marshal(ev); err == nil {
+					_, _ = fmt.Fprintf(w, "event: activity\ndata: %s\n\n", b)
+					flusher.Flush()
+				}
+			case <-keepalive.C:
+				_, _ = fmt.Fprint(w, ": keepalive\n\n")
+				flusher.Flush()
+			}
+		}
 	})))
 
 	mux.Handle("PUT /api/v1/admin/credentials", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -840,6 +951,41 @@ func NewHandler(deps Deps) http.Handler {
 				return
 			}
 			writeJSON(w, http.StatusOK, ov)
+		})))
+
+		mux.Handle("GET /api/v1/admin/analytics/visitor", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			vh := strings.TrimSpace(r.URL.Query().Get("visitorHash"))
+			ip := strings.TrimSpace(r.URL.Query().Get("ip"))
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			visits, err := deps.Analytics.GetVisitorTrajectory(r.Context(), vh, ip, limit)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "查询访客历史轨迹失败")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"visits": visits})
+		})))
+
+		mux.Handle("POST /api/v1/admin/analytics/visits/batch-delete", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				IDs []int64 `json:"ids"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&body); err != nil {
+				writeError(w, http.StatusBadRequest, "批量删除参数格式无效")
+				return
+			}
+			if len(body.IDs) == 0 {
+				writeError(w, http.StatusBadRequest, "请至少勾选一条记录")
+				return
+			}
+			deleted, err := deps.Analytics.BatchDeleteVisits(r.Context(), body.IDs)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "批量删除访问记录失败")
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "analytics.visit.batch_delete", fmt.Sprintf("%d条", deleted), map[string]any{"deleted": deleted}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "批量清理访客记录", fmt.Sprintf("共删除 %d 条访问记录", deleted), "info")
+			writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "deleted": deleted})
 		})))
 
 		mux.Handle("DELETE /api/v1/admin/analytics/visits/{id}", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1344,6 +1490,31 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			parsed := telemetry.AnalyzeDiagnostic(body.Module, body.ErrorType, body.StackTrace, body.UserNote)
 			writeJSON(w, http.StatusOK, parsed)
+		})))
+
+		mux.Handle("POST /api/v1/admin/crashes/batch-status", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				IDs       []int64 `json:"ids"`
+				Status    string  `json:"status"`
+				AdminNote string  `json:"adminNote"`
+			}
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&body); err != nil {
+				writeError(w, http.StatusBadRequest, "批量处置参数格式无效")
+				return
+			}
+			if len(body.IDs) == 0 {
+				writeError(w, http.StatusBadRequest, "请先勾选需要处置的诊断记录")
+				return
+			}
+			affected, err := deps.Telemetry.BatchUpdateStatus(r.Context(), body.IDs, body.Status, body.AdminNote)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			user := auth.AdminUserFromContext(r.Context())
+			_ = deps.Auth.RecordAudit(r.Context(), user, "crash.batch_update", body.Status, map[string]any{"affected": affected, "status": body.Status}, extractClientIP(r, deps.Config.TrustProxy))
+			liveHub.Publish("admin", "批量处置客户端异常", fmt.Sprintf("更新 %d 条记录为 %s", affected, body.Status), "success")
+			writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "affected": affected})
 		})))
 
 		mux.Handle("PUT /api/v1/admin/crashes/{id}", requireAdmin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

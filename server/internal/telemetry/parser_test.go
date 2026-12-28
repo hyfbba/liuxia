@@ -39,6 +39,7 @@ func TestIngestClusteringAndStatusWorkflow(t *testing.T) {
 	}
 	defer func() {
 		_, _ = db.SQL().Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+		_, _ = db.SQL().Exec(`PRAGMA journal_mode=DELETE;`)
 		_ = db.Close()
 	}()
 

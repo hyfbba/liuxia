@@ -213,9 +213,15 @@ describe('website visual copy compliance and mandatory UX safeguards', () => {
     expect(componentsCss).not.toContain('.admin-kpi-dot');
     expect(layoutCss).not.toContain('.admin-nav-btn[aria-current="page"]::before');
     expect(layoutCss).toContain('max-inline-size: none');
+    // Guard against electric Tailwind blue (#2563eb) and right-edge province clipping regressions
+    expect(layoutCss).not.toContain('#2563eb');
+    expect(componentsCss).not.toContain('#2563eb');
+    expect(componentsCss).toContain('.admin-prov-btn');
+    expect(componentsCss).toContain('grid-template-columns: minmax(0, 1fr)');
     for (const file of adminFiles) {
       const src = fs.readFileSync(file, 'utf8');
       expect(src, `${path.basename(file)} should not render decorative admin-kpi-dot`).not.toContain('admin-kpi-dot');
+      expect(src, `${path.basename(file)} should not use electric AI blue #2563eb`).not.toContain('#2563eb');
     }
   });
 });

@@ -1,12 +1,38 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, formatLocalTime, type AnnouncementInfo } from '../../api/client';
 import { IconBell } from '../../components/Icons';
 
 const LEVEL_META = {
-  info: { label: '常规通知', cls: 'badge-accent' },
-  warning: { label: '重要提醒', cls: 'badge-warning' },
-  urgent: { label: '紧急维护', cls: 'badge-danger' }
+  info: { label: '常规通知', cls: 'badge-accent', bg: '#f3f2ee', border: '#d4d1c7', fg: '#18181b' },
+  warning: { label: '重要提醒', cls: 'badge-warning', bg: '#faf4ea', border: '#e6cfa8', fg: '#9a6523' },
+  urgent: { label: '紧急维护', cls: 'badge-danger', bg: '#fdf2f2', border: '#f5c6c6', fg: '#b91c1c' }
 };
+
+const QUICK_TEMPLATES: Array<{
+  name: string;
+  level: 'info' | 'warning' | 'urgent';
+  title: string;
+  content: string;
+}> = [
+  {
+    name: '新版本发布',
+    level: 'info',
+    title: '流匣新版正式上线，千兆局域网极速直传更稳定',
+    content: '推荐升级至最新官方版本，已优化大文件分片直传速度与双端扫码配对体验，点击官网下载即可覆盖安装。'
+  },
+  {
+    name: '传输提速提示',
+    level: 'warning',
+    title: '同网极速互传建议连接 5GHz Wi-Fi 频段',
+    content: '电脑与手机处于同一局域网时文件点对点直传，不经过服务器、零流量消耗；关闭路由 AP 隔离即可跑满千兆内网速率。'
+  },
+  {
+    name: '系统维护公告',
+    level: 'urgent',
+    title: '服务端例行安全升级通知（不影响局域网直传）',
+    content: '系统将于今晚进行短时例行维护，跨网中继服务可能短暂停顿 1 分钟，同局域网设备互传与本地文档工具全程不受影响。'
+  }
+];
 
 export function AnnouncementsPanel() {
   const [list, setList] = useState<AnnouncementInfo[]>([]);
@@ -15,10 +41,12 @@ export function AnnouncementsPanel() {
   const [content, setContent] = useState('');
   const [level, setLevel] = useState<'info' | 'warning' | 'urgent'>('info');
   const [targetVersion, setTargetVersion] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'offline'>('all');
   const [busy, setBusy] = useState(false);
   const [rowBusyId, setRowBusyId] = useState<number | null>(null);
   const [tip, setTip] = useState('');
   const [error, setError] = useState('');
+  const formCardRef = useRef<HTMLElement | null>(null);
 
   const load = () => {
     api
@@ -47,6 +75,7 @@ export function AnnouncementsPanel() {
     setTargetVersion(item.targetVersion || '');
     setTip('');
     setError('');
+    formCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -123,18 +152,27 @@ export function AnnouncementsPanel() {
   };
 
   const activeCount = list.filter((a) => a.enabled).length;
+  const filteredList = useMemo(() => {
+    if (statusFilter === 'active') return list.filter((a) => a.enabled);
+    if (statusFilter === 'offline') return list.filter((a) => !a.enabled);
+    return list;
+  }, [list, statusFilter]);
+
+  const previewMeta = LEVEL_META[level] || LEVEL_META.info;
+  const previewTitle = title.trim() || '（输入标题后在此处实时预览效果）';
+  const previewContent = content.trim() || '在此输入公告正文，右侧将同步展示官网顶部横幅与安卓客户端通知卡片的真实排版。';
 
   return (
     <div className="admin-stack">
       <header className="admin-page-hero">
         <div className="admin-hero-title-group">
-          <span className="admin-hero-icon" data-tone="celadon">
-            <IconBell size={20} />
+          <span className="admin-hero-icon">
+            <IconBell size={19} />
           </span>
           <div>
-            <h1 className="admin-hero-title">全局公告与客户端通知</h1>
+            <h1 className="admin-hero-title">全局公告与双端实时通知</h1>
             <p className="admin-hero-sub">
-              发布版本更新提醒、局域网使用贴士或维护通告，官网顶部与安卓客户端实时拉取展示
+              内置常用场景模板与双端实时排版预览，发布后官网顶部横幅与安卓客户端即刻拉取生效
             </p>
           </div>
         </div>
@@ -145,95 +183,192 @@ export function AnnouncementsPanel() {
         </div>
       </header>
 
-      <section className="admin-card">
-        <div className="admin-card-head">
-          <div>
-            <h2 className="admin-card-title">{editingId !== null ? `编辑公告 #${editingId}` : '发布新公告'}</h2>
-            <p className="admin-card-sub">保存后无需重启服务，所有端侧将在下次刷新时即时同步</p>
+      {/* Form + Dual-End Live Preview Split */}
+      <div className="admin-workbench-grid">
+        <section ref={formCardRef} className="admin-card">
+          <div className="admin-card-head">
+            <div>
+              <h2 className="admin-card-title">{editingId !== null ? `编辑公告 #${editingId}` : '发布新公告'}</h2>
+              <p className="admin-card-sub">支持套用快捷模板，保存后无需重启服务即可同步两端</p>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {QUICK_TEMPLATES.map((tpl) => (
+                <button
+                  key={tpl.name}
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setTitle(tpl.title);
+                    setContent(tpl.content);
+                    setLevel(tpl.level);
+                  }}
+                >
+                  套用：{tpl.name}
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
-        <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 14 }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}>
+
+          <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 14 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: 12 }}>
+              <div className="field">
+                <label htmlFor="ann-title">公告标题</label>
+                <input
+                  id="ann-title"
+                  className="input"
+                  required
+                  placeholder="例如：流匣新版正式发布，局域网传速再升级"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="ann-level">紧急等级</label>
+                <select
+                  id="ann-level"
+                  className="select"
+                  value={level}
+                  onChange={(e) => setLevel(e.target.value as 'info' | 'warning' | 'urgent')}
+                >
+                  <option value="info">常规通知（中性石色）</option>
+                  <option value="warning">重要提醒（暖琥珀）</option>
+                  <option value="urgent">紧急维护（警示红）</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="ann-ver">目标版本（选填）</label>
+                <input
+                  id="ann-ver"
+                  className="input"
+                  placeholder="留空对全部版本与网页生效"
+                  value={targetVersion}
+                  onChange={(e) => setTargetVersion(e.target.value)}
+                />
+              </div>
+            </div>
+
             <div className="field">
-              <label htmlFor="ann-title">公告标题</label>
-              <input
-                id="ann-title"
-                className="input"
+              <label htmlFor="ann-content">公告正文</label>
+              <textarea
+                id="ann-content"
+                className="textarea"
+                rows={4}
                 required
-                placeholder="例如：流匣新版正式发布，局域网传速再升级"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                placeholder="输入清晰简洁的中文说明内容..."
+                value={content}
+                onChange={(e) => setContent(e.target.value)}
               />
             </div>
-            <div className="field">
-              <label htmlFor="ann-level">紧急等级</label>
-              <select
-                id="ann-level"
-                className="select"
-                value={level}
-                onChange={(e) => setLevel(e.target.value as 'info' | 'warning' | 'urgent')}
-              >
-                <option value="info">常规通知（中性）</option>
-                <option value="warning">重要提醒（琥珀）</option>
-                <option value="urgent">紧急维护（红）</option>
-              </select>
-            </div>
-            <div className="field">
-              <label htmlFor="ann-ver">目标版本（选填）</label>
-              <input
-                id="ann-ver"
-                className="input"
-                placeholder="留空对全部版本与网页生效"
-                value={targetVersion}
-                onChange={(e) => setTargetVersion(e.target.value)}
-              />
-            </div>
-          </div>
 
-          <div className="field">
-            <label htmlFor="ann-content">公告正文</label>
-            <textarea
-              id="ann-content"
-              className="textarea"
-              rows={3}
-              required
-              placeholder="输入清晰简洁的中文说明内容..."
-              value={content}
-              onChange={(e) => setContent(e.target.value)}
-            />
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <button type="submit" className="btn btn-primary" disabled={busy}>
-              {busy ? '保存中...' : editingId !== null ? '保存修改' : '立即发布公告'}
-            </button>
-            {editingId !== null && (
-              <button type="button" className="btn btn-secondary" onClick={resetForm}>
-                取消编辑
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <button type="submit" className="btn btn-primary" disabled={busy}>
+                {busy ? '保存中...' : editingId !== null ? '保存修改' : '立即发布公告'}
               </button>
-            )}
-          </div>
-          {tip && <div className="notice-banner notice-banner-success">{tip}</div>}
-          {error && <div className="notice-banner notice-banner-danger">{error}</div>}
-        </form>
-      </section>
+              {editingId !== null && (
+                <button type="button" className="btn btn-secondary" onClick={resetForm}>
+                  取消编辑
+                </button>
+              )}
+            </div>
+            {tip && <div className="notice-banner notice-banner-success">{tip}</div>}
+            {error && <div className="notice-banner notice-banner-danger">{error}</div>}
+          </form>
+        </section>
 
+        {/* Live Dual-End Preview Panel */}
+        <section className="admin-card">
+          <div className="admin-card-head">
+            <div>
+              <h2 className="admin-card-title">双端展示实时预览</h2>
+              <p className="admin-card-sub">随编辑内容同步刷新</p>
+            </div>
+            <span className="admin-card-pill">{previewMeta.label}</span>
+          </div>
+
+          <div style={{ display: 'grid', gap: 14 }}>
+            <div style={{ display: 'grid', gap: 6 }}>
+              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--adm-ink-2)' }}>官网顶部横幅预览</span>
+              <div
+                style={{
+                  padding: '10px 14px',
+                  borderRadius: 9,
+                  background: previewMeta.bg,
+                  border: `1px solid ${previewMeta.border}`,
+                  color: previewMeta.fg,
+                  fontSize: 12.5,
+                  lineHeight: 1.5
+                }}
+              >
+                <strong style={{ marginInlineEnd: 8 }}>{previewTitle}</strong>
+                <span style={{ opacity: 0.85 }}>{previewContent}</span>
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gap: 6 }}>
+              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--adm-ink-2)' }}>安卓客户端通知卡片预览</span>
+              <div
+                style={{
+                  padding: '14px 16px',
+                  borderRadius: 14,
+                  background: 'var(--adm-surface-soft)',
+                  border: '1px solid var(--adm-border)',
+                  display: 'grid',
+                  gap: 8
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <span className={`badge ${previewMeta.cls}`}>{previewMeta.label}</span>
+                  <span style={{ fontSize: 11, color: 'var(--adm-ink-3)' }}>
+                    {targetVersion.trim() ? `定向 v${targetVersion.trim()}` : '全版本推送'}
+                  </span>
+                </div>
+                <strong style={{ fontSize: 14, color: 'var(--adm-ink)' }}>{previewTitle}</strong>
+                <p style={{ margin: 0, fontSize: 12.5, color: 'var(--adm-ink-2)', lineHeight: 1.6 }}>
+                  {previewContent}
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Published Announcements List with Filter */}
       <section className="admin-card">
         <div className="admin-card-head">
-          <h2 className="admin-card-title">已发布公告列表（{list.length}）</h2>
+          <h2 className="admin-card-title">已发布公告列表（{filteredList.length}）</h2>
+          <div className="admin-segmented" role="group" aria-label="按展示状态筛选">
+            {(
+              [
+                ['all', `全部 (${list.length})`],
+                ['active', `展示中 (${activeCount})`],
+                ['offline', `已下线 (${list.length - activeCount})`]
+              ] as const
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                className="admin-segmented-btn"
+                aria-pressed={statusFilter === k}
+                onClick={() => setStatusFilter(k)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
+
         <div style={{ display: 'grid', gap: 10 }}>
-          {list.map((item) => {
+          {filteredList.map((item) => {
             const meta = LEVEL_META[item.level] || LEVEL_META.info;
             const isRowBusy = rowBusyId === item.id;
             return (
               <div
                 key={item.id}
                 style={{
-                  padding: '16px 18px',
-                  borderRadius: 12,
-                  background: '#faf9f6',
-                  border: '1px solid rgba(17,18,21,0.075)',
+                  padding: '15px 18px',
+                  borderRadius: 10,
+                  background: 'var(--adm-surface-soft)',
+                  border: '1px solid var(--adm-border)',
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'flex-start',
@@ -249,9 +384,9 @@ export function AnnouncementsPanel() {
                     </span>
                     {item.targetVersion && <span className="badge">限定版本 {item.targetVersion}</span>}
                   </div>
-                  <div style={{ fontSize: 15.5, fontWeight: 600 }}>{item.title}</div>
-                  <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ink-secondary)' }}>{item.content}</p>
-                  <div className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+                  <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--adm-ink)' }}>{item.title}</div>
+                  <p style={{ margin: 0, fontSize: 13.5, color: 'var(--adm-ink-2)' }}>{item.content}</p>
+                  <div className="mono" style={{ fontSize: 12, color: 'var(--adm-ink-3)' }}>
                     更新于 {formatLocalTime(item.updatedAt)}
                   </div>
                 </div>
@@ -269,7 +404,7 @@ export function AnnouncementsPanel() {
               </div>
             );
           })}
-          {list.length === 0 && <div className="admin-empty-state">当前尚未发布任何全局公告</div>}
+          {filteredList.length === 0 && <div className="admin-empty-state">暂无符合筛选条件的全局公告</div>}
         </div>
       </section>
     </div>

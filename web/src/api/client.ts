@@ -122,6 +122,31 @@ export interface AuditLogInfo {
   createdAt: string;
 }
 
+export interface LiveEventInfo {
+  id: number;
+  kind: 'visit' | 'download' | 'signal' | 'relay' | 'diagnostic' | 'admin' | string;
+  level: 'info' | 'success' | 'warn' | string;
+  title: string;
+  detail: string;
+  createdAt: string;
+}
+
+export interface AdminSessionEntry {
+  id: string;
+  username: string;
+  ip: string;
+  lastSeenAt: string;
+  expiresAt: string;
+}
+
+export interface AdminSessionSummary {
+  username: string;
+  tokenVersion: number;
+  lastLoginAt: string;
+  activeCount: number;
+  sessions: AdminSessionEntry[];
+}
+
 export interface RelaySettingsInfo {
   relayEnabled: boolean;
   maxConcurrentSessions: number;
@@ -464,6 +489,25 @@ export const api = {
     }),
   adminDeleteVisit: (id: number) =>
     requestJSON<{ status: string }>(`/api/v1/admin/analytics/visits/${id}`, { method: 'DELETE' }),
+  adminBatchDeleteVisits: (ids: number[]) =>
+    requestJSON<{ status: string; deleted: number }>('/api/v1/admin/analytics/visits/batch-delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids })
+    }),
+  adminVisitorTrajectory: (visitorHash?: string, ip?: string, limit = 80) => {
+    const sp = new URLSearchParams();
+    if (visitorHash) sp.set('visitorHash', visitorHash);
+    if (ip) sp.set('ip', ip);
+    sp.set('limit', String(limit));
+    return requestJSON<{ visits: RecentVisitInfo[] }>(`/api/v1/admin/analytics/visitor?${sp.toString()}`);
+  },
+  adminRecentEvents: () => requestJSON<{ events: LiveEventInfo[] }>('/api/v1/admin/events/recent'),
+  adminSessions: () => requestJSON<AdminSessionSummary>('/api/v1/admin/sessions'),
+  adminRevokeOtherSessions: () =>
+    requestJSON<{ status: string; tokenVersion: number }>('/api/v1/admin/sessions/revoke-others', {
+      method: 'POST'
+    }),
   adminClearAnalytics: (body: {
     mode: 'all' | 'older_than' | 'ip';
     olderThanDays?: number;
@@ -555,6 +599,12 @@ export const api = {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status, adminNote })
+    }),
+  adminBatchUpdateCrashes: (ids: number[], status: string, adminNote: string) =>
+    requestJSON<{ status: string; affected: number }>('/api/v1/admin/crashes/batch-status', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids, status, adminNote })
     }),
   adminUpdateCrashGroupStatus: (fp: string, status: string, adminNote: string) =>
     requestJSON<{ status: string; affected: number }>(`/api/v1/admin/crashes/groups/${encodeURIComponent(fp)}`, {

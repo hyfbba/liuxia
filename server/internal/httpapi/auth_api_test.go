@@ -21,6 +21,7 @@ func TestAdminLoginSessionAuditAndLogout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
+	_, _ = db.SQL().Exec(`PRAGMA journal_mode=DELETE;`)
 	defer db.Close()
 
 	mgr := auth.NewManager(db, []byte("0123456789abcdef0123456789abcdef"))

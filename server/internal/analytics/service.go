@@ -391,7 +391,7 @@ func (s *Service) GetOverviewWithFilter(ctx context.Context, days int, provinceF
 		SELECT substr(datetime(created_at, '+8 hours'), 1, 10) AS day,
 		       COUNT(DISTINCT visitor_hash),
 		       COUNT(*),
-		       COALESCE(SUM(CASE WHEN event_type = 'apk_download' THEN 1 ELSE 0 END), 0)
+		       COALESCE(SUM(CASE WHEN event_type IN ('apk_download', 'download_click') THEN 1 ELSE 0 END), 0)
 		FROM usage_events
 		WHERE created_at >= ?
 		GROUP BY day
@@ -542,7 +542,7 @@ func (s *Service) GetOverviewWithFilter(ctx context.Context, days int, provinceF
 
 	// 4c. OS / Browser / Referrer / Screen Resolution / Action breakdowns (normalized to pure Chinese & merged)
 	ov.OSStats = s.queryNormalizedUniqueBreakdown(ctx, `
-		SELECT os_name, visitor_hash FROM usage_events WHERE os_name <> '';`, normalizeOSName, 8)
+		SELECT os_name, visitor_hash FROM usage_events WHERE os_name <> '';`, normalizeOSAggregate, 8)
 	ov.BrowserStats = s.queryNormalizedUniqueBreakdown(ctx, `
 		SELECT browser_name, visitor_hash FROM usage_events WHERE browser_name <> '';`, normalizeBrowserName, 8)
 	ov.ReferrerStats = s.queryNormalizedCountBreakdown(ctx, `
@@ -568,8 +568,12 @@ func (s *Service) GetOverviewWithFilter(ctx context.Context, days int, provinceF
 		{Key: "convert", Label: "下载或使用客户端", Count: fDownloadOrApp},
 	}
 
-	// 5. Recent visits list (latest 100, optionally filtered by normalized province server-side)
+	// 5. Recent visits list (latest 100; when filtering by normalized province, scan deeply without truncating at 400)
 	prov := strings.TrimSpace(provinceFilter)
+	scanLimit := 400
+	if prov != "" {
+		scanLimit = 5000
+	}
 	vRows, err := s.db.SQL().QueryContext(ctx, `
 		SELECT u.id, u.visitor_hash, u.ip, u.country, u.province, u.city, u.isp, u.event_type, u.client_type, u.app_version, u.path,
 		       u.os_name, u.browser_name, u.device_model, u.screen_res, u.referrer_host, u.language, u.timezone, u.network_type, u.hardware_spec, u.dwell_sec, u.action_detail,
@@ -577,7 +581,7 @@ func (s *Service) GetOverviewWithFilter(ctx context.Context, days int, provinceF
 		       u.created_at
 		FROM usage_events u
 		ORDER BY u.id DESC
-		LIMIT 400;`)
+		LIMIT ?;`, scanLimit)
 	if err != nil {
 		return ov, err
 	}
@@ -590,18 +594,7 @@ func (s *Service) GetOverviewWithFilter(ctx context.Context, days int, provinceF
 			&v.Language, &v.Timezone, &v.NetworkType, &v.HardwareSpec, &v.DwellSec, &v.ActionDetail,
 			&v.VisitCount, &v.CreatedAt,
 		); err == nil {
-			v.Province = normalizeDisplayProvince(v.Country, v.Province)
-			v.City = normalizeDisplayCity(v.City)
-			v.ISP = normalizeISP(v.ISP)
-			v.OSName = normalizeOSName(v.OSName)
-			v.BrowserName = normalizeBrowserName(v.BrowserName)
-			v.DeviceModel = normalizeDeviceModel(v.DeviceModel)
-			v.ReferrerHost = normalizeReferrerLabel(v.ReferrerHost)
-			v.Language = normalizeLanguage(v.Language)
-			v.Timezone = normalizeTimezone(v.Timezone)
-			v.NetworkType = normalizeNetwork(v.NetworkType)
-			v.HardwareSpec = normalizeHardwareSpec(v.HardwareSpec)
-			v.ActionDetail = humanizeActionDetail(v.EventType, v.Path, v.ActionDetail)
+			normalizeRecentVisit(&v)
 			if prov != "" && v.Province != prov {
 				continue
 			}
@@ -613,7 +606,130 @@ func (s *Service) GetOverviewWithFilter(ctx context.Context, days int, provinceF
 	}
 	vRows.Close()
 
+	// Sync normalized province count so KPI matches deduplicated Taiwan/HK/overseas grouping
+	var normProvCount int64
+	for _, ps := range ov.ProvinceStats {
+		if ps.Province != "" && ps.Province != "解析中" && ps.Province != "局域网" && ps.Province != "未知地区" {
+			normProvCount++
+		}
+	}
+	ov.Summary.ProvinceCount = normProvCount
+
 	return ov, nil
+}
+
+func (s *Service) BatchDeleteVisits(ctx context.Context, ids []int64) (int64, error) {
+	if s == nil || s.db == nil || len(ids) == 0 {
+		return 0, nil
+	}
+	clean := make([]any, 0, len(ids))
+	placeholders := make([]string, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		clean = append(clean, id)
+		placeholders = append(placeholders, "?")
+		if len(clean) >= 500 {
+			break
+		}
+	}
+	if len(clean) == 0 {
+		return 0, nil
+	}
+	query := `DELETE FROM usage_events WHERE id IN (` + strings.Join(placeholders, ",") + `);`
+	res, err := s.db.SQL().ExecContext(ctx, query, clean...)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+func (s *Service) GetVisitorTrajectory(ctx context.Context, visitorHash, ip string, limit int) ([]RecentVisit, error) {
+	if s == nil || s.db == nil {
+		return []RecentVisit{}, nil
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 80
+	}
+	vh := strings.TrimSpace(visitorHash)
+	cleanIP := strings.TrimSpace(ip)
+	if vh == "" && cleanIP == "" {
+		return []RecentVisit{}, nil
+	}
+	var rows *sql.Rows
+	var err error
+	if vh != "" {
+		rows, err = s.db.SQL().QueryContext(ctx, `
+			SELECT u.id, u.visitor_hash, u.ip, u.country, u.province, u.city, u.isp, u.event_type, u.client_type, u.app_version, u.path,
+			       u.os_name, u.browser_name, u.device_model, u.screen_res, u.referrer_host, u.language, u.timezone, u.network_type, u.hardware_spec, u.dwell_sec, u.action_detail,
+			       (SELECT COUNT(*) FROM usage_events u2 WHERE u2.visitor_hash = u.visitor_hash) AS vcnt,
+			       u.created_at
+			FROM usage_events u
+			WHERE u.visitor_hash = ?
+			ORDER BY u.id DESC
+			LIMIT ?;`, vh, limit)
+	} else {
+		rows, err = s.db.SQL().QueryContext(ctx, `
+			SELECT u.id, u.visitor_hash, u.ip, u.country, u.province, u.city, u.isp, u.event_type, u.client_type, u.app_version, u.path,
+			       u.os_name, u.browser_name, u.device_model, u.screen_res, u.referrer_host, u.language, u.timezone, u.network_type, u.hardware_spec, u.dwell_sec, u.action_detail,
+			       (SELECT COUNT(*) FROM usage_events u2 WHERE u2.visitor_hash = u.visitor_hash) AS vcnt,
+			       u.created_at
+			FROM usage_events u
+			WHERE u.ip = ?
+			ORDER BY u.id DESC
+			LIMIT ?;`, cleanIP, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]RecentVisit, 0, 16)
+	for rows.Next() {
+		var v RecentVisit
+		if err := rows.Scan(
+			&v.ID, &v.VisitorHash, &v.IP, &v.Country, &v.Province, &v.City, &v.ISP,
+			&v.EventType, &v.ClientType, &v.AppVersion, &v.Path,
+			&v.OSName, &v.BrowserName, &v.DeviceModel, &v.ScreenRes, &v.ReferrerHost,
+			&v.Language, &v.Timezone, &v.NetworkType, &v.HardwareSpec, &v.DwellSec, &v.ActionDetail,
+			&v.VisitCount, &v.CreatedAt,
+		); err == nil {
+			normalizeRecentVisit(&v)
+			out = append(out, v)
+		}
+	}
+	return out, rows.Err()
+}
+
+func normalizeRecentVisit(v *RecentVisit) {
+	rawProv := v.Province
+	v.Province = normalizeDisplayProvince(v.Country, rawProv)
+	v.Country = normalizeCountry(v.Country)
+	if v.Province == "台湾省" || v.Province == "香港特别行政区" || v.Province == "澳门特别行政区" {
+		v.Country = "中国"
+	}
+	cityCandidate := v.City
+	if strings.TrimSpace(cityCandidate) == "" && strings.TrimSpace(rawProv) != "" && rawProv != v.Province && !isPureASCII(rawProv) {
+		cityCandidate = rawProv
+	}
+	v.City = normalizeDisplayCity(v.Province, cityCandidate)
+	v.ISP = normalizeISP(v.ISP)
+	v.OSName = normalizeOSName(v.OSName)
+	v.BrowserName = normalizeBrowserName(v.BrowserName)
+	v.DeviceModel = normalizeDeviceModel(v.DeviceModel)
+	v.ReferrerHost = normalizeReferrerLabel(v.ReferrerHost)
+	v.Language = normalizeLanguage(v.Language)
+	v.Timezone = normalizeTimezone(v.Timezone)
+	v.NetworkType = normalizeNetwork(v.NetworkType)
+	v.HardwareSpec = normalizeHardwareSpec(v.HardwareSpec)
+	v.ActionDetail = humanizeActionDetail(v.EventType, v.Path, v.ActionDetail)
 }
 
 func (s *Service) DeleteVisit(ctx context.Context, id int64) error {
@@ -864,6 +980,18 @@ func (s *Service) queryIPAPI(ip string) (GeoInfo, bool) {
 	}, true
 }
 
+var cnProvincesSet = map[string]struct{}{
+	"北京市": {}, "天津市": {}, "上海市": {}, "重庆市": {},
+	"河北省": {}, "山西省": {}, "辽宁省": {}, "吉林省": {}, "黑龙江省": {},
+	"江苏省": {}, "浙江省": {}, "安徽省": {}, "福建省": {}, "江西省": {},
+	"山东省": {}, "河南省": {}, "湖北省": {}, "湖南省": {}, "广东省": {},
+	"海南省": {}, "四川省": {}, "贵州省": {}, "云南省": {}, "陕西省": {},
+	"甘肃省": {}, "青海省": {}, "台湾省": {},
+	"内蒙古自治区": {}, "广西壮族自治区": {}, "西藏自治区": {},
+	"宁夏回族自治区": {}, "新疆维吾尔自治区": {},
+	"香港特别行政区": {}, "澳门特别行政区": {},
+}
+
 func NormalizeProvince(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -875,13 +1003,121 @@ func NormalizeProvince(raw string) string {
 		"江苏": "江苏省", "浙江": "浙江省", "安徽": "安徽省", "福建": "福建省", "江西": "江西省",
 		"山东": "山东省", "河南": "河南省", "湖北": "湖北省", "湖南": "湖南省", "广东": "广东省",
 		"海南": "海南省", "四川": "四川省", "贵州": "贵州省", "云南": "云南省", "陕西": "陕西省",
-		"甘肃": "甘肃省", "青海": "青海省", "台湾": "台湾省",
+		"甘肃": "甘肃省", "青海": "青海省",
 		"内蒙古": "内蒙古自治区", "广西": "广西壮族自治区", "西藏": "西藏自治区",
 		"宁夏": "宁夏回族自治区", "新疆": "新疆维吾尔自治区",
-		"香港": "香港特别行政区", "澳门": "澳门特别行政区",
+		// 台湾省及全部地级市县（简繁）
+		"台湾": "台湾省", "臺灣": "台湾省", "臺灣省": "台湾省",
+		"台北": "台湾省", "台北市": "台湾省", "臺北": "台湾省", "臺北市": "台湾省",
+		"新北": "台湾省", "新北市": "台湾省",
+		"桃园": "台湾省", "桃园市": "台湾省", "桃園": "台湾省", "桃園市": "台湾省",
+		"台中": "台湾省", "台中市": "台湾省", "臺中": "台湾省", "臺中市": "台湾省",
+		"台南": "台湾省", "台南市": "台湾省", "臺南": "台湾省", "臺南市": "台湾省",
+		"高雄": "台湾省", "高雄市": "台湾省",
+		"基隆": "台湾省", "基隆市": "台湾省",
+		"新竹": "台湾省", "新竹市": "台湾省", "新竹县": "台湾省", "新竹縣": "台湾省",
+		"嘉义": "台湾省", "嘉义市": "台湾省", "嘉义县": "台湾省", "嘉義": "台湾省", "嘉義市": "台湾省", "嘉義縣": "台湾省",
+		"苗栗": "台湾省", "苗栗县": "台湾省", "苗栗縣": "台湾省",
+		"彰化": "台湾省", "彰化县": "台湾省", "彰化縣": "台湾省",
+		"南投": "台湾省", "南投县": "台湾省", "南投縣": "台湾省",
+		"云林": "台湾省", "云林县": "台湾省", "雲林": "台湾省", "雲林縣": "台湾省",
+		"屏东": "台湾省", "屏东县": "台湾省", "屏東": "台湾省", "屏東縣": "台湾省",
+		"宜兰": "台湾省", "宜兰县": "台湾省", "宜蘭": "台湾省", "宜蘭縣": "台湾省",
+		"花莲": "台湾省", "花莲县": "台湾省", "花蓮": "台湾省", "花蓮縣": "台湾省",
+		"台东": "台湾省", "台东县": "台湾省", "臺東": "台湾省", "臺東縣": "台湾省",
+		"澎湖": "台湾省", "澎湖县": "台湾省", "澎湖縣": "台湾省",
+		"金门": "台湾省", "金门县": "台湾省", "金門": "台湾省", "金門縣": "台湾省",
+		"连江": "台湾省", "连江县": "台湾省", "連江": "台湾省", "連江縣": "台湾省",
+		// 香港特别行政区与分区
+		"香港": "香港特别行政区", "中国香港": "香港特别行政区", "香港岛": "香港特别行政区",
+		"九龙": "香港特别行政区", "九龍": "香港特别行政区", "新界": "香港特别行政区",
+		"中西区": "香港特别行政区", "湾仔": "香港特别行政区", "湾仔区": "香港特别行政区",
+		"葵青": "香港特别行政区", "葵青区": "香港特别行政区", "沙田": "香港特别行政区", "沙田区": "香港特别行政区",
+		"油尖旺": "香港特别行政区", "油尖旺区": "香港特别行政区", "元朗": "香港特别行政区", "元朗区": "香港特别行政区",
+		"屯门": "香港特别行政区", "屯门区": "香港特别行政区", "观塘": "香港特别行政区", "观塘区": "香港特别行政区",
+		// 澳门特别行政区
+		"澳门": "澳门特别行政区", "澳門": "澳门特别行政区", "中国澳门": "澳门特别行政区",
+		"氹仔": "澳门特别行政区", "路环": "澳门特别行政区",
 	}
 	if v, ok := aliases[s]; ok {
 		return v
+	}
+	l := strings.ToLower(s)
+	enAliases := map[string]string{
+		"taiwan": "台湾省", "taipei": "台湾省", "taipei city": "台湾省", "new taipei": "台湾省",
+		"taoyuan": "台湾省", "taichung": "台湾省", "tainan": "台湾省", "kaohsiung": "台湾省",
+		"hsinchu": "台湾省", "hsinchu city": "台湾省", "hsinchu county": "台湾省",
+		"keelung": "台湾省", "chiayi": "台湾省", "miaoli": "台湾省", "changhua": "台湾省",
+		"nantou": "台湾省", "yunlin": "台湾省", "pingtung": "台湾省", "yilan": "台湾省",
+		"hualien": "台湾省", "taitung": "台湾省", "penghu": "台湾省", "kinmen": "台湾省",
+		"hong kong": "香港特别行政区", "kowloon": "香港特别行政区", "new territories": "香港特别行政区",
+		"central and western": "香港特别行政区", "wan chai": "香港特别行政区", "sha tin": "香港特别行政区",
+		"macau": "澳门特别行政区", "macao": "澳门特别行政区",
+	}
+	if v, ok := enAliases[l]; ok {
+		return v
+	}
+	return s
+}
+
+func normalizeCountry(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	l := strings.ToLower(s)
+	switch l {
+	case "china", "cn", "prc", "中国", "中国大陆", "中国台湾", "中国香港", "中国澳门",
+		"taiwan", "台湾", "台湾省", "hong kong", "香港", "香港特别行政区", "macau", "macao", "澳门", "澳门特别行政区":
+		return "中国"
+	case "united states", "usa", "us", "united states of america":
+		return "美国"
+	case "japan", "jp":
+		return "日本"
+	case "south korea", "korea", "republic of korea", "kr":
+		return "韩国"
+	case "singapore", "sg":
+		return "新加坡"
+	case "united kingdom", "uk", "great britain", "gb":
+		return "英国"
+	case "germany", "de":
+		return "德国"
+	case "france", "fr":
+		return "法国"
+	case "belgium", "be":
+		return "比利时"
+	case "mexico", "mx":
+		return "墨西哥"
+	case "canada", "ca":
+		return "加拿大"
+	case "australia", "au":
+		return "澳大利亚"
+	case "netherlands", "nl":
+		return "荷兰"
+	case "russia", "russian federation", "ru":
+		return "俄罗斯"
+	case "india", "in":
+		return "印度"
+	case "malaysia", "my":
+		return "马来西亚"
+	case "thailand", "th":
+		return "泰国"
+	case "vietnam", "vn":
+		return "越南"
+	case "indonesia", "id":
+		return "印度尼西亚"
+	case "philippines", "ph":
+		return "菲律宾"
+	case "switzerland", "ch":
+		return "瑞士"
+	case "sweden", "se":
+		return "瑞典"
+	case "italy", "it":
+		return "意大利"
+	case "spain", "es":
+		return "西班牙"
+	case "brazil", "br":
+		return "巴西"
 	}
 	return s
 }
@@ -1062,6 +1298,14 @@ func twoDigitHour(h int) string {
 	return string(rune('0'+h/10)) + string(rune('0'+h%10))
 }
 
+func normalizeOSAggregate(raw string) string {
+	s := normalizeOSName(raw)
+	if strings.HasPrefix(s, "安卓") {
+		return "安卓系统"
+	}
+	return s
+}
+
 func normalizeOSName(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -1093,6 +1337,22 @@ func normalizeBrowserName(raw string) string {
 	}
 	l := strings.ToLower(s)
 	switch {
+	case strings.Contains(l, "miuibrowser") || strings.Contains(l, "xiaomi"):
+		return "小米浏览器"
+	case strings.Contains(l, "huaweibrowser") || strings.Contains(l, "huawei"):
+		return "华为浏览器"
+	case strings.Contains(l, "quark"):
+		return "夸克浏览器"
+	case strings.Contains(l, "ucbrowser"):
+		return "UC 浏览器"
+	case strings.Contains(l, "vivobrowser"):
+		return "vivo 浏览器"
+	case strings.Contains(l, "heytapbrowser") || strings.Contains(l, "oppobrowser"):
+		return "OPPO 浏览器"
+	case strings.Contains(l, "samsungbrowser"):
+		return "三星浏览器"
+	case strings.Contains(l, "curl") || strings.Contains(l, "python") || strings.Contains(l, "go-http-client"):
+		return "命令行客户端"
 	case strings.Contains(l, "edge") || strings.Contains(l, "edg"):
 		return "微软浏览器"
 	case strings.Contains(l, "qq") && strings.Contains(s, "浏览器"):
@@ -1113,12 +1373,17 @@ func normalizeDeviceModel(raw string) string {
 	if s == "" {
 		return ""
 	}
+	if idx := strings.Index(s, " Build/"); idx > 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
 	l := strings.ToLower(s)
 	switch {
 	case s == "Windows 电脑" || strings.Contains(l, "windows"):
 		return "桌面电脑"
 	case strings.Contains(l, "macintosh") || strings.Contains(l, "macbook"):
 		return "苹果电脑"
+	case l == "x11" || l == "linux":
+		return "开源桌面设备"
 	default:
 		return s
 	}
@@ -1374,6 +1639,16 @@ func normalizeISP(raw string) string {
 		return "中国电信"
 	case strings.Contains(l, "china unicom") || strings.Contains(s, "联通"):
 		return "中国联通"
+	case strings.Contains(l, "chunghwa") || strings.Contains(s, "中华电信") || strings.Contains(s, "中華電信"):
+		return "中华电信（台湾）"
+	case strings.Contains(l, "taiwan mobile") || strings.Contains(s, "台湾大哥大"):
+		return "台湾大哥大"
+	case strings.Contains(l, "far eastone") || strings.Contains(s, "远传"):
+		return "远传电信（台湾）"
+	case strings.Contains(l, "hkbn") || strings.Contains(s, "香港宽频"):
+		return "香港宽频"
+	case strings.Contains(l, "pccw") || strings.Contains(l, "hkt") || strings.Contains(l, "hgc"):
+		return "香港电讯"
 	case strings.Contains(l, "alibaba") || strings.Contains(l, "aliyun") || strings.Contains(s, "阿里"):
 		return "阿里云网络"
 	case strings.Contains(l, "tencent") || strings.Contains(s, "腾讯"):
@@ -1392,24 +1667,42 @@ func normalizeISP(raw string) string {
 func normalizeDisplayProvince(country, rawProv string) string {
 	p := NormalizeProvince(rawProv)
 	if p == "" {
+		// Check if country itself is Taiwan / HK / Macau
+		if cp := NormalizeProvince(country); cp == "台湾省" || cp == "香港特别行政区" || cp == "澳门特别行政区" {
+			return cp
+		}
 		return "未知地区"
 	}
-	if isPureASCII(p) {
-		c := strings.TrimSpace(country)
-		if c != "" && !isPureASCII(c) && c != "中国" && c != "未知" {
-			return "海外 · " + c
+	if _, isCN := cnProvincesSet[p]; isCN {
+		return p
+	}
+	if p == "局域网" || p == "解析中" || p == "未知地区" {
+		return p
+	}
+	// Check if raw country indicates Taiwan / HK / Macau even if province was unrecognized
+	if cp := NormalizeProvince(country); cp == "台湾省" || cp == "香港特别行政区" || cp == "澳门特别行政区" {
+		return cp
+	}
+	normCountry := normalizeCountry(country)
+	// Non-China country with a non-CN province (including Chinese-translated states like 加利福尼亚/东京)
+	if normCountry != "" && normCountry != "中国" && normCountry != "本地" && normCountry != "未知" {
+		if !isPureASCII(normCountry) {
+			return "海外 · " + normCountry
 		}
+		return "海外地区"
+	}
+	if isPureASCII(p) {
 		return "海外地区"
 	}
 	return p
 }
 
-func normalizeDisplayCity(raw string) string {
+func normalizeDisplayCity(province, raw string) string {
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if s == "" || isPureASCII(s) {
 		return ""
 	}
-	if isPureASCII(s) {
+	if s == province || NormalizeProvince(s) == province && (province == "北京市" || province == "上海市" || province == "天津市" || province == "重庆市" || province == "香港特别行政区" || province == "澳门特别行政区") {
 		return ""
 	}
 	return s
@@ -1433,6 +1726,12 @@ func humanizeActionDetail(eventType, path, actionDetail string) string {
 	p := strings.TrimSpace(path)
 	if p == "" && strings.HasPrefix(det, "/") {
 		p = det
+	}
+	if strings.Contains(p, "download=") {
+		return "下载安卓安装包"
+	}
+	if qIdx := strings.IndexByte(p, '?'); qIdx >= 0 {
+		p = p[:qIdx]
 	}
 	switch {
 	case eventType == "apk_download" || eventType == "download_click" ||

@@ -116,3 +116,57 @@ func TestUpdateCredentialsChangesUsernameAndPasswordAndRevokesOldSession(t *test
 		t.Fatalf("EnsureAdmin should not recreate admin after rename, recreated=%v err=%v", recreated, err)
 	}
 }
+
+func TestRevokeOtherSessionsAndSessionInfo(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() {
+		_, _ = db.SQL().Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+		_, _ = db.SQL().Exec(`PRAGMA journal_mode=DELETE;`)
+		_ = db.Close()
+	}()
+
+	mgr := auth.NewManager(db, []byte("test-session-secret-32-bytes-long!!"))
+	if _, _, err := mgr.EnsureAdmin(context.Background(), "admin", "StrongPass#2026!"); err != nil {
+		t.Fatalf("EnsureAdmin: %v", err)
+	}
+
+	tokA, err := mgr.Login(context.Background(), "admin", "StrongPass#2026!", "10.0.0.1")
+	if err != nil {
+		t.Fatalf("login A: %v", err)
+	}
+	tokB, err := mgr.Login(context.Background(), "admin", "StrongPass#2026!", "10.0.0.2")
+	if err != nil {
+		t.Fatalf("login B: %v", err)
+	}
+	if _, err := mgr.VerifySession(tokA); err != nil {
+		t.Fatalf("tokA should be valid: %v", err)
+	}
+	if _, err := mgr.VerifySession(tokB); err != nil {
+		t.Fatalf("tokB should be valid: %v", err)
+	}
+
+	infoBefore, err := mgr.SessionInfo(context.Background(), "admin")
+	if err != nil {
+		t.Fatalf("SessionInfo before: %v", err)
+	}
+	if infoBefore.ActiveCount < 2 {
+		t.Fatalf("expected activeCount >= 2, got %+v", infoBefore)
+	}
+
+	freshA, newVer, err := mgr.RevokeOtherSessions(context.Background(), "admin", tokA, "10.0.0.1")
+	if err != nil {
+		t.Fatalf("RevokeOtherSessions: %v", err)
+	}
+	if newVer <= infoBefore.TokenVersion {
+		t.Fatalf("expected tokenVersion incremented, before=%d after=%d", infoBefore.TokenVersion, newVer)
+	}
+	if _, err := mgr.VerifySession(tokB); err == nil {
+		t.Fatalf("expected tokB to be invalidated after RevokeOtherSessions")
+	}
+	if user, err := mgr.VerifySession(freshA); err != nil || user != "admin" {
+		t.Fatalf("expected freshA valid for admin, got user=%q err=%v", user, err)
+	}
+}

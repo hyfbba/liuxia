@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, uploadFormWithProgress, type ResourcePackInfo } from '../../api/client';
 import { formatBytes } from '../../protocol/filename';
 import { FileDropInput } from '../../components/FileDropInput';
 import { IconLayers } from '../../components/Icons';
+import { AnimatedNumber } from './AdminWidgets';
 
 const CATEGORY_LABELS: Record<string, string> = {
   ocr: '离线文字识别',
@@ -20,6 +21,7 @@ export function ResourcesPanel() {
   const [busy, setBusy] = useState(false);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const abortRef = useRef<(() => void) | null>(null);
+  const formCardRef = useRef<HTMLElement | null>(null);
   const [rowBusyKey, setRowBusyKey] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -38,6 +40,23 @@ export function ResourcesPanel() {
       abortRef.current?.();
     };
   }, []);
+
+  const stats = useMemo(() => {
+    const enabledCount = packs.filter((p) => p.enabled).length;
+    const totalDownloads = packs.reduce((s, p) => s + (p.downloadCount || 0), 0);
+    const totalBytes = packs.reduce((s, p) => s + (p.fileSize || 0), 0);
+    return { enabledCount, totalDownloads, totalBytes };
+  }, [packs]);
+
+  const handleLoadForUpdate = (p: ResourcePackInfo) => {
+    setPackKey(p.packKey);
+    setName(p.name);
+    setCategory(p.category);
+    setVersion(p.version);
+    setFile(null);
+    setNotice(`已载入资源包「${p.name}」参数，选择新文件上传即可覆盖升级`);
+    formCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -110,7 +129,7 @@ export function ResourcesPanel() {
       <header className="admin-page-hero">
         <div className="admin-hero-title-group">
           <span className="admin-hero-icon">
-            <IconLayers size={20} />
+            <IconLayers size={19} />
           </span>
           <div>
             <h1 className="admin-hero-title">按需资源包与转码预设下发</h1>
@@ -124,7 +143,25 @@ export function ResourcesPanel() {
         </div>
       </header>
 
-      <section className="admin-card">
+      <div className="admin-kpi-grid admin-kpi-grid-3">
+        <article className="admin-kpi-card admin-kpi-card-plain">
+          <div className="admin-kpi-head"><span>启用中资源包</span></div>
+          <div className="admin-kpi-value"><AnimatedNumber value={stats.enabledCount} /></div>
+          <div className="admin-kpi-sub">共托管 {packs.length} 项按需扩展</div>
+        </article>
+        <article className="admin-kpi-card admin-kpi-card-plain">
+          <div className="admin-kpi-head"><span>累计客户端拉取</span></div>
+          <div className="admin-kpi-value"><AnimatedNumber value={stats.totalDownloads} /></div>
+          <div className="admin-kpi-sub">仅在首次触发功能时按需下载</div>
+        </article>
+        <article className="admin-kpi-card admin-kpi-card-plain">
+          <div className="admin-kpi-head"><span>资源仓磁盘占用</span></div>
+          <div className="admin-kpi-value">{formatBytes(stats.totalBytes)}</div>
+          <div className="admin-kpi-sub">支持随时覆盖升级与空间回收</div>
+        </article>
+      </div>
+
+      <section ref={formCardRef} className="admin-card">
         <div className="admin-card-head">
           <div>
             <h2 className="admin-card-title">上传或更新按需资源包</h2>
@@ -184,21 +221,21 @@ export function ResourcesPanel() {
         {error && <div className="notice-banner notice-banner-danger">{error}</div>}
       </section>
 
-      <section className="admin-card" style={{ padding: 0 }}>
-        <div style={{ padding: '18px 22px 12px', borderBlockEnd: '1px solid rgba(17,18,21,0.06)' }}>
+      <section className="admin-card admin-card-flush">
+        <div className="admin-card-flush-head">
           <h2 className="admin-card-title">已托管资源包列表（{packs.length}）</h2>
         </div>
-        <div tabIndex={0} role="region" aria-label="资源包列表" className="table-wrapper" style={{ border: 'none' }}>
+        <div tabIndex={0} role="region" aria-label="资源包列表" className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
           <table className="data-table">
             <thead>
               <tr>
-                <th>名称</th>
-                <th>类别</th>
-                <th>版本</th>
-                <th>体积</th>
-                <th>下载量</th>
-                <th>状态</th>
-                <th>操作</th>
+                <th scope="col">名称</th>
+                <th scope="col">类别</th>
+                <th scope="col">版本</th>
+                <th scope="col">体积</th>
+                <th scope="col">下载量</th>
+                <th scope="col">状态</th>
+                <th scope="col">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -208,7 +245,7 @@ export function ResourcesPanel() {
                   <tr key={p.packKey}>
                     <th>
                       <div>{p.name}</div>
-                      <div className="mono" style={{ fontSize: 11.5, color: 'var(--ink-tertiary)' }}>{p.packKey}</div>
+                      <div className="mono" style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>{p.packKey}</div>
                     </th>
                     <td data-label="类别">
                       <span className="badge">{CATEGORY_LABELS[p.category] || p.category}</span>
@@ -222,7 +259,15 @@ export function ResourcesPanel() {
                       </span>
                     </td>
                     <td data-label="操作">
-                      <div style={{ display: 'flex', gap: 8 }}>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={isRowBusy}
+                          onClick={() => handleLoadForUpdate(p)}
+                        >
+                          载入更新
+                        </button>
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
@@ -246,7 +291,7 @@ export function ResourcesPanel() {
               })}
               {packs.length === 0 && (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 26 }}>
+                  <td colSpan={7} style={{ textAlign: 'center', color: 'var(--adm-ink-3)', padding: 26 }}>
                     暂无已上传资源包
                   </td>
                 </tr>
