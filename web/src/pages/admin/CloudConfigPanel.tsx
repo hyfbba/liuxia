@@ -1,23 +1,72 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { api, type CloudConfigRule } from '../../api/client';
+import { IconSliders } from '../../components/Icons';
 
 const PRESET_TEMPLATES = [
   {
     label: '关闭高压缩硬编 + 限全高清',
     name: '视频硬编安全降级（全高清）',
-    json: '{"disableHevcHardware":true,"maxVideoHeight":1080}'
+    disableHevc: true,
+    maxHeight: 1080,
+    lowPowerGlass: false
   },
   {
     label: '旧机型标清省流模式',
     name: '旧机型硬解安全降级（标清）',
-    json: '{"disableHevcHardware":true,"maxVideoHeight":720}'
+    disableHevc: true,
+    maxHeight: 720,
+    lowPowerGlass: false
   },
   {
     label: '低功耗液态玻璃模式',
     name: '低功耗液态玻璃渲染',
-    json: '{"lowPowerGlass":true}'
+    disableHevc: false,
+    maxHeight: 0,
+    lowPowerGlass: true
   }
 ];
+
+function buildConfigJson(disableHevc: boolean, maxHeight: number, lowPowerGlass: boolean): string {
+  const obj: Record<string, unknown> = {};
+  if (disableHevc) obj.disableHevcHardware = true;
+  if (maxHeight > 0) obj.maxVideoHeight = maxHeight;
+  if (lowPowerGlass) obj.lowPowerGlass = true;
+  return JSON.stringify(obj);
+}
+
+function describeCloudConfigTags(raw: string | Record<string, unknown>): string[] {
+  let obj: Record<string, unknown> = {};
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return ['自定义参数配置'];
+    }
+  } else if (raw && typeof raw === 'object') {
+    obj = raw;
+  }
+
+  const tags: string[] = [];
+  if (obj.disableHevcHardware === true) tags.push('关闭高压缩硬件编码');
+  if (typeof obj.maxVideoHeight === 'number' && obj.maxVideoHeight > 0) {
+    tags.push(`视频最高限 ${obj.maxVideoHeight} 清晰度`);
+  }
+  if (obj.lowPowerGlass === true) tags.push('启用低功耗液态玻璃');
+
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === 'disableHevcHardware' || k === 'maxVideoHeight' || k === 'lowPowerGlass') continue;
+    tags.push(`${k}：${String(v)}`);
+  }
+  return tags.length > 0 ? tags : ['使用客户端默认参数'];
+}
+
+function formatPatternLabel(pattern: string, allText: string): string {
+  const s = (pattern || '').trim();
+  return !s || s === '*' ? allText : s;
+}
 
 export function CloudConfigPanel() {
   const [rules, setRules] = useState<CloudConfigRule[]>([]);
@@ -28,17 +77,25 @@ export function CloudConfigPanel() {
   const [minSdk, setMinSdk] = useState(26);
   const [maxSdk, setMaxSdk] = useState(31);
   const [priority, setPriority] = useState(100);
+
+  const [disableHevc, setDisableHevc] = useState(true);
+  const [maxHeight, setMaxHeight] = useState(720);
+  const [lowPowerGlass, setLowPowerGlass] = useState(false);
   const [configJson, setConfigJson] = useState('{"disableHevcHardware":true,"maxVideoHeight":720}');
+
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
   // Live device matcher simulator
-  const [simBrand, setSimBrand] = useState('Redmi');
-  const [simModel, setSimModel] = useState('M332BF');
+  const [simBrand, setSimBrand] = useState('红米');
+  const [simModel, setSimModel] = useState('通用机型');
   const [simSdk, setSimSdk] = useState(35);
   const [simBusy, setSimBusy] = useState(false);
   const [simResult, setSimResult] = useState<{ matchedRules: string[]; config: Record<string, unknown> } | null>(null);
+
+  const hevcSwitchId = useId();
+  const glassSwitchId = useId();
 
   const load = () => {
     api
@@ -49,6 +106,13 @@ export function CloudConfigPanel() {
 
   useEffect(load, []);
 
+  const syncVisualToJson = (nextHevc: boolean, nextHeight: number, nextGlass: boolean) => {
+    setDisableHevc(nextHevc);
+    setMaxHeight(nextHeight);
+    setLowPowerGlass(nextGlass);
+    setConfigJson(buildConfigJson(nextHevc, nextHeight, nextGlass));
+  };
+
   const resetForm = () => {
     setEditingId(null);
     setRuleName('旧机型硬解安全降级');
@@ -57,7 +121,7 @@ export function CloudConfigPanel() {
     setMinSdk(26);
     setMaxSdk(31);
     setPriority(100);
-    setConfigJson('{"disableHevcHardware":true,"maxVideoHeight":720}');
+    syncVisualToJson(true, 720, false);
   };
 
   const handleEditStart = (r: CloudConfigRule) => {
@@ -69,6 +133,16 @@ export function CloudConfigPanel() {
     setMaxSdk(r.maxSdk);
     setPriority(r.priority);
     setConfigJson(r.configJson);
+    try {
+      const parsed = JSON.parse(r.configJson) as Record<string, unknown>;
+      setDisableHevc(parsed.disableHevcHardware === true);
+      setMaxHeight(typeof parsed.maxVideoHeight === 'number' ? parsed.maxVideoHeight : 0);
+      setLowPowerGlass(parsed.lowPowerGlass === true);
+    } catch {
+      setDisableHevc(false);
+      setMaxHeight(0);
+      setLowPowerGlass(false);
+    }
     setError('');
     setNotice('');
   };
@@ -78,17 +152,17 @@ export function CloudConfigPanel() {
     setError('');
     setNotice('');
     if (minSdk > maxSdk) {
-      setError('最低 API 不能大于最高 API');
+      setError('最低系统接口版本不能大于最高版本');
       return;
     }
     try {
       const parsed = JSON.parse(configJson);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        setError('下发配置内容必须是合法的 JSON 对象（例如 {"lowPowerGlass":true}）');
+        setError('下发参数配置格式必须是有效的键值对对象');
         return;
       }
     } catch {
-      setError('下发配置内容 JSON 语法无效，请检查引号和括号');
+      setError('高级参数配置格式有误，请检查符号匹配');
       return;
     }
 
@@ -170,18 +244,35 @@ export function CloudConfigPanel() {
     }
   };
 
-  return (
-    <div style={{ display: 'grid', gap: 22 }}>
-      <div>
-        <h1 style={{ fontSize: 24 }}>机型云控降级策略</h1>
-        <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-          针对特定硬件编解码或图形兼容异常的机型，无需重新发版即可通过后台动态下发安全参数，支持实时模拟验证
-        </p>
-      </div>
+  const activeCount = rules.filter((r) => r.enabled).length;
 
-      <section className="panel" style={{ display: 'grid', gap: 14 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-          <h2 style={{ fontSize: 18 }}>{editingId !== null ? `编辑云控规则 #${editingId}` : '新增云控规则'}</h2>
+  return (
+    <div className="admin-stack">
+      <header className="admin-page-hero">
+        <div className="admin-hero-title-group">
+          <span className="admin-hero-icon">
+            <IconSliders size={20} />
+          </span>
+          <div>
+            <h1 className="admin-hero-title">机型云控降级策略</h1>
+            <p className="admin-hero-sub">
+              针对特定硬件编解码或图形兼容异常的机型，无需发版即可通过后台动态下发安全降级参数
+            </p>
+          </div>
+        </div>
+        <div className="admin-hero-actions">
+          <span className="admin-card-pill admin-card-pill-celadon">
+            生效中 {activeCount} / 共 {rules.length} 条规则
+          </span>
+        </div>
+      </header>
+
+      <section className="admin-card">
+        <div className="admin-card-head">
+          <div>
+            <h2 className="admin-card-title">{editingId !== null ? `编辑云控规则 #${editingId}` : '新增云控降级规则'}</h2>
+            <p className="admin-card-sub">使用下方中文开关或一键预设快速配置，星号 * 代表匹配全部品牌或机型</p>
+          </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             {PRESET_TEMPLATES.map((tpl) => (
               <button
@@ -190,7 +281,7 @@ export function CloudConfigPanel() {
                 className="btn btn-secondary btn-sm"
                 onClick={() => {
                   setRuleName(tpl.name);
-                  setConfigJson(tpl.json);
+                  syncVisualToJson(tpl.disableHevc, tpl.maxHeight, tpl.lowPowerGlass);
                 }}
               >
                 套用：{tpl.label}
@@ -199,18 +290,18 @@ export function CloudConfigPanel() {
           </div>
         </div>
 
-        <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 12 }}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12 }}>
+        <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 14 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(155px, 1fr))', gap: 12 }}>
             <div className="field">
               <label htmlFor="cc-name">规则名称</label>
               <input id="cc-name" className="input" value={ruleName} onChange={(e) => setRuleName(e.target.value)} required />
             </div>
             <div className="field">
-              <label htmlFor="cc-brand">品牌通配符</label>
+              <label htmlFor="cc-brand">品牌匹配（* 为全部）</label>
               <input id="cc-brand" className="input mono" value={brandPattern} onChange={(e) => setBrandPattern(e.target.value)} />
             </div>
             <div className="field">
-              <label htmlFor="cc-model">机型通配符</label>
+              <label htmlFor="cc-model">机型匹配（* 为全部）</label>
               <input id="cc-model" className="input mono" value={modelPattern} onChange={(e) => setModelPattern(e.target.value)} />
             </div>
             <div className="field">
@@ -222,7 +313,7 @@ export function CloudConfigPanel() {
               <input id="cc-max" type="number" min={21} max={99} className="input" value={maxSdk} onChange={(e) => setMaxSdk(Number(e.target.value))} />
             </div>
             <div className="field">
-              <label htmlFor="cc-prio">优先级（越小越优先，≥ 1）</label>
+              <label htmlFor="cc-prio">优先级（越小越优先）</label>
               <input
                 id="cc-prio"
                 type="number"
@@ -234,14 +325,69 @@ export function CloudConfigPanel() {
             </div>
           </div>
 
-          <div className="field">
-            <label htmlFor="cc-json">下发参数配置</label>
-            <textarea id="cc-json" rows={2} className="textarea mono" value={configJson} onChange={(e) => setConfigJson(e.target.value)} />
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 10 }}>
+            <div className="switch-row">
+              <label htmlFor={hevcSwitchId} style={{ cursor: 'pointer', display: 'grid', gap: 2 }}>
+                <span style={{ fontWeight: 600 }}>关闭高压缩视频硬编</span>
+                <span style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>避免旧芯片转码花屏或闪退</span>
+              </label>
+              <input
+                id={hevcSwitchId}
+                type="checkbox"
+                {...({ switch: '' } as Record<string, string>)}
+                checked={disableHevc}
+                onChange={(e) => syncVisualToJson(e.target.checked, maxHeight, lowPowerGlass)}
+              />
+            </div>
+
+            <div className="switch-row">
+              <label htmlFor={glassSwitchId} style={{ cursor: 'pointer', display: 'grid', gap: 2 }}>
+                <span style={{ fontWeight: 600 }}>开启低功耗液态玻璃</span>
+                <span style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>降低低端显卡实时折射开销</span>
+              </label>
+              <input
+                id={glassSwitchId}
+                type="checkbox"
+                {...({ switch: '' } as Record<string, string>)}
+                checked={lowPowerGlass}
+                onChange={(e) => syncVisualToJson(disableHevc, maxHeight, e.target.checked)}
+              />
+            </div>
+
+            <div className="field" style={{ justifyContent: 'center' }}>
+              <label htmlFor="cc-max-height">视频导出最高清晰度限制</label>
+              <select
+                id="cc-max-height"
+                className="select"
+                value={maxHeight}
+                onChange={(e) => syncVisualToJson(disableHevc, Number(e.target.value), lowPowerGlass)}
+              >
+                <option value={0}>不限制分辨率</option>
+                <option value={1080}>限制最高 1080 全高清</option>
+                <option value={720}>限制最高 720 标清省流</option>
+                <option value={480}>限制最高 480 极速兼容</option>
+              </select>
+            </div>
           </div>
+
+          <details>
+            <summary style={{ cursor: 'pointer', fontSize: 12.5, color: 'var(--ink-secondary)', fontWeight: 500 }}>
+              展开高级参数配置原文（供自定义扩展字段）
+            </summary>
+            <div className="field" style={{ marginBlockStart: 8 }}>
+              <textarea
+                id="cc-json"
+                rows={2}
+                className="textarea mono"
+                value={configJson}
+                onChange={(e) => setConfigJson(e.target.value)}
+              />
+            </div>
+          </details>
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button type="submit" className="btn btn-primary" disabled={busy}>
-              {busy ? '保存中...' : editingId !== null ? '保存修改' : '添加规则'}
+              {busy ? '保存中...' : editingId !== null ? '保存规则修改' : '添加并启用规则'}
             </button>
             {editingId !== null && (
               <button type="button" className="btn btn-secondary" onClick={resetForm}>
@@ -255,12 +401,13 @@ export function CloudConfigPanel() {
       </section>
 
       {/* Live Device Matcher Simulator */}
-      <section className="panel" style={{ display: 'grid', gap: 12 }}>
-        <div>
-          <h2 style={{ fontSize: 16 }}>机型云控匹配模拟器</h2>
-          <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--ink-tertiary)' }}>
-            输入任意安卓品牌、机型与系统接口版本，实时验证最终下发给该手机的合并配置参数
-          </p>
+      <section className="admin-card">
+        <div className="admin-card-head">
+          <div>
+            <h2 className="admin-card-title">机型云控匹配模拟器</h2>
+            <p className="admin-card-sub">输入安卓品牌、机型与系统接口版本，即时验证最终下发给该设备的合并策略</p>
+          </div>
+          <span className="admin-card-pill">实时试算</span>
         </div>
         <form
           onSubmit={handleSimulate}
@@ -283,75 +430,86 @@ export function CloudConfigPanel() {
           </button>
         </form>
         {simResult && (
-          <div className="diagnosis-callout" style={{ gap: 6 }}>
+          <div className="diagnosis-callout" style={{ gap: 8 }}>
             <div style={{ fontSize: 13 }}>
               <strong>命中规则：</strong>
               {simResult.matchedRules.length > 0 ? simResult.matchedRules.join(' → ') : '未命中任何规则（使用客户端默认配置）'}
             </div>
-            <pre className="mono" style={{ margin: 0, fontSize: 12, overflowX: 'auto' }}>
-              {JSON.stringify(simResult.config, null, 2)}
-            </pre>
+            <div className="admin-rule-tags">
+              {describeCloudConfigTags(simResult.config).map((tag) => (
+                <span key={tag} className="admin-rule-tag">{tag}</span>
+              ))}
+            </div>
           </div>
         )}
       </section>
 
-      <div tabIndex={0} role="region" aria-label="云控规则列表" className="table-wrapper">
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>优先级</th>
-              <th>规则名称</th>
-              <th>品牌 / 机型</th>
-              <th>系统范围</th>
-              <th>下发参数</th>
-              <th>状态</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rules.map((r) => (
-              <tr key={r.id}>
-                <td data-label="优先级" className="mono">{r.priority}</td>
-                <th>{r.ruleName}</th>
-                <td data-label="品牌 / 机型" className="mono">
-                  {r.brandPattern} / {r.modelPattern}
-                </td>
-                <td data-label="系统范围">
-                  接口 {r.minSdk} ~ {r.maxSdk}
-                </td>
-                <td data-label="下发参数" className="mono" style={{ fontSize: 12 }}>
-                  {r.configJson}
-                </td>
-                <td data-label="状态">
-                  <span className={`badge ${r.enabled ? 'badge-success' : 'badge-warning'}`}>
-                    {r.enabled ? '生效中' : '已停用'}
-                  </span>
-                </td>
-                <td data-label="操作">
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleEditStart(r)}>
-                      编辑
-                    </button>
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleToggle(r)}>
-                      {r.enabled ? '停用' : '启用'}
-                    </button>
-                    <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleDelete(r)}>
-                      删除
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            ))}
-            {rules.length === 0 && (
+      <section className="admin-card" style={{ padding: 0 }}>
+        <div style={{ padding: '18px 22px 12px', borderBlockEnd: '1px solid rgba(17,18,21,0.06)' }}>
+          <h2 className="admin-card-title">已配置云控规则列表（{rules.length}）</h2>
+        </div>
+        <div tabIndex={0} role="region" aria-label="云控规则列表" className="table-wrapper" style={{ border: 'none' }}>
+          <table className="data-table">
+            <thead>
               <tr>
-                <td colSpan={7} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 24 }}>
-                  暂无云控降级规则
-                </td>
+                <th>优先级</th>
+                <th>规则名称</th>
+                <th>适用品牌与机型</th>
+                <th>系统接口范围</th>
+                <th>下发降级策略</th>
+                <th>状态</th>
+                <th>操作</th>
               </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody>
+              {rules.map((r) => (
+                <tr key={r.id}>
+                  <td data-label="优先级" className="mono">{r.priority}</td>
+                  <th>{r.ruleName}</th>
+                  <td data-label="适用品牌与机型">
+                    {formatPatternLabel(r.brandPattern, '全部品牌')} / {formatPatternLabel(r.modelPattern, '全部机型')}
+                  </td>
+                  <td data-label="系统接口范围">
+                    接口 {r.minSdk} ~ {r.maxSdk}
+                  </td>
+                  <td data-label="下发降级策略">
+                    <div className="admin-rule-tags">
+                      {describeCloudConfigTags(r.configJson).map((tag) => (
+                        <span key={tag} className="admin-rule-tag">{tag}</span>
+                      ))}
+                    </div>
+                  </td>
+                  <td data-label="状态">
+                    <span className={`badge ${r.enabled ? 'badge-success' : 'badge-warning'}`}>
+                      {r.enabled ? '生效中' : '已停用'}
+                    </span>
+                  </td>
+                  <td data-label="操作">
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleEditStart(r)}>
+                        编辑
+                      </button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleToggle(r)}>
+                        {r.enabled ? '停用' : '启用'}
+                      </button>
+                      <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleDelete(r)}>
+                        删除
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {rules.length === 0 && (
+                <tr>
+                  <td colSpan={7} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 26 }}>
+                    暂无云控降级规则
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
     </div>
   );
 }

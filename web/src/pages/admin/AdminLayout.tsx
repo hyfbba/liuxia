@@ -59,10 +59,21 @@ const TAB_GROUPS: TabGroup[] = [
   }
 ];
 
+interface SidebarStats {
+  onlinePeers: number;
+  openDiagnostics: number;
+  activeAnnouncements: number;
+}
+
 export function AdminLayout() {
   const [adminUser, setAdminUser] = useState<string | null>(null);
   const [checking, setChecking] = useState(true);
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
+  const [sidebarStats, setSidebarStats] = useState<SidebarStats>({
+    onlinePeers: 0,
+    openDiagnostics: 0,
+    activeAnnouncements: 0
+  });
 
   useEffect(() => {
     const unsub = onAdminUnauthorized(() => {
@@ -76,6 +87,30 @@ export function AdminLayout() {
     return unsub;
   }, []);
 
+  useEffect(() => {
+    if (!adminUser) return;
+    let disposed = false;
+    const pullStats = () => {
+      api
+        .adminDashboard()
+        .then((d) => {
+          if (disposed) return;
+          setSidebarStats({
+            onlinePeers: d.signaling?.onlinePeers ?? 0,
+            openDiagnostics: d.diagnostics?.openCount ?? d.crashCount ?? 0,
+            activeAnnouncements: d.activeAnnouncements ?? 0
+          });
+        })
+        .catch(() => {});
+    };
+    pullStats();
+    const timer = window.setInterval(pullStats, 25000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [adminUser]);
+
   const handleLogout = async () => {
     try {
       await api.adminLogout();
@@ -86,9 +121,9 @@ export function AdminLayout() {
 
   if (checking) {
     return (
-      <main className="band">
-        <div className="container">
-          <p style={{ color: 'var(--ink-tertiary)', fontSize: 14 }}>正在校验管理员会话...</p>
+      <main className="admin-login-stage">
+        <div className="admin-card" style={{ padding: '24px 32px', textAlign: 'center' }}>
+          <p style={{ margin: 0, color: 'var(--ink-secondary)', fontSize: 14 }}>正在校验管理员登录状态...</p>
         </div>
       </main>
     );
@@ -97,6 +132,34 @@ export function AdminLayout() {
   if (!adminUser) {
     return <AdminLoginPage onSuccess={setAdminUser} />;
   }
+
+  const renderBadge = (id: AdminTab) => {
+    if (id === 'dashboard' && sidebarStats.onlinePeers > 0) {
+      return (
+        <span className="admin-nav-badge admin-nav-badge-live" title="当前在线信令设备">
+          <span className="status-dot status-dot-live" />
+          {sidebarStats.onlinePeers}
+        </span>
+      );
+    }
+    if (id === 'crashes' && sidebarStats.openDiagnostics > 0) {
+      return (
+        <span className="admin-nav-badge admin-nav-badge-danger" title="待处理诊断工单">
+          {sidebarStats.openDiagnostics}
+        </span>
+      );
+    }
+    if (id === 'announcements' && sidebarStats.activeAnnouncements > 0) {
+      return (
+        <span className="admin-nav-badge" title="正在展示的公告数量">
+          {sidebarStats.activeAnnouncements}
+        </span>
+      );
+    }
+    return null;
+  };
+
+  const avatarGlyph = (adminUser.trim().slice(0, 1) || '管').toUpperCase();
 
   return (
     <div className="admin-shell">
@@ -114,34 +177,45 @@ export function AdminLayout() {
                   aria-current={activeTab === item.id ? 'page' : undefined}
                   onClick={() => setActiveTab(item.id)}
                 >
-                  <Icon size={15} />
-                  <span>{item.label}</span>
+                  <span className="admin-nav-icon">
+                    <Icon size={15} />
+                  </span>
+                  <span className="admin-nav-label">{item.label}</span>
+                  {renderBadge(item.id)}
                 </button>
               );
             })}
           </div>
         ))}
 
-        <div
-          className="admin-sidebar-footer"
-          style={{
-            marginBlockStart: 'auto',
-            paddingBlockStart: 14,
-            borderBlockStart: '1px solid var(--border-hairline)',
-            display: 'grid',
-            gap: 8
-          }}
-        >
-          <div style={{ paddingInline: 10, fontSize: 12, color: 'var(--ink-tertiary)' }}>
-            当前账号：<strong style={{ color: 'var(--ink-primary)' }}>{adminUser}</strong>
+        <div className="admin-sidebar-profile">
+          <div className="admin-profile-card">
+            <span className="admin-profile-avatar" aria-hidden="true">
+              {avatarGlyph}
+            </span>
+            <div style={{ minInlineSize: 0, flex: 1 }}>
+              <div
+                style={{
+                  fontSize: 13.5,
+                  fontWeight: 600,
+                  color: 'var(--ink-primary)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap'
+                }}
+              >
+                {adminUser}
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--ink-tertiary)' }}>系统管理员 · 已加密认证</div>
+            </div>
           </div>
           <button
             type="button"
-            className="admin-nav-btn"
-            style={{ color: 'var(--danger)' }}
+            className="btn btn-danger btn-sm"
+            style={{ inlineSize: '100%' }}
             onClick={() => void handleLogout()}
           >
-            退出登录
+            退出当前登录
           </button>
         </div>
       </aside>

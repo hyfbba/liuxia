@@ -39,16 +39,21 @@ export function Navbar({ currentPath, onNavigate, onDownload }: NavbarProps) {
       <header className="admin-header">
         <div className="admin-header-brand">
           <div className="brand-mark">
-            <span className="brand-emblem">
+            <span className="brand-emblem" style={{ background: 'linear-gradient(145deg, #111215, #0f766e)' }}>
               <IconTransfer size={14} />
             </span>
-            <span>流匣控制台</span>
+            <div style={{ display: 'grid', lineHeight: 1.15 }}>
+              <span style={{ fontSize: 15, fontWeight: 600 }}>流匣控制台</span>
+              <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--ink-tertiary)' }}>
+                运营观测与发布中心
+              </span>
+            </div>
           </div>
         </div>
         <div className="admin-header-bar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-            <span className="status-dot status-dot-live" />
-            <span>运行正常 · 服务端用户文件零落盘</span>
+          <div className="admin-header-pill">
+            <span className="status-dot status-dot-live status-dot-pulse" />
+            <span>服务运行正常 · 用户传输文件永久零落盘</span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => go('/transfer')}>

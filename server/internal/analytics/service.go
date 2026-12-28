@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -219,21 +220,23 @@ func (s *Service) RecordEventWithMeta(ip, userAgent, eventType, clientType, appV
 	}
 
 	parsedOS, parsedBrowser, parsedModel := parseUserAgentMeta(userAgent)
-	osName := strings.TrimSpace(meta.OSName)
+	osName := normalizeOSName(strings.TrimSpace(meta.OSName))
 	if osName == "" {
 		osName = parsedOS
 	}
-	browserName := strings.TrimSpace(meta.BrowserName)
+	browserName := normalizeBrowserName(strings.TrimSpace(meta.BrowserName))
 	if browserName == "" {
 		browserName = parsedBrowser
 	}
-	deviceModel := strings.TrimSpace(meta.DeviceModel)
+	deviceModel := normalizeDeviceModel(strings.TrimSpace(meta.DeviceModel))
 	if deviceModel == "" {
 		deviceModel = parsedModel
 	}
 	refHost := normalizeReferrer(meta.Referrer)
 	lang := normalizeLanguage(meta.Language)
+	tz := normalizeTimezone(meta.Timezone)
 	netType := normalizeNetwork(meta.NetworkType)
+	hwSpec := normalizeHardwareSpec(meta.HardwareSpec)
 	dwell := meta.DwellSec
 	if dwell < 0 {
 		dwell = 0
@@ -241,10 +244,7 @@ func (s *Service) RecordEventWithMeta(ip, userAgent, eventType, clientType, appV
 	if dwell > 7200 {
 		dwell = 7200
 	}
-	actionDetail := strings.TrimSpace(meta.ActionDetail)
-	if actionDetail == "" {
-		actionDetail = inferActionDetail(eventType, path)
-	}
+	actionDetail := humanizeActionDetail(eventType, path, meta.ActionDetail)
 
 	geo, cached := s.lookupCachedGeo(cleanIP)
 	if !cached {
@@ -260,8 +260,8 @@ func (s *Service) RecordEventWithMeta(ip, userAgent, eventType, clientType, appV
 		visitorHash, cleanIP, geo.Country, geo.Province, geo.City, geo.ISP,
 		trimMax(eventType, 32), trimMax(clientType, 24), trimMax(appVersion, 32), trimMax(path, 128),
 		trimMax(osName, 40), trimMax(browserName, 40), trimMax(deviceModel, 48), trimMax(meta.ScreenRes, 32),
-		trimMax(refHost, 64), trimMax(lang, 24), trimMax(meta.Timezone, 40), trimMax(netType, 32),
-		trimMax(meta.HardwareSpec, 48), dwell, trimMax(actionDetail, 64), now,
+		trimMax(refHost, 64), trimMax(lang, 24), trimMax(tz, 40), trimMax(netType, 32),
+		trimMax(hwSpec, 48), dwell, trimMax(actionDetail, 64), now,
 	)
 
 	if !cached {
@@ -362,28 +362,50 @@ func (s *Service) GetOverviewWithFilter(ctx context.Context, days int, provinceF
 		ov.DailyTrend = append(ov.DailyTrend, *dayMap[d])
 	}
 
-	// 2. Province distribution (normalize empty province in SQL to prevent duplicate "未知地区")
+	// 2. Province distribution (normalize empty/English overseas province labels in Go)
 	pRows, err := s.db.SQL().QueryContext(ctx, `
-		SELECT CASE WHEN province = '' THEN '未知地区' ELSE province END AS prov,
-		       COUNT(DISTINCT visitor_hash) AS uv,
-		       COUNT(*) AS cnt
-		FROM usage_events
-		GROUP BY prov
-		ORDER BY uv DESC, cnt DESC
-		LIMIT 35;`)
+		SELECT country, province, visitor_hash
+		FROM usage_events;`)
 	if err != nil {
 		return ov, err
 	}
-	var totalProvUV int64
-	temp := make([]ProvinceStat, 0)
+	provUsers := make(map[string]map[string]struct{})
+	provEvents := make(map[string]int64)
 	for pRows.Next() {
-		var p ProvinceStat
-		if err := pRows.Scan(&p.Province, &p.UniqueVisitors, &p.Events); err == nil {
-			totalProvUV += p.UniqueVisitors
-			temp = append(temp, p)
+		var country, rawProv, vhash string
+		if err := pRows.Scan(&country, &rawProv, &vhash); err == nil {
+			prov := normalizeDisplayProvince(country, rawProv)
+			if _, ok := provUsers[prov]; !ok {
+				provUsers[prov] = make(map[string]struct{})
+			}
+			provUsers[prov][vhash] = struct{}{}
+			provEvents[prov]++
 		}
 	}
 	pRows.Close()
+	var totalProvUV int64
+	temp := make([]ProvinceStat, 0, len(provUsers))
+	for prov, users := range provUsers {
+		uv := int64(len(users))
+		totalProvUV += uv
+		temp = append(temp, ProvinceStat{
+			Province:       prov,
+			UniqueVisitors: uv,
+			Events:         provEvents[prov],
+		})
+	}
+	sort.Slice(temp, func(i, j int) bool {
+		if temp[i].UniqueVisitors != temp[j].UniqueVisitors {
+			return temp[i].UniqueVisitors > temp[j].UniqueVisitors
+		}
+		if temp[i].Events != temp[j].Events {
+			return temp[i].Events > temp[j].Events
+		}
+		return temp[i].Province < temp[j].Province
+	})
+	if len(temp) > 35 {
+		temp = temp[:35]
+	}
 	for i := range temp {
 		if totalProvUV > 0 {
 			temp[i].SharePercent = float64(temp[i].UniqueVisitors*1000/totalProvUV) / 10.0
@@ -464,24 +486,20 @@ func (s *Service) GetOverviewWithFilter(ctx context.Context, days int, provinceF
 		ov.HourlyTrend = append(ov.HourlyTrend, *hourMap[twoDigitHour(h)])
 	}
 
-	// 4c. OS / Browser / Referrer / Screen Resolution / Action breakdowns
-	ov.OSStats = s.queryTopBreakdown(ctx, `
-		SELECT os_name AS k, COUNT(DISTINCT visitor_hash) AS c
-		FROM usage_events WHERE os_name <> '' GROUP BY k ORDER BY c DESC LIMIT 8;`)
-	ov.BrowserStats = s.queryTopBreakdown(ctx, `
-		SELECT browser_name AS k, COUNT(DISTINCT visitor_hash) AS c
-		FROM usage_events WHERE browser_name <> '' GROUP BY k ORDER BY c DESC LIMIT 8;`)
-	ov.ReferrerStats = s.queryTopBreakdown(ctx, `
+	// 4c. OS / Browser / Referrer / Screen Resolution / Action breakdowns (normalized to pure Chinese & merged)
+	ov.OSStats = s.queryNormalizedUniqueBreakdown(ctx, `
+		SELECT os_name, visitor_hash FROM usage_events WHERE os_name <> '';`, normalizeOSName, 8)
+	ov.BrowserStats = s.queryNormalizedUniqueBreakdown(ctx, `
+		SELECT browser_name, visitor_hash FROM usage_events WHERE browser_name <> '';`, normalizeBrowserName, 8)
+	ov.ReferrerStats = s.queryNormalizedCountBreakdown(ctx, `
 		SELECT CASE WHEN referrer_host = '' THEN '直接访问' ELSE referrer_host END AS k, COUNT(*) AS c
 		FROM usage_events
 		WHERE event_type IN ('web_visit', 'transfer_enter', 'apk_download', 'download_click')
-		GROUP BY k ORDER BY c DESC LIMIT 8;`)
+		GROUP BY k;`, normalizeReferrerLabel, 8)
 	ov.ResolutionStats = s.queryTopBreakdown(ctx, `
 		SELECT screen_res AS k, COUNT(DISTINCT visitor_hash) AS c
 		FROM usage_events WHERE screen_res <> '' GROUP BY k ORDER BY c DESC LIMIT 8;`)
-	ov.ActionStats = s.queryTopBreakdown(ctx, `
-		SELECT CASE WHEN action_detail = '' THEN path ELSE action_detail END AS k, COUNT(*) AS c
-		FROM usage_events WHERE (action_detail <> '' OR path <> '') GROUP BY k ORDER BY c DESC LIMIT 10;`)
+	ov.ActionStats = s.queryNormalizedActionBreakdown(ctx, 10)
 
 	// 4d. 4-step visitor conversion funnel
 	var fAll, fEngaged, fToolOrTransfer, fDownloadOrApp int64
@@ -496,29 +514,16 @@ func (s *Service) GetOverviewWithFilter(ctx context.Context, days int, provinceF
 		{Key: "convert", Label: "下载或使用客户端", Count: fDownloadOrApp},
 	}
 
-	// 5. Recent visits list (latest 100, optionally filtered by province server-side)
+	// 5. Recent visits list (latest 100, optionally filtered by normalized province server-side)
 	prov := strings.TrimSpace(provinceFilter)
-	var vRows *sql.Rows
-	if prov != "" {
-		vRows, err = s.db.SQL().QueryContext(ctx, `
-			SELECT u.id, u.visitor_hash, u.ip, u.country, u.province, u.city, u.isp, u.event_type, u.client_type, u.app_version, u.path,
-			       u.os_name, u.browser_name, u.device_model, u.screen_res, u.referrer_host, u.language, u.timezone, u.network_type, u.hardware_spec, u.dwell_sec, u.action_detail,
-			       (SELECT COUNT(*) FROM usage_events u2 WHERE u2.visitor_hash = u.visitor_hash) AS vcnt,
-			       u.created_at
-			FROM usage_events u
-			WHERE u.province = ? OR (? = '未知地区' AND u.province = '')
-			ORDER BY u.id DESC
-			LIMIT 100;`, prov, prov)
-	} else {
-		vRows, err = s.db.SQL().QueryContext(ctx, `
-			SELECT u.id, u.visitor_hash, u.ip, u.country, u.province, u.city, u.isp, u.event_type, u.client_type, u.app_version, u.path,
-			       u.os_name, u.browser_name, u.device_model, u.screen_res, u.referrer_host, u.language, u.timezone, u.network_type, u.hardware_spec, u.dwell_sec, u.action_detail,
-			       (SELECT COUNT(*) FROM usage_events u2 WHERE u2.visitor_hash = u.visitor_hash) AS vcnt,
-			       u.created_at
-			FROM usage_events u
-			ORDER BY u.id DESC
-			LIMIT 100;`)
-	}
+	vRows, err := s.db.SQL().QueryContext(ctx, `
+		SELECT u.id, u.visitor_hash, u.ip, u.country, u.province, u.city, u.isp, u.event_type, u.client_type, u.app_version, u.path,
+		       u.os_name, u.browser_name, u.device_model, u.screen_res, u.referrer_host, u.language, u.timezone, u.network_type, u.hardware_spec, u.dwell_sec, u.action_detail,
+		       (SELECT COUNT(*) FROM usage_events u2 WHERE u2.visitor_hash = u.visitor_hash) AS vcnt,
+		       u.created_at
+		FROM usage_events u
+		ORDER BY u.id DESC
+		LIMIT 400;`)
 	if err != nil {
 		return ov, err
 	}
@@ -531,7 +536,25 @@ func (s *Service) GetOverviewWithFilter(ctx context.Context, days int, provinceF
 			&v.Language, &v.Timezone, &v.NetworkType, &v.HardwareSpec, &v.DwellSec, &v.ActionDetail,
 			&v.VisitCount, &v.CreatedAt,
 		); err == nil {
+			v.Province = normalizeDisplayProvince(v.Country, v.Province)
+			v.City = normalizeDisplayCity(v.City)
+			v.ISP = normalizeISP(v.ISP)
+			v.OSName = normalizeOSName(v.OSName)
+			v.BrowserName = normalizeBrowserName(v.BrowserName)
+			v.DeviceModel = normalizeDeviceModel(v.DeviceModel)
+			v.ReferrerHost = normalizeReferrerLabel(v.ReferrerHost)
+			v.Language = normalizeLanguage(v.Language)
+			v.Timezone = normalizeTimezone(v.Timezone)
+			v.NetworkType = normalizeNetwork(v.NetworkType)
+			v.HardwareSpec = normalizeHardwareSpec(v.HardwareSpec)
+			v.ActionDetail = humanizeActionDetail(v.EventType, v.Path, v.ActionDetail)
+			if prov != "" && v.Province != prov {
+				continue
+			}
 			ov.RecentVisits = append(ov.RecentVisits, v)
+			if len(ov.RecentVisits) >= 100 {
+				break
+			}
 		}
 	}
 	vRows.Close()
@@ -884,11 +907,226 @@ func (s *Service) queryTopBreakdown(ctx context.Context, query string) []Breakdo
 	return out
 }
 
+func sortAndCapBreakdown(counts map[string]int64, limit int) []BreakdownItem {
+	out := make([]BreakdownItem, 0, len(counts))
+	for k, c := range counts {
+		if strings.TrimSpace(k) == "" || c <= 0 {
+			continue
+		}
+		out = append(out, BreakdownItem{Key: k, Label: k, Count: c})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Label < out[j].Label
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func (s *Service) queryNormalizedUniqueBreakdown(ctx context.Context, query string, norm func(string) string, limit int) []BreakdownItem {
+	rows, err := s.db.SQL().QueryContext(ctx, query)
+	if err != nil {
+		return []BreakdownItem{}
+	}
+	defer rows.Close()
+	seen := make(map[string]map[string]struct{})
+	for rows.Next() {
+		var raw, vhash string
+		if err := rows.Scan(&raw, &vhash); err != nil {
+			continue
+		}
+		label := norm(raw)
+		if label == "" {
+			continue
+		}
+		if _, ok := seen[label]; !ok {
+			seen[label] = make(map[string]struct{})
+		}
+		seen[label][vhash] = struct{}{}
+	}
+	counts := make(map[string]int64, len(seen))
+	for label, set := range seen {
+		counts[label] = int64(len(set))
+	}
+	return sortAndCapBreakdown(counts, limit)
+}
+
+func (s *Service) queryNormalizedCountBreakdown(ctx context.Context, query string, norm func(string) string, limit int) []BreakdownItem {
+	rows, err := s.db.SQL().QueryContext(ctx, query)
+	if err != nil {
+		return []BreakdownItem{}
+	}
+	defer rows.Close()
+	counts := make(map[string]int64)
+	for rows.Next() {
+		var raw string
+		var cnt int64
+		if err := rows.Scan(&raw, &cnt); err != nil {
+			continue
+		}
+		label := norm(raw)
+		if label != "" {
+			counts[label] += cnt
+		}
+	}
+	return sortAndCapBreakdown(counts, limit)
+}
+
+func (s *Service) queryNormalizedActionBreakdown(ctx context.Context, limit int) []BreakdownItem {
+	rows, err := s.db.SQL().QueryContext(ctx, `
+		SELECT event_type, path, action_detail, COUNT(*)
+		FROM usage_events
+		WHERE (action_detail <> '' OR path <> '' OR event_type <> '')
+		GROUP BY event_type, path, action_detail;`)
+	if err != nil {
+		return []BreakdownItem{}
+	}
+	defer rows.Close()
+	counts := make(map[string]int64)
+	for rows.Next() {
+		var ev, p, det string
+		var cnt int64
+		if err := rows.Scan(&ev, &p, &det, &cnt); err != nil {
+			continue
+		}
+		label := humanizeActionDetail(ev, p, det)
+		if label != "" {
+			counts[label] += cnt
+		}
+	}
+	return sortAndCapBreakdown(counts, limit)
+}
+
 func twoDigitHour(h int) string {
 	if h < 10 {
 		return "0" + string(rune('0'+h))
 	}
 	return string(rune('0'+h/10)) + string(rune('0'+h%10))
+}
+
+func normalizeOSName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	l := strings.ToLower(s)
+	switch {
+	case strings.Contains(l, "windows"):
+		return "微软桌面系统"
+	case strings.Contains(l, "linux") || strings.Contains(l, "ubuntu") || strings.Contains(l, "debian"):
+		return "开源桌面系统"
+	case strings.Contains(l, "mac os") || strings.Contains(l, "macos") || strings.Contains(l, "macintosh"):
+		return "苹果桌面系统"
+	case strings.Contains(l, "iphone") || strings.Contains(l, "ipad") || l == "ios" || strings.HasPrefix(l, "ios "):
+		return "苹果移动端"
+	case strings.Contains(l, "harmony"):
+		return "鸿蒙系统"
+	case strings.HasPrefix(l, "android"):
+		return "安卓系统"
+	default:
+		return s
+	}
+}
+
+func normalizeBrowserName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	l := strings.ToLower(s)
+	switch {
+	case strings.Contains(l, "edge") || strings.Contains(l, "edg"):
+		return "微软浏览器"
+	case strings.Contains(l, "qq") && strings.Contains(s, "浏览器"):
+		return "腾讯浏览器"
+	case strings.Contains(l, "chrome") && !strings.Contains(s, "谷歌"):
+		return "谷歌内核浏览器"
+	case strings.Contains(l, "safari") && !strings.Contains(s, "苹果"):
+		return "苹果浏览器"
+	case strings.Contains(l, "firefox") && !strings.Contains(s, "火狐"):
+		return "火狐浏览器"
+	default:
+		return s
+	}
+}
+
+func normalizeDeviceModel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	l := strings.ToLower(s)
+	switch {
+	case s == "Windows 电脑" || strings.Contains(l, "windows"):
+		return "桌面电脑"
+	case strings.Contains(l, "macintosh") || strings.Contains(l, "macbook"):
+		return "苹果电脑"
+	default:
+		return s
+	}
+}
+
+func normalizeReferrerLabel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "直接访问"
+	}
+	if s == "微信或 QQ 分享" {
+		return "微信或社交分享"
+	}
+	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") || strings.Contains(s, ".") {
+		return normalizeReferrer(s)
+	}
+	return s
+}
+
+func normalizeTimezone(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	switch s {
+	case "Asia/Shanghai", "Asia/Chongqing", "Asia/Beijing", "Asia/Harbin", "Asia/Urumqi", "CST", "UTC+8", "+08:00":
+		return "北京时间（上海）"
+	case "Asia/Hong_Kong":
+		return "中国香港时间"
+	case "Asia/Taipei":
+		return "中国台北时间"
+	case "Asia/Macau":
+		return "中国澳门时间"
+	case "Asia/Tokyo":
+		return "日本东京时间"
+	case "Asia/Singapore":
+		return "新加坡时间"
+	case "Asia/Seoul":
+		return "韩国首尔时间"
+	case "UTC", "Etc/UTC", "GMT":
+		return "世界标准时间"
+	}
+	if strings.HasPrefix(s, "America/") {
+		return "美洲地区时区"
+	}
+	if strings.HasPrefix(s, "Europe/") {
+		return "欧洲地区时区"
+	}
+	if strings.HasPrefix(s, "Asia/") {
+		return "亚洲其他时区"
+	}
+	return s
+}
+
+func normalizeHardwareSpec(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "GB 内存", "G 内存")
+	s = strings.ReplaceAll(s, "GB内存", "G 内存")
+	return s
 }
 
 func parseUserAgentMeta(ua string) (osName, browserName, deviceModel string) {
@@ -912,14 +1150,12 @@ func parseUserAgentMeta(ua string) (osName, browserName, deviceModel string) {
 		}
 	case strings.Contains(l, "iphone") || strings.Contains(l, "ipad") || strings.Contains(l, "ipod"):
 		osName = "苹果移动端"
-	case strings.Contains(l, "windows nt 10.0"):
-		osName = "Windows 10/11"
 	case strings.Contains(l, "windows nt"):
-		osName = "Windows 系统"
+		osName = "微软桌面系统"
 	case strings.Contains(l, "mac os x") || strings.Contains(l, "macintosh"):
-		osName = "苹果桌面端"
+		osName = "苹果桌面系统"
 	case strings.Contains(l, "linux"):
-		osName = "Linux 系统"
+		osName = "开源桌面系统"
 	default:
 		osName = "其他系统"
 	}
@@ -930,11 +1166,11 @@ func parseUserAgentMeta(ua string) (osName, browserName, deviceModel string) {
 	case strings.Contains(l, "micromessenger"):
 		browserName = "微信内置"
 	case strings.Contains(l, "qq/") || strings.Contains(l, "mqqbrowser"):
-		browserName = "QQ 浏览器"
+		browserName = "腾讯浏览器"
 	case strings.Contains(l, "quark"):
 		browserName = "夸克浏览器"
 	case strings.Contains(l, "edg/"):
-		browserName = "微软 Edge"
+		browserName = "微软浏览器"
 	case strings.Contains(l, "firefox/"):
 		browserName = "火狐浏览器"
 	case strings.Contains(l, "opr/") || strings.Contains(l, "opera"):
@@ -968,7 +1204,7 @@ func parseUserAgentMeta(ua string) (osName, browserName, deviceModel string) {
 	case strings.Contains(l, "macintosh"):
 		deviceModel = "苹果电脑"
 	case strings.Contains(l, "windows"):
-		deviceModel = "Windows 电脑"
+		deviceModel = "桌面电脑"
 	case strings.Contains(l, "okhttp") || strings.Contains(l, "liuxia-android"):
 		deviceModel = "安卓客户端"
 	default:
@@ -1007,7 +1243,7 @@ func normalizeReferrer(raw string) string {
 	case strings.Contains(host, "bilibili.com"):
 		return "哔哩哔哩"
 	case strings.Contains(host, "weixin") || strings.Contains(host, "qq.com"):
-		return "微信或 QQ 分享"
+		return "微信或社交分享"
 	case strings.Contains(host, "xiaohongshu.com"):
 		return "小红书"
 	case strings.Contains(host, "douyin.com"):
@@ -1044,12 +1280,14 @@ func normalizeNetwork(raw string) string {
 		return "无线网络"
 	case "ethernet":
 		return "有线宽带"
+	case "cellular":
+		return "蜂窝移动网络"
 	case "5g":
-		return "5G 网络"
-	case "4g":
-		return "高速宽带 / 4G"
+		return "高速移动网络"
+	case "4g", "高速宽带 / 4g":
+		return "高速宽带或移动网络"
 	case "3g":
-		return "3G 网络"
+		return "标准移动网络"
 	case "2g", "slow-2g":
 		return "弱网环境"
 	default:
@@ -1057,26 +1295,123 @@ func normalizeNetwork(raw string) string {
 	}
 }
 
-func inferActionDetail(eventType, path string) string {
-	switch eventType {
-	case "apk_download", "download_click":
+func isPureASCII(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r > 127 {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeISP(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	l := strings.ToLower(s)
+	switch {
+	case strings.Contains(l, "china mobile") || strings.Contains(s, "移动"):
+		return "中国移动"
+	case strings.Contains(l, "china telecom") || strings.Contains(l, "chinanet") || strings.Contains(s, "电信"):
+		return "中国电信"
+	case strings.Contains(l, "china unicom") || strings.Contains(s, "联通"):
+		return "中国联通"
+	case strings.Contains(l, "alibaba") || strings.Contains(l, "aliyun") || strings.Contains(s, "阿里"):
+		return "阿里云网络"
+	case strings.Contains(l, "tencent") || strings.Contains(s, "腾讯"):
+		return "腾讯云网络"
+	case strings.Contains(l, "huawei") || strings.Contains(s, "华为"):
+		return "华为云网络"
+	case strings.Contains(l, "cloudflare") || strings.Contains(l, "amazon") || strings.Contains(l, "google") || strings.Contains(l, "microsoft") || strings.Contains(l, "digitalocean") || strings.Contains(l, "oracle"):
+		return "海外云节点"
+	case isPureASCII(s):
+		return "海外运营商"
+	default:
+		return s
+	}
+}
+
+func normalizeDisplayProvince(country, rawProv string) string {
+	p := NormalizeProvince(rawProv)
+	if p == "" {
+		return "未知地区"
+	}
+	if isPureASCII(p) {
+		c := strings.TrimSpace(country)
+		if c != "" && !isPureASCII(c) && c != "中国" && c != "未知" {
+			return "海外 · " + c
+		}
+		return "海外地区"
+	}
+	return p
+}
+
+func normalizeDisplayCity(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if isPureASCII(s) {
+		return ""
+	}
+	return s
+}
+
+func humanizeActionDetail(eventType, path, actionDetail string) string {
+	det := strings.TrimSpace(actionDetail)
+	if det != "" && !strings.HasPrefix(det, "/") {
+		switch det {
+		case "建立局域网直连信令":
+			return "局域网设备互传配对"
+		case "进入网页互传工作台":
+			return "打开网页互传工作台"
+		case "主动上传诊断日志":
+			return "客户端诊断日志上报"
+		case "安卓端启动更新检测":
+			return "安卓端启动检查更新"
+		}
+		return det
+	}
+	p := strings.TrimSpace(path)
+	if p == "" && strings.HasPrefix(det, "/") {
+		p = det
+	}
+	switch {
+	case eventType == "apk_download" || eventType == "download_click" ||
+		strings.HasPrefix(p, "/dl/") ||
+		(strings.Contains(p, "/releases/") && strings.Contains(p, "/download")):
 		return "下载安卓安装包"
-	case "signal_connect":
-		return "建立局域网直连信令"
-	case "relay_connect":
-		return "建立跨网加密转发"
-	case "app_launch":
-		return "安卓端启动更新检测"
-	case "diagnostic_upload":
-		return "主动上传诊断日志"
-	}
-	if strings.HasPrefix(path, "/transfer") {
+	case eventType == "signal_connect" || strings.HasPrefix(p, "/api/v1/ws/signal"):
+		return "局域网设备互传配对"
+	case eventType == "relay_connect" || strings.HasPrefix(p, "/api/v1/ws/relay"):
+		return "跨网加密转发通道"
+	case eventType == "app_launch" || strings.HasPrefix(p, "/api/v1/client/check-update"):
+		return "安卓端启动检查更新"
+	case eventType == "diagnostic_upload" || strings.HasPrefix(p, "/api/v1/client/telemetry") || strings.HasPrefix(p, "/api/v1/client/crash"):
+		return "客户端诊断日志上报"
+	case strings.HasPrefix(p, "/api/v1/client/resources"):
+		return "按需下载离线资源包"
+	case strings.HasPrefix(p, "/api/v1/client/cloud-config"):
+		return "同步机型云控策略"
+	case strings.HasPrefix(p, "/api/v1/public/announcements"):
+		return "拉取全局公告通知"
+	case eventType == "transfer_enter" || strings.HasPrefix(p, "/transfer"):
 		return "打开网页互传工作台"
-	}
-	if path == "/" || path == "" {
+	case p == "/" || p == "" || eventType == "web_visit":
 		return "访问流匣官网首页"
+	case strings.HasPrefix(p, "/api/"):
+		return "系统服务接口访问"
+	default:
+		return p
 	}
-	return path
+}
+
+func inferActionDetail(eventType, path string) string {
+	return humanizeActionDetail(eventType, path, "")
 }
 
 func trimMax(s string, max int) string {

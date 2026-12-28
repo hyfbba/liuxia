@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import * as echarts from 'echarts/core';
-import { BarChart, FunnelChart, GaugeChart, LineChart, MapChart, PieChart } from 'echarts/charts';
+import { BarChart, LineChart, MapChart, PieChart } from 'echarts/charts';
 import {
   DataZoomComponent,
   GeoComponent,
@@ -15,8 +15,6 @@ import type { EChartsOption } from 'echarts';
 
 echarts.use([
   BarChart,
-  FunnelChart,
-  GaugeChart,
   LineChart,
   MapChart,
   PieChart,

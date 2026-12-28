@@ -2,6 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { api, uploadFormWithProgress, type ResourcePackInfo } from '../../api/client';
 import { formatBytes } from '../../protocol/filename';
 import { FileDropInput } from '../../components/FileDropInput';
+import { IconLayers } from '../../components/Icons';
+
+const CATEGORY_LABELS: Record<string, string> = {
+  ocr: '离线文字识别',
+  media_preset: '音视频压缩预设',
+  template: '文档处理模板'
+};
 
 export function ResourcesPanel() {
   const [packs, setPacks] = useState<ResourcePackInfo[]>([]);
@@ -99,20 +106,35 @@ export function ResourcesPanel() {
   };
 
   return (
-    <div style={{ display: 'grid', gap: 22 }}>
-      <div>
-        <h1 style={{ fontSize: 24 }}>按需资源包与转码预设下发</h1>
-        <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-          将大体积离线文字识别语言包与场景压缩预设移至服务端按需分发，保持安卓安装包常年精简
-        </p>
-      </div>
+    <div className="admin-stack">
+      <header className="admin-page-hero">
+        <div className="admin-hero-title-group">
+          <span className="admin-hero-icon">
+            <IconLayers size={20} />
+          </span>
+          <div>
+            <h1 className="admin-hero-title">按需资源包与转码预设下发</h1>
+            <p className="admin-hero-sub">
+              将大体积离线文字识别语言包与场景压缩预设移至服务端按需分发，保持安卓主包常年精简
+            </p>
+          </div>
+        </div>
+        <div className="admin-hero-actions">
+          <span className="admin-card-pill">已托管 {packs.length} 项资源包</span>
+        </div>
+      </header>
 
-      <section className="panel">
-        <h2 style={{ fontSize: 18, marginBlockEnd: 14 }}>上传或更新资源包</h2>
+      <section className="admin-card">
+        <div className="admin-card-head">
+          <div>
+            <h2 className="admin-card-title">上传或更新按需资源包</h2>
+            <p className="admin-card-sub">客户端在首次使用对应高级功能时按需拉取并校验完整性</p>
+          </div>
+        </div>
         <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 12 }}>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12 }}>
             <div className="field">
-              <label htmlFor="res-key">资源标识</label>
+              <label htmlFor="res-key">资源标识编码</label>
               <input id="res-key" className="input mono" value={packKey} onChange={(e) => setPackKey(e.target.value)} required />
             </div>
             <div className="field">
@@ -120,7 +142,7 @@ export function ResourcesPanel() {
               <input id="res-name" className="input" value={name} onChange={(e) => setName(e.target.value)} required />
             </div>
             <div className="field">
-              <label htmlFor="res-cat">类别</label>
+              <label htmlFor="res-cat">资源类别</label>
               <select id="res-cat" className="select" value={category} onChange={(e) => setCategory(e.target.value)}>
                 <option value="ocr">离线文字识别语言包</option>
                 <option value="media_preset">音视频压缩预设</option>
@@ -128,7 +150,7 @@ export function ResourcesPanel() {
               </select>
             </div>
             <div className="field">
-              <label htmlFor="res-ver">版本</label>
+              <label htmlFor="res-ver">资源版本号</label>
               <input id="res-ver" className="input" value={version} onChange={(e) => setVersion(e.target.value)} required />
             </div>
           </div>
@@ -158,71 +180,81 @@ export function ResourcesPanel() {
             </div>
           )}
         </form>
-        {notice && <div className="notice-banner notice-banner-success" style={{ marginBlockStart: 12 }}>{notice}</div>}
-        {error && <div className="notice-banner notice-banner-danger" style={{ marginBlockStart: 12 }}>{error}</div>}
+        {notice && <div className="notice-banner notice-banner-success">{notice}</div>}
+        {error && <div className="notice-banner notice-banner-danger">{error}</div>}
       </section>
 
-      <div tabIndex={0} role="region" aria-label="资源包列表" className="table-wrapper">
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>名称</th>
-              <th>标识</th>
-              <th>版本</th>
-              <th>体积</th>
-              <th>下载量</th>
-              <th>状态</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {packs.map((p) => {
-              const isRowBusy = rowBusyKey === p.packKey;
-              return (
-                <tr key={p.packKey}>
-                  <th>{p.name}</th>
-                  <td data-label="标识" className="mono">{p.packKey}</td>
-                  <td data-label="版本">{p.version}</td>
-                  <td data-label="体积">{formatBytes(p.fileSize)}</td>
-                  <td data-label="下载量">{p.downloadCount}</td>
-                  <td data-label="状态">
-                    <span className={`badge ${p.enabled ? 'badge-success' : 'badge-warning'}`}>
-                      {p.enabled ? '已启用' : '已停用'}
-                    </span>
-                  </td>
-                  <td data-label="操作">
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={isRowBusy}
-                        onClick={() => void handleToggle(p)}
-                      >
-                        {p.enabled ? '停用' : '启用'}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        disabled={isRowBusy}
-                        onClick={() => void handleDelete(p)}
-                      >
-                        删除
-                      </button>
-                    </div>
+      <section className="admin-card" style={{ padding: 0 }}>
+        <div style={{ padding: '18px 22px 12px', borderBlockEnd: '1px solid rgba(17,18,21,0.06)' }}>
+          <h2 className="admin-card-title">已托管资源包列表（{packs.length}）</h2>
+        </div>
+        <div tabIndex={0} role="region" aria-label="资源包列表" className="table-wrapper" style={{ border: 'none' }}>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>类别</th>
+                <th>版本</th>
+                <th>体积</th>
+                <th>下载量</th>
+                <th>状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {packs.map((p) => {
+                const isRowBusy = rowBusyKey === p.packKey;
+                return (
+                  <tr key={p.packKey}>
+                    <th>
+                      <div>{p.name}</div>
+                      <div className="mono" style={{ fontSize: 11.5, color: 'var(--ink-tertiary)' }}>{p.packKey}</div>
+                    </th>
+                    <td data-label="类别">
+                      <span className="badge">{CATEGORY_LABELS[p.category] || p.category}</span>
+                    </td>
+                    <td data-label="版本">版本 {p.version}</td>
+                    <td data-label="体积">{formatBytes(p.fileSize)}</td>
+                    <td data-label="下载量">{p.downloadCount}</td>
+                    <td data-label="状态">
+                      <span className={`badge ${p.enabled ? 'badge-success' : 'badge-warning'}`}>
+                        {p.enabled ? '已启用' : '已停用'}
+                      </span>
+                    </td>
+                    <td data-label="操作">
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={isRowBusy}
+                          onClick={() => void handleToggle(p)}
+                        >
+                          {p.enabled ? '停用' : '启用'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={isRowBusy}
+                          onClick={() => void handleDelete(p)}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+              {packs.length === 0 && (
+                <tr>
+                  <td colSpan={7} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 26 }}>
+                    暂无已上传资源包
                   </td>
                 </tr>
-              );
-            })}
-            {packs.length === 0 && (
-              <tr>
-                <td colSpan={7} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 24 }}>
-                  暂无已上传资源包
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
     </div>
   );
 }

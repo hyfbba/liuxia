@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, formatLocalTime, type AnnouncementInfo } from '../../api/client';
+import { IconBell } from '../../components/Icons';
 
 const LEVEL_META = {
   info: { label: '常规通知', cls: 'badge-accent' },
@@ -121,19 +122,36 @@ export function AnnouncementsPanel() {
     }
   };
 
-  return (
-    <div style={{ display: 'grid', gap: 22 }}>
-      <div>
-        <h1 style={{ fontSize: 24 }}>全局公告与客户端通知</h1>
-        <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-          发布版本更新提醒、局域网使用贴士或服务维护通告，官网顶部与安卓端「我的」页实时拉取展示
-        </p>
-      </div>
+  const activeCount = list.filter((a) => a.enabled).length;
 
-      <section className="panel">
-        <h2 style={{ fontSize: 17, marginBlockEnd: 14 }}>
-          {editingId !== null ? `编辑公告 #${editingId}` : '发布新公告'}
-        </h2>
+  return (
+    <div className="admin-stack">
+      <header className="admin-page-hero">
+        <div className="admin-hero-title-group">
+          <span className="admin-hero-icon" data-tone="celadon">
+            <IconBell size={20} />
+          </span>
+          <div>
+            <h1 className="admin-hero-title">全局公告与客户端通知</h1>
+            <p className="admin-hero-sub">
+              发布版本更新提醒、局域网使用贴士或维护通告，官网顶部与安卓客户端实时拉取展示
+            </p>
+          </div>
+        </div>
+        <div className="admin-hero-actions">
+          <span className="admin-card-pill admin-card-pill-celadon">
+            展示中 {activeCount} / 共 {list.length} 条
+          </span>
+        </div>
+      </header>
+
+      <section className="admin-card">
+        <div className="admin-card-head">
+          <div>
+            <h2 className="admin-card-title">{editingId !== null ? `编辑公告 #${editingId}` : '发布新公告'}</h2>
+            <p className="admin-card-sub">保存后无需重启服务，所有端侧将在下次刷新时即时同步</p>
+          </div>
+        </div>
         <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 14 }}>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 }}>
             <div className="field">
@@ -142,7 +160,7 @@ export function AnnouncementsPanel() {
                 id="ann-title"
                 className="input"
                 required
-                placeholder="例如：流匣 v1.3.0 正式发布"
+                placeholder="例如：流匣新版正式发布，局域网传速再升级"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
               />
@@ -200,46 +218,59 @@ export function AnnouncementsPanel() {
         </form>
       </section>
 
-      <section style={{ display: 'grid', gap: 12 }}>
-        <h2 style={{ fontSize: 17 }}>已发布公告列表（{list.length}）</h2>
-        {list.map((item) => {
-          const meta = LEVEL_META[item.level] || LEVEL_META.info;
-          const isRowBusy = rowBusyId === item.id;
-          return (
-            <div key={item.id} className="panel" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 16, flexWrap: 'wrap' }}>
-              <div style={{ display: 'grid', gap: 6, flex: 1, minInlineSize: 220 }}>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                  <span className={`badge ${meta.cls}`}>{meta.label}</span>
-                  <span className={`badge ${item.enabled ? 'badge-success' : ''}`}>
-                    {item.enabled ? '正在展示' : '已下线'}
-                  </span>
-                  {item.targetVersion && <span className="badge">限定 v{item.targetVersion}</span>}
+      <section className="admin-card">
+        <div className="admin-card-head">
+          <h2 className="admin-card-title">已发布公告列表（{list.length}）</h2>
+        </div>
+        <div style={{ display: 'grid', gap: 10 }}>
+          {list.map((item) => {
+            const meta = LEVEL_META[item.level] || LEVEL_META.info;
+            const isRowBusy = rowBusyId === item.id;
+            return (
+              <div
+                key={item.id}
+                style={{
+                  padding: '16px 18px',
+                  borderRadius: 12,
+                  background: '#faf9f6',
+                  border: '1px solid rgba(17,18,21,0.075)',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'flex-start',
+                  gap: 16,
+                  flexWrap: 'wrap'
+                }}
+              >
+                <div style={{ display: 'grid', gap: 6, flex: 1, minInlineSize: 220 }}>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <span className={`badge ${meta.cls}`}>{meta.label}</span>
+                    <span className={`badge ${item.enabled ? 'badge-success' : ''}`}>
+                      {item.enabled ? '正在展示' : '已下线'}
+                    </span>
+                    {item.targetVersion && <span className="badge">限定版本 {item.targetVersion}</span>}
+                  </div>
+                  <div style={{ fontSize: 15.5, fontWeight: 600 }}>{item.title}</div>
+                  <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ink-secondary)' }}>{item.content}</p>
+                  <div className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+                    更新于 {formatLocalTime(item.updatedAt)}
+                  </div>
                 </div>
-                <div style={{ fontSize: 16, fontWeight: 600 }}>{item.title}</div>
-                <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ink-secondary)' }}>{item.content}</p>
-                <div className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                  更新于 {formatLocalTime(item.updatedAt)}
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-secondary btn-sm" disabled={isRowBusy} onClick={() => handleEdit(item)}>
+                    编辑
+                  </button>
+                  <button type="button" className="btn btn-secondary btn-sm" disabled={isRowBusy} onClick={() => void handleToggle(item)}>
+                    {item.enabled ? '下线停用' : '重新上线'}
+                  </button>
+                  <button type="button" className="btn btn-danger btn-sm" disabled={isRowBusy} onClick={() => void handleDelete(item)}>
+                    删除
+                  </button>
                 </div>
               </div>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <button type="button" className="btn btn-secondary btn-sm" disabled={isRowBusy} onClick={() => handleEdit(item)}>
-                  编辑
-                </button>
-                <button type="button" className="btn btn-secondary btn-sm" disabled={isRowBusy} onClick={() => void handleToggle(item)}>
-                  {item.enabled ? '下线停用' : '重新上线'}
-                </button>
-                <button type="button" className="btn btn-danger btn-sm" disabled={isRowBusy} onClick={() => void handleDelete(item)}>
-                  删除
-                </button>
-              </div>
-            </div>
-          );
-        })}
-        {list.length === 0 && (
-          <div className="panel" style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 28 }}>
-            当前尚未发布任何全局公告
-          </div>
-        )}
+            );
+          })}
+          {list.length === 0 && <div className="admin-empty-state">当前尚未发布任何全局公告</div>}
+        </div>
       </section>
     </div>
   );

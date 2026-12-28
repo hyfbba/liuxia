@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { api } from '../../api/client';
+import { IconLock } from '../../components/Icons';
 
 interface AccountSecurityPanelProps {
   currentUsername: string;
@@ -63,18 +64,34 @@ export function AccountSecurityPanel({
   const inputType = showPasswords ? 'text' : 'password';
 
   return (
-    <div style={{ display: 'grid', gap: 22, maxInlineSize: 640 }}>
-      <div>
-        <h1 style={{ fontSize: 24 }}>管理员账号与安全设置</h1>
-        <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-          支持自助修改后台登录账号与强密码，保存后自动吊销旧会话并写入审计日志
-        </p>
-      </div>
+    <div className="admin-stack" style={{ maxInlineSize: 720 }}>
+      <header className="admin-page-hero">
+        <div className="admin-hero-title-group">
+          <span className="admin-hero-icon">
+            <IconLock size={20} />
+          </span>
+          <div>
+            <h1 className="admin-hero-title">管理员账号与安全设置</h1>
+            <p className="admin-hero-sub">
+              支持自助修改后台登录账号与强密码，保存后自动吊销全部旧会话并写入审计日志
+            </p>
+          </div>
+        </div>
+        <div className="admin-hero-actions">
+          <span className="admin-card-pill admin-card-pill-celadon">当前账号：{currentUsername}</span>
+        </div>
+      </header>
 
-      <section className="panel">
+      <section className="admin-card">
+        <div className="admin-card-head">
+          <div>
+            <h2 className="admin-card-title">修改登录凭证</h2>
+            <p className="admin-card-sub">建议使用 12 位以上字母、数字与符号组合密码，定期更换以保障控制台安全</p>
+          </div>
+        </div>
         <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 16 }}>
           <div className="field">
-            <label htmlFor="sec-cur-pass">当前密码 *</label>
+            <label htmlFor="sec-cur-pass">当前登录密码 *</label>
             <input
               id="sec-cur-pass"
               type={inputType}
@@ -88,7 +105,7 @@ export function AccountSecurityPanel({
           </div>
 
           <div className="field">
-            <label htmlFor="sec-new-user">登录账号（3~32 位字母、数字、点或下划线）</label>
+            <label htmlFor="sec-new-user">新登录账号（3~32 位字母、数字、点或下划线）</label>
             <input
               id="sec-new-user"
               type="text"
@@ -103,30 +120,32 @@ export function AccountSecurityPanel({
             />
           </div>
 
-          <div className="field">
-            <label htmlFor="sec-new-pass">新密码（至少 8 位，留空则仅修改账号）</label>
-            <input
-              id="sec-new-pass"
-              type={inputType}
-              className="input"
-              autoComplete="new-password"
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              placeholder="建议使用字母 + 数字 + 符号组合"
-            />
-          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+            <div className="field">
+              <label htmlFor="sec-new-pass">新密码（至少 8 位，留空则仅改账号）</label>
+              <input
+                id="sec-new-pass"
+                type={inputType}
+                className="input"
+                autoComplete="new-password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="建议使用字母 + 数字 + 符号组合"
+              />
+            </div>
 
-          <div className="field">
-            <label htmlFor="sec-confirm-pass">再次确认新密码</label>
-            <input
-              id="sec-confirm-pass"
-              type={inputType}
-              className="input"
-              autoComplete="new-password"
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              placeholder="再次输入上方新密码"
-            />
+            <div className="field">
+              <label htmlFor="sec-confirm-pass">再次确认新密码</label>
+              <input
+                id="sec-confirm-pass"
+                type={inputType}
+                className="input"
+                autoComplete="new-password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="再次输入上方新密码"
+              />
+            </div>
           </div>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
@@ -145,16 +164,8 @@ export function AccountSecurityPanel({
           </div>
         </form>
 
-        {notice && (
-          <div className="notice-banner notice-banner-success" style={{ marginBlockStart: 14 }}>
-            {notice}
-          </div>
-        )}
-        {error && (
-          <div className="notice-banner notice-banner-danger" style={{ marginBlockStart: 14 }}>
-            {error}
-          </div>
-        )}
+        {notice && <div className="notice-banner notice-banner-success">{notice}</div>}
+        {error && <div className="notice-banner notice-banner-danger">{error}</div>}
       </section>
     </div>
   );

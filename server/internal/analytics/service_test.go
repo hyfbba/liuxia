@@ -24,6 +24,7 @@ func TestAnalyticsRecordingAndProvinceNormalization(t *testing.T) {
 	}
 	defer func() {
 		_, _ = db.SQL().Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+		_, _ = db.SQL().Exec(`PRAGMA journal_mode=DELETE;`)
 		_ = db.Close()
 	}()
 
@@ -151,11 +152,11 @@ func TestAnalyticsRecordingAndProvinceNormalization(t *testing.T) {
 	if len(richOv.HourlyTrend) != 24 {
 		t.Fatalf("expected 24 hourly buckets, got %d", len(richOv.HourlyTrend))
 	}
-	if len(richOv.OSStats) == 0 || richOv.OSStats[0].Label != "Windows 10/11" {
-		t.Fatalf("expected Windows 10/11 OS stat, got %+v", richOv.OSStats)
+	if len(richOv.OSStats) == 0 || richOv.OSStats[0].Label != "微软桌面系统" {
+		t.Fatalf("expected 微软桌面系统 OS stat, got %+v", richOv.OSStats)
 	}
-	if len(richOv.BrowserStats) == 0 || richOv.BrowserStats[0].Label != "微软 Edge" {
-		t.Fatalf("expected 微软 Edge browser stat, got %+v", richOv.BrowserStats)
+	if len(richOv.BrowserStats) == 0 || richOv.BrowserStats[0].Label != "微软浏览器" {
+		t.Fatalf("expected 微软浏览器 browser stat, got %+v", richOv.BrowserStats)
 	}
 	if len(richOv.ReferrerStats) == 0 || richOv.ReferrerStats[0].Label != "开源代码库跳转" {
 		t.Fatalf("expected 开源代码库跳转 referrer stat, got %+v", richOv.ReferrerStats)
@@ -165,5 +166,121 @@ func TestAnalyticsRecordingAndProvinceNormalization(t *testing.T) {
 	}
 	if len(richOv.RecentVisits) != 2 || richOv.RecentVisits[1].DwellSec != 42 || richOv.RecentVisits[1].ScreenRes != "2560×1440" {
 		t.Fatalf("expected enriched recent visit with dwell=42 and screenRes, got %+v", richOv.RecentVisits)
+	}
+	if richOv.RecentVisits[1].Timezone != "北京时间（上海）" {
+		t.Fatalf("expected Chinese timezone 北京时间（上海）, got %q", richOv.RecentVisits[1].Timezone)
+	}
+}
+
+func TestLegacyRawPathsAndEnglishMetadataNormalizedToChinese(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "legacy-analytics.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() {
+		_, _ = db.SQL().Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+		_, _ = db.SQL().Exec(`PRAGMA journal_mode=DELETE;`)
+		_ = db.Close()
+	}()
+
+	svc := NewService(db)
+	svc.DisableRemoteGeoLookup()
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	// Simulate legacy production rows before action_detail / Chinese OS normalization existed
+	legacyRows := []struct {
+		vHash, ev, path, osName, browser, device, tz, action string
+	}{
+		{"v1", "signal_connect", "/api/v1/ws/signal", "Windows 10/11", "微软 Edge", "Windows 电脑", "Asia/Shanghai", ""},
+		{"v2", "web_visit", "/", "Windows 10/11", "谷歌内核浏览器", "Windows 电脑", "Asia/Shanghai", ""},
+		{"v3", "app_launch", "/api/v1/client/check-update", "Linux 系统", "QQ 浏览器", "安卓客户端", "", ""},
+		{"v4", "web_visit", "/transfer", "Windows 系统", "谷歌内核浏览器", "Windows 电脑", "", ""},
+		{"v5", "apk_download", "/dl/latest", "Windows 10/11", "微软 Edge", "Windows 电脑", "", ""},
+		{"v6", "apk_download", "/api/v1/public/releases/21/download", "Windows 10/11", "谷歌内核浏览器", "Windows 电脑", "", ""},
+		{"v7", "apk_download", "/api/v1/public/releases/19/download", "Windows 10/11", "谷歌内核浏览器", "Windows 电脑", "", ""},
+		{"v8", "apk_download", "/api/v1/public/releases/17/download", "Windows 10/11", "谷歌内核浏览器", "Windows 电脑", "", ""},
+	}
+	for _, r := range legacyRows {
+		_, err := db.SQL().Exec(
+			`INSERT INTO usage_events (
+				visitor_hash, ip, country, province, city, isp, event_type, client_type, app_version, path,
+				os_name, browser_name, device_model, timezone, action_detail, created_at
+			) VALUES (?, '113.108.1.1', '中国', '广东省', '深圳市', '中国电信', ?, 'desktop', '', ?, ?, ?, ?, ?, ?, ?);`,
+			r.vHash, r.ev, r.path, r.osName, r.browser, r.device, r.tz, r.action, now,
+		)
+		if err != nil {
+			t.Fatalf("seed legacy row: %v", err)
+		}
+	}
+
+	ov, err := svc.GetOverview(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("get overview: %v", err)
+	}
+
+	// 1. ActionStats must NEVER contain raw paths like /api/v1/ or /dl/ or bare "/"
+	var downloadCount int64
+	for _, a := range ov.ActionStats {
+		if a.Label == "/" || a.Label == "/transfer" || a.Label == "/dl/latest" || len(a.Label) >= 4 && a.Label[:4] == "/api" {
+			t.Fatalf("found unlocalized raw path in ActionStats: %+v", a)
+		}
+		if a.Label == "下载安卓安装包" {
+			downloadCount = a.Count
+		}
+	}
+	// /dl/latest + releases/21 + releases/19 + releases/17 must merge into 4
+	if downloadCount != 4 {
+		t.Fatalf("expected merged 下载安卓安装包 count=4, got %d (all: %+v)", downloadCount, ov.ActionStats)
+	}
+
+	// 2. OSStats must normalize legacy Windows 10/11 & Windows 系统 into 微软桌面系统 (and Linux 系统 into 开源桌面系统)
+	var msCount int64
+	for _, o := range ov.OSStats {
+		if o.Label == "Windows 10/11" || o.Label == "Windows 系统" || o.Label == "Linux 系统" {
+			t.Fatalf("found raw English OS label in OSStats: %+v", o)
+		}
+		if o.Label == "微软桌面系统" {
+			msCount = o.Count
+		}
+	}
+	if msCount != 7 {
+		t.Fatalf("expected merged 微软桌面系统 count=7, got %d (all: %+v)", msCount, ov.OSStats)
+	}
+
+	// 3. BrowserStats must normalize legacy 微软 Edge & QQ 浏览器
+	for _, b := range ov.BrowserStats {
+		if b.Label == "微软 Edge" || b.Label == "QQ 浏览器" {
+			t.Fatalf("found raw English browser label in BrowserStats: %+v", b)
+		}
+	}
+
+	// 4. RecentVisits must expose humanized Chinese ActionDetail, OSName, BrowserName, DeviceModel, Timezone
+	for _, v := range ov.RecentVisits {
+		if v.ActionDetail == "" || v.ActionDetail == "/" || (len(v.ActionDetail) >= 4 && v.ActionDetail[:4] == "/api") {
+			t.Fatalf("expected Chinese actionDetail on recent visit, got %+v", v)
+		}
+		if v.OSName == "Windows 10/11" || v.BrowserName == "微软 Edge" || v.DeviceModel == "Windows 电脑" || v.Timezone == "Asia/Shanghai" {
+			t.Fatalf("expected pure Chinese metadata on recent visit, got %+v", v)
+		}
+	}
+
+	// 5. ISP / cellular network / overseas English geo / synonym actions normalize cleanly to Chinese
+	if got := normalizeISP("China Mobile communications corporation"); got != "中国移动" {
+		t.Fatalf("expected 中国移动, got %q", got)
+	}
+	if got := normalizeISP("Chinanet"); got != "中国电信" {
+		t.Fatalf("expected 中国电信, got %q", got)
+	}
+	if got := normalizeISP("Hangzhou Alibaba Advertising Co"); got != "阿里云网络" {
+		t.Fatalf("expected 阿里云网络, got %q", got)
+	}
+	if got := normalizeNetwork("cellular"); got != "蜂窝移动网络" {
+		t.Fatalf("expected 蜂窝移动网络, got %q", got)
+	}
+	if got := normalizeDisplayProvince("比利时", "Brussels Capital"); got != "海外 · 比利时" {
+		t.Fatalf("expected 海外 · 比利时, got %q", got)
+	}
+	if got := humanizeActionDetail("signal_connect", "/api/v1/ws/signal", "建立局域网直连信令"); got != "局域网设备互传配对" {
+		t.Fatalf("expected deduplicated 局域网设备互传配对, got %q", got)
 	}
 }

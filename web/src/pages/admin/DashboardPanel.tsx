@@ -3,6 +3,7 @@ import type { EChartsOption } from 'echarts';
 import { api, type DashboardData } from '../../api/client';
 import { formatBytes } from '../../protocol/filename';
 import { EChartCanvas } from '../../components/EChartCanvas';
+import { IconActivity } from '../../components/Icons';
 
 interface TelemetrySample {
   timeLabel: string;
@@ -141,18 +142,20 @@ export function DashboardPanel() {
     return {
       tooltip: {
         trigger: 'axis',
-        backgroundColor: '#111215',
-        borderColor: '#27272a',
+        backgroundColor: 'rgba(17, 18, 21, 0.94)',
+        borderColor: 'rgba(255, 255, 255, 0.12)',
+        padding: [10, 14],
         textStyle: { color: '#fafafa', fontSize: 12 }
       },
       legend: {
         top: 0,
-        right: 6,
+        left: 'center',
         itemWidth: 12,
         itemHeight: 8,
+        itemGap: 18,
         textStyle: { color: '#52525b', fontSize: 12 }
       },
-      grid: { top: 34, left: 44, right: 44, bottom: 26 },
+      grid: { top: 48, left: 48, right: 48, bottom: 26 },
       xAxis: {
         type: 'category',
         data: samples.map((s) => s.timeLabel),
@@ -163,13 +166,15 @@ export function DashboardPanel() {
       yAxis: [
         {
           type: 'value',
+          min: 0,
           name: '内存（兆）',
           nameTextStyle: { color: '#71717a', fontSize: 11 },
-          splitLine: { lineStyle: { color: '#f1f1f3', type: 'dashed' } },
+          splitLine: { lineStyle: { color: '#f1f0ec', type: 'dashed' } },
           axisLabel: { color: '#71717a', fontSize: 10.5 }
         },
         {
           type: 'value',
+          min: 0,
           name: '协程数',
           minInterval: 1,
           nameTextStyle: { color: '#71717a', fontSize: 11 },
@@ -181,10 +186,10 @@ export function DashboardPanel() {
         {
           name: '堆内存占用',
           type: 'line',
-          smooth: 0.35,
+          smooth: 0.25,
           symbolSize: 5,
-          lineStyle: { width: 2.4, color: '#0f766e' },
-          itemStyle: { color: '#0f766e' },
+          lineStyle: { width: 2.5, color: '#0f766e' },
+          itemStyle: { color: '#0f766e', borderColor: '#ffffff', borderWidth: 1.5 },
           areaStyle: {
             color: {
               type: 'linear',
@@ -204,7 +209,7 @@ export function DashboardPanel() {
           name: '活跃协程',
           type: 'line',
           yAxisIndex: 1,
-          smooth: 0.35,
+          smooth: 0.25,
           symbolSize: 4,
           lineStyle: { width: 2, color: '#c2410c', type: 'dashed' },
           itemStyle: { color: '#c2410c' },
@@ -214,6 +219,15 @@ export function DashboardPanel() {
     };
   }, [samples]);
 
+  const diskSegments = useMemo(
+    () => [
+      { label: '安装包仓储', bytes: relBytes, color: '#111215' },
+      { label: '按需资源包', bytes: resBytes, color: '#0f766e' },
+      { label: '系统元数据库', bytes: dbBytes, color: '#c2410c' }
+    ],
+    [relBytes, resBytes, dbBytes]
+  );
+
   const diskDonutOption = useMemo<EChartsOption>(() => {
     const relMB = Math.round((relBytes / (1024 * 1024)) * 100) / 100;
     const resMB = Math.round((resBytes / (1024 * 1024)) * 100) / 100;
@@ -221,25 +235,28 @@ export function DashboardPanel() {
     return {
       tooltip: {
         trigger: 'item',
-        backgroundColor: '#111215',
-        borderColor: '#27272a',
+        backgroundColor: 'rgba(17, 18, 21, 0.94)',
+        borderColor: 'rgba(255, 255, 255, 0.12)',
         textStyle: { color: '#fafafa', fontSize: 12 },
         formatter: '{b}：<strong>{c} 兆字节</strong>（{d}%）'
       },
-      legend: {
-        bottom: 0,
-        itemWidth: 10,
-        itemHeight: 10,
-        textStyle: { color: '#52525b', fontSize: 12 }
+      title: {
+        text: formatBytes(actualTotalDisk),
+        subtext: '总磁盘占用',
+        left: 'center',
+        top: '39%',
+        textStyle: { fontSize: 16, fontWeight: 700, color: '#111215' },
+        subtextStyle: { fontSize: 11, color: '#71717a' },
+        itemGap: 4
       },
       color: ['#111215', '#0f766e', '#c2410c'],
       series: [
         {
           name: '服务器存储构成',
           type: 'pie',
-          radius: ['52%', '76%'],
-          center: ['50%', '43%'],
-          itemStyle: { borderRadius: 6, borderColor: '#ffffff', borderWidth: 2 },
+          radius: ['58%', '82%'],
+          center: ['50%', '50%'],
+          itemStyle: { borderRadius: 6, borderColor: '#ffffff', borderWidth: 2.5 },
           label: { show: false },
           data: [
             { name: '安装包仓储', value: relMB },
@@ -249,149 +266,176 @@ export function DashboardPanel() {
         }
       ]
     };
-  }, [relBytes, resBytes, dbBytes]);
+  }, [relBytes, resBytes, dbBytes, actualTotalDisk]);
 
   return (
-    <div style={{ display: 'grid', gap: 22 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: 12 }}>
-        <div>
-          <h1 style={{ fontSize: 22 }}>运行概览与实时监控</h1>
-          <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-            每 5 秒自动采集在线设备、访客规模、服务内存波形、存储构成与零落盘转发速率
-          </p>
+    <div className="admin-stack">
+      {/* Executive Page Header */}
+      <header className="admin-page-hero">
+        <div className="admin-hero-title-group">
+          <span className="admin-hero-icon" data-tone="celadon">
+            <IconActivity size={20} />
+          </span>
+          <div>
+            <h1 className="admin-hero-title">运行概览与实时监控</h1>
+            <p className="admin-hero-sub">
+              每 5 秒自动采集在线信令设备、访客规模、服务端内存波形、磁盘构成与零落盘转发速率
+            </p>
+          </div>
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <div className={`badge ${serverRelayEnabled ? '' : 'badge-success'}`} style={{ padding: '5px 11px', background: '#ffffff' }}>
+        <div className="admin-hero-actions">
+          <span className={`admin-card-pill ${serverRelayEnabled ? '' : 'admin-card-pill-celadon'}`}>
             <span className={`status-dot ${serverRelayEnabled ? 'status-dot-live' : ''}`} />
-            <span>{serverRelayEnabled ? '跨网中继总闸：允许按需' : '跨网中继总闸：已关闭（绝对零流量）'}</span>
-          </div>
-          <div className="badge" style={{ padding: '5px 11px', background: '#ffffff' }}>
+            <span>{serverRelayEnabled ? '跨网中继：按需允许' : '跨网中继：全服关闭'}</span>
+          </span>
+          <span className="admin-card-pill admin-card-pill-celadon">
             <span className="status-dot status-dot-live" />
-            <span className="tabular">用户文件落盘：{data?.relay.storedUserBytes ?? 0} 字节</span>
-          </div>
+            <span>用户文件落盘：{data?.relay.storedUserBytes ?? 0} 字节</span>
+          </span>
         </div>
-      </div>
+      </header>
 
-      {/* Balanced 4x2 Architectural Hairline Metric Strip (Pure Chinese) */}
-      <div className="metric-strip" role="region" aria-label="核心运行指标">
-        <div className="metric-cell">
-          <div className="metric-cell-head">
+      {/* 8 Elevated KPI Cards */}
+      <div className="admin-kpi-grid" role="region" aria-label="核心运行指标">
+        <article className="admin-kpi-card" data-tone="obsidian">
+          <div className="admin-kpi-head">
             <span>累计独立访客</span>
+            <span className="admin-kpi-dot" />
           </div>
-          <div className="metric-cell-value">{data?.analytics?.totalUniqueUsers ?? 0}</div>
-          <div className="metric-cell-sub">近七日活跃 {data?.analytics?.weekUniqueUsers ?? 0} 人</div>
-        </div>
+          <div className="admin-kpi-value">{data?.analytics?.totalUniqueUsers ?? 0}</div>
+          <div className="admin-kpi-sub">近七日活跃 {data?.analytics?.weekUniqueUsers ?? 0} 人</div>
+        </article>
 
-        <div className="metric-cell">
-          <div className="metric-cell-head">
+        <article className="admin-kpi-card" data-tone="celadon">
+          <div className="admin-kpi-head">
             <span>今日活跃访客</span>
             <span className="status-dot status-dot-live status-dot-pulse" />
           </div>
-          <div className="metric-cell-value">{data?.analytics?.todayUniqueUsers ?? 0}</div>
-          <div className="metric-cell-sub">今日操作 {data?.analytics?.todayEvents ?? 0} 次</div>
-        </div>
+          <div className="admin-kpi-value">{data?.analytics?.todayUniqueUsers ?? 0}</div>
+          <div className="admin-kpi-sub">今日共产生 {data?.analytics?.todayEvents ?? 0} 次操作</div>
+        </article>
 
-        <div className="metric-cell">
-          <div className="metric-cell-head">
+        <article className="admin-kpi-card" data-tone="celadon">
+          <div className="admin-kpi-head">
             <span>在线信令设备</span>
+            <span className="admin-kpi-dot" />
           </div>
-          <div className="metric-cell-value">{data?.signaling.onlinePeers ?? 0}</div>
-          <div className="metric-cell-sub">
-            同网房间 {data?.signaling.activeLanRooms ?? 0} · 配对 {data?.signaling.pairedSessions ?? 0}
+          <div className="admin-kpi-value">{data?.signaling.onlinePeers ?? 0}</div>
+          <div className="admin-kpi-sub">
+            同网房间 {data?.signaling.activeLanRooms ?? 0} · 已配对 {data?.signaling.pairedSessions ?? 0}
           </div>
-        </div>
+        </article>
 
-        <div className="metric-cell">
-          <div className="metric-cell-head">
+        <article className="admin-kpi-card" data-tone="terracotta">
+          <div className="admin-kpi-head">
             <span>安装包累计下载</span>
+            <span className="admin-kpi-dot" />
           </div>
-          <div className="metric-cell-value">{data?.totalDownloads ?? 0}</div>
-          <div className="metric-cell-sub">覆盖 {data?.analytics?.provinceCount ?? 0} 个省份与地区</div>
-        </div>
+          <div className="admin-kpi-value">{data?.totalDownloads ?? 0}</div>
+          <div className="admin-kpi-sub">覆盖全国 {data?.analytics?.provinceCount ?? 0} 个省份</div>
+        </article>
 
-        <div className="metric-cell">
-          <div className="metric-cell-head">
+        <article className="admin-kpi-card" data-tone="obsidian">
+          <div className="admin-kpi-head">
             <span>活跃流式转发会话</span>
+            <span className="admin-kpi-dot" />
           </div>
-          <div className="metric-cell-value">{data?.relay.activeSessions ?? 0}</div>
-          <div className="metric-cell-sub">
+          <div className="admin-kpi-value">{data?.relay.activeSessions ?? 0}</div>
+          <div className="admin-kpi-sub">
             累计中继 {formatBytes(data?.relay.totalForwardedBytes ?? 0)} · 上限 {data?.relay.maxConcurrentSessions ?? 64} 路
           </div>
-        </div>
+        </article>
 
-        <div className="metric-cell">
-          <div className="metric-cell-head">
+        <article className="admin-kpi-card" data-tone="amber">
+          <div className="admin-kpi-head">
             <span>实时转发速率</span>
+            <span className="admin-kpi-dot" />
           </div>
-          <div className="metric-cell-value">{formatBytes(data?.relay.currentBytesPerSec ?? 0)}/秒</div>
-          <div className="metric-cell-sub">
+          <div className="admin-kpi-value">{formatBytes(data?.relay.currentBytesPerSec ?? 0)}/秒</div>
+          <div className="admin-kpi-sub">
             全局上限 {formatBytes(data?.relay.globalMaxBytesPerSec ?? 16 * 1024 * 1024)}/秒
           </div>
-        </div>
+        </article>
 
-        <div className="metric-cell">
-          <div className="metric-cell-head">
+        <article className="admin-kpi-card" data-tone={openDiag > 0 ? 'danger' : 'celadon'}>
+          <div className="admin-kpi-head">
             <span>待处理诊断工单</span>
-            {openDiag > 0 && <span className="status-dot" style={{ color: 'var(--danger)' }} />}
+            <span className="admin-kpi-dot" />
           </div>
-          <div className="metric-cell-value" style={{ color: openDiag > 0 ? 'var(--danger)' : undefined }}>
+          <div className="admin-kpi-value" style={{ color: openDiag > 0 ? 'var(--danger)' : undefined }}>
             {openDiag}
           </div>
-          <div className="metric-cell-sub">聚合问题组 {data?.diagnostics?.uniqueGroups ?? 0}</div>
-        </div>
+          <div className="admin-kpi-sub">自动聚合问题组 {data?.diagnostics?.uniqueGroups ?? 0}</div>
+        </article>
 
-        <div className="metric-cell">
-          <div className="metric-cell-head">
+        <article className="admin-kpi-card" data-tone="obsidian">
+          <div className="admin-kpi-head">
             <span>生效中全局公告</span>
+            <span className="admin-kpi-dot" />
           </div>
-          <div className="metric-cell-value">{data?.activeAnnouncements ?? 0}</div>
-          <div className="metric-cell-sub">实时推送至官网与安卓端</div>
-        </div>
+          <div className="admin-kpi-value">{data?.activeAnnouncements ?? 0}</div>
+          <div className="admin-kpi-sub">实时同步至官网与安卓客户端</div>
+        </article>
       </div>
 
       {/* Live ECharts Runtime Waveform + Disk Composition Ring */}
       <div className="viz-grid-map">
-        <section className="panel" style={{ display: 'grid', gap: 12 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <section className="admin-card">
+          <div className="admin-card-head">
             <div>
-              <h2 style={{ fontSize: 15.5 }}>服务端实时负载波形</h2>
-              <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                连续运行 {formatUptime(sys?.uptimeSec ?? 0)} · 实时监测堆内存与并发协程数
+              <h2 className="admin-card-title">服务端实时负载波形</h2>
+              <p className="admin-card-sub">
+                已连续稳定运行 {formatUptime(sys?.uptimeSec ?? 0)} · 持续采样堆内存与并发协程数
               </p>
             </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <span className="badge">堆内存 {formatBytes(sys?.heapAllocBytes ?? 0)}</span>
-              <span className="badge">活跃协程 {sys?.goroutines ?? 0}</span>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <span className="admin-card-pill">堆内存 {formatBytes(sys?.heapAllocBytes ?? 0)}</span>
+              <span className="admin-card-pill admin-card-pill-celadon">活跃协程 {sys?.goroutines ?? 0}</span>
             </div>
           </div>
-          <EChartCanvas option={runtimeWaveOption} height={240} ariaLabel="服务端实时内存与协程监控波形图" />
+          <EChartCanvas option={runtimeWaveOption} height={248} ariaLabel="服务端实时内存与协程监控波形图" />
         </section>
 
-        <section className="panel" style={{ display: 'grid', gap: 12 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+        <section className="admin-card">
+          <div className="admin-card-head">
             <div>
-              <h2 style={{ fontSize: 15.5 }}>服务器磁盘占用构成</h2>
-              <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                总计 {formatBytes(actualTotalDisk)} · 用户传输文件永久保持 0 字节
-              </p>
+              <h2 className="admin-card-title">服务器磁盘占用构成</h2>
+              <p className="admin-card-sub">用户传输文件永久保持 0 字节，不落盘不留存</p>
+            </div>
+            <span className="admin-card-pill admin-card-pill-celadon">零用户文件</span>
+          </div>
+          <div style={{ display: 'grid', gap: 12 }}>
+            <EChartCanvas option={diskDonutOption} height={172} ariaLabel="服务器磁盘构成环形图" />
+            <div className="admin-channel-list">
+              {diskSegments.map((seg) => {
+                const pct = actualTotalDisk > 0 ? Math.round((seg.bytes / actualTotalDisk) * 1000) / 10 : 0;
+                return (
+                  <div key={seg.label} className="admin-channel-row">
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                      <span style={{ inlineSize: 9, blockSize: 9, borderRadius: 3, background: seg.color }} />
+                      <span style={{ fontWeight: 500 }}>{seg.label}</span>
+                    </span>
+                    <span className="tabular" style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+                      <strong style={{ color: 'var(--ink-primary)' }}>{formatBytes(seg.bytes)}</strong> · {pct}%
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           </div>
-          <EChartCanvas option={diskDonutOption} height={240} ariaLabel="服务器磁盘构成环形图" />
         </section>
       </div>
 
       {/* Active Server Relay Pipes with 1-click Disconnect */}
-      <section className="panel" style={{ display: 'grid', gap: 14 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+      <section className="admin-card">
+        <div className="admin-card-head">
           <div>
-            <h2 style={{ fontSize: 15.5 }}>当前活跃跨网中继会话（{relaySessions.length}）</h2>
-            <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
+            <h2 className="admin-card-title">当前活跃跨网中继会话（{relaySessions.length}）</h2>
+            <p className="admin-card-sub">
               仅当双端手动开启「临时跨网转发」时才会出现；同局域网点对点直连不占用此处任何带宽
             </p>
           </div>
-          <span className="tabular" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
-            本进程累计中继：{formatBytes(data?.relay.totalForwardedBytes ?? 0)}
-          </span>
+          <span className="admin-card-pill">本进程累计中继 {formatBytes(data?.relay.totalForwardedBytes ?? 0)}</span>
         </div>
         <div tabIndex={0} role="region" aria-label="活跃中继会话表" className="table-wrapper">
           <table className="data-table">
@@ -423,7 +467,7 @@ export function DashboardPanel() {
               ))}
               {relaySessions.length === 0 && (
                 <tr>
-                  <td colSpan={4} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 20 }}>
+                  <td colSpan={4} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 22 }}>
                     当前无活跃服务器中继会话（服务器转发流量消耗为 0）
                   </td>
                 </tr>
@@ -434,10 +478,13 @@ export function DashboardPanel() {
       </section>
 
       {/* Live Connected Signaling Peers */}
-      <section className="panel" style={{ display: 'grid', gap: 14 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-          <h2 style={{ fontSize: 15.5 }}>当前在线信令设备（{data?.livePeers?.length ?? 0}）</h2>
-          <span className="tabular" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+      <section className="admin-card">
+        <div className="admin-card-head">
+          <div>
+            <h2 className="admin-card-title">当前在线信令设备（{data?.livePeers?.length ?? 0}）</h2>
+            <p className="admin-card-sub">仅交换极轻量级局域网配对元数据，文件传输全程不经过服务器</p>
+          </div>
+          <span className="admin-card-pill">
             同网房间 {data?.signaling.activeLanRooms ?? 0} · 已配对 {data?.signaling.pairedSessions ?? 0}
           </span>
         </div>
@@ -484,12 +531,15 @@ export function DashboardPanel() {
       </section>
 
       {/* Pure-Memory Relay Policy + Master Kill-Switch */}
-      <section className="panel" style={{ display: 'grid', gap: 14 }}>
-        <div>
-          <h2 style={{ fontSize: 15.5 }}>纯内存流式转发总闸与带宽保护策略（热生效）</h2>
-          <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--ink-tertiary)' }}>
-            关闭总闸后服务端将直接拒绝所有跨网转发请求并断开现有中继管道，确保服务器不产生任何文件转发流量
-          </p>
+      <section className="admin-card">
+        <div className="admin-card-head">
+          <div>
+            <h2 className="admin-card-title">纯内存流式转发总闸与带宽保护策略</h2>
+            <p className="admin-card-sub">
+              修改后实时热生效；关闭总闸将直接拒绝一切跨网转发并断开现有管道，彻底保护服务器流量包
+            </p>
+          </div>
+          <span className="admin-card-pill">即时热更新</span>
         </div>
 
         <form onSubmit={handleSaveSettings} style={{ display: 'grid', gap: 14 }}>

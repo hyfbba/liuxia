@@ -9,13 +9,14 @@ import {
   type ParsedLogAnalysis
 } from '../../api/client';
 import { FileDropInput } from '../../components/FileDropInput';
+import { IconTerminal } from '../../components/Icons';
 
 type DiagTab = 'groups' | 'list' | 'analyzer' | 'audit';
 
 const SEVERITY_BADGE: Record<string, { label: string; cls: string }> = {
   fatal: { label: '致命闪退', cls: 'badge-danger' },
   error: { label: '功能异常', cls: 'badge-warning' },
-  warn: { label: '网络/警告', cls: 'badge-accent' },
+  warn: { label: '网络警告', cls: 'badge-accent' },
   info: { label: '用户反馈', cls: 'badge-success' }
 };
 
@@ -25,6 +26,62 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   resolved: { label: '已修复', cls: 'badge-success' },
   ignored: { label: '已忽略', cls: '' }
 };
+
+const MODULE_LABELS: Record<string, string> = {
+  transfer: '跨端互传',
+  docscan: '文档扫描',
+  media: '音视频工坊',
+  vault: '离线加密箱',
+  app: '主程序',
+  network: '网络连接',
+  updater: '版本更新',
+  profile: '个人中心'
+};
+
+const AUDIT_ACTION_LABELS: Record<string, { label: string; cls: string }> = {
+  'admin.login': { label: '管理员登录', cls: 'badge-success' },
+  'admin.logout': { label: '退出后台登录', cls: '' },
+  'admin.credentials.update': { label: '修改账号密码', cls: 'badge-warning' },
+  'analytics.visit.delete': { label: '删除单条访客', cls: 'badge-warning' },
+  'analytics.clear': { label: '批量清理访客', cls: 'badge-danger' },
+  'announcement.create': { label: '发布新公告', cls: 'badge-success' },
+  'announcement.update': { label: '更新公告内容', cls: 'badge-accent' },
+  'announcement.delete': { label: '删除公告', cls: 'badge-danger' },
+  'relay.settings.update': { label: '修改中继流控', cls: 'badge-warning' },
+  'relay.session.disconnect': { label: '强断中继会话', cls: 'badge-danger' },
+  'release.create': { label: '发布新版安装包', cls: 'badge-success' },
+  'release.update': { label: '调整版本灰度', cls: 'badge-accent' },
+  'release.delete': { label: '删除历史版本', cls: 'badge-danger' },
+  'resource.upsert': { label: '上传按需资源包', cls: 'badge-success' },
+  'resource.toggle': { label: '启停资源包', cls: 'badge-accent' },
+  'resource.delete': { label: '删除资源包', cls: 'badge-danger' },
+  'cloudcfg.create': { label: '新增云控规则', cls: 'badge-success' },
+  'cloudcfg.update': { label: '编辑云控规则', cls: 'badge-accent' },
+  'cloudcfg.delete': { label: '删除云控规则', cls: 'badge-danger' },
+  'crash.status.update': { label: '更新工单状态', cls: 'badge-accent' },
+  'crash.group.update': { label: '批量标记问题组', cls: 'badge-success' },
+  'crash.delete': { label: '删除诊断工单', cls: 'badge-danger' },
+  'crash.prune': { label: '清理已解决日志', cls: 'badge-warning' }
+};
+
+function humanizeAuditTarget(raw: string): string {
+  const s = (raw || '').trim();
+  if (!s) return '系统默认';
+  if (s === 'relay_settings') return '跨网中继流控策略';
+  if (s === 'resolved') return '全部已修复与已忽略记录';
+  if (s === 'all') return '全部访问统计记录';
+  if (s.startsWith('older_than:')) {
+    const days = s.replace('older_than:', '').replace('d', '');
+    return `${days} 天前历史记录`;
+  }
+  if (s.startsWith('ip:')) {
+    return `指定地址 ${s.slice(3)}`;
+  }
+  return s
+    .replace(/-arm64-v8a$/i, '（64位主流架构）')
+    .replace(/-armeabi-v7a$/i, '（32位兼容架构）')
+    .replace(/-universal$/i, '（全架构通用）');
+}
 
 function sliceToMaxUtf8Bytes(input: string, maxBytes: number): string {
   const encoder = new TextEncoder();
@@ -147,7 +204,7 @@ export function CrashesPanel() {
         : JSON.stringify({ disableHevcHardware: true, maxVideoHeight: 1080 });
       const desc = isGlassOrRender ? '低功耗液态玻璃模式' : '关闭高压缩视频硬编并限制全高清画质';
       await api.adminCreateCloudConfig({
-        ruleName: `自动降级_${c.deviceBrand || 'all'}_${c.deviceModel || 'all'}`.slice(0, 48),
+        ruleName: `自动降级_${c.deviceBrand || '全部'}_${c.deviceModel || '全部'}`.slice(0, 48),
         brandPattern: c.deviceBrand || '*',
         modelPattern: c.deviceModel || '*',
         minSdk,
@@ -156,7 +213,7 @@ export function CrashesPanel() {
         priority: 10,
         enabled: true
       });
-      setActionTip(`已为机型「${c.deviceBrand || '*'} ${c.deviceModel || '*'}」一键下发云控降级规则（${desc}）`);
+      setActionTip(`已为机型「${c.deviceBrand || '全部品牌'} ${c.deviceModel || '全部机型'}」一键下发云控降级规则（${desc}）`);
     } catch (err) {
       setErrorTip(err instanceof Error ? err.message : '下发云控规则失败');
     } finally {
@@ -181,12 +238,12 @@ export function CrashesPanel() {
     }
   };
 
-  const handleExportJson = () => {
+  const handleExportLogs = () => {
     const blob = new Blob([JSON.stringify(crashes, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `liuxia-diagnostics-${Date.now()}.json`;
+    a.download = `流匣诊断日志_${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
@@ -198,7 +255,7 @@ export function CrashesPanel() {
     setErrorTip('');
     try {
       const res = await api.adminPruneResolvedCrashes();
-      setActionTip(`已清理 ${res.deleted} 条已解决/已忽略的诊断记录`);
+      setActionTip(`已清理 ${res.deleted} 条已解决或已忽略的诊断记录`);
       loadData();
     } catch (err) {
       setErrorTip(err instanceof Error ? err.message : '清理失败');
@@ -225,17 +282,22 @@ export function CrashesPanel() {
   };
 
   return (
-    <div style={{ display: 'grid', gap: 20 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: 12 }}>
-        <div>
-          <h1 style={{ fontSize: 22 }}>智能日志解析与审计</h1>
-          <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-            自动识别崩溃根因、高亮定位业务代码行、按指纹聚类相同问题，支持粘贴原始日志即时解析
-          </p>
+    <div className="admin-stack">
+      <header className="admin-page-hero">
+        <div className="admin-hero-title-group">
+          <span className="admin-hero-icon">
+            <IconTerminal size={20} />
+          </span>
+          <div>
+            <h1 className="admin-hero-title">智能日志解析与操作审计</h1>
+            <p className="admin-hero-sub">
+              自动识别崩溃根因、高亮定位业务代码行、按指纹聚类相同问题，并全程记录管理员操作审计轨迹
+            </p>
+          </div>
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportJson}>
-            导出日志数据
+        <div className="admin-hero-actions">
+          <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportLogs}>
+            导出日志备份
           </button>
           <button type="button" className="btn btn-outline btn-sm" disabled={busy} onClick={() => void handlePruneResolved()}>
             清理已解决
@@ -244,40 +306,52 @@ export function CrashesPanel() {
             刷新日志
           </button>
         </div>
-      </div>
+      </header>
 
       {actionTip && <div className="notice-banner notice-banner-success">{actionTip}</div>}
       {errorTip && <div className="notice-banner notice-banner-danger">{errorTip}</div>}
 
-      {/* Balanced 4-Column Architectural Hairline Strip */}
-      <div className="metric-strip" role="region" aria-label="诊断指标摘要">
-        <div className="metric-cell">
-          <div className="metric-cell-head"><span>累计诊断上报</span></div>
-          <div className="metric-cell-value">{summary.totalCount}</div>
-          <div className="metric-cell-sub">已修复关闭 {summary.resolvedCount}</div>
-        </div>
-        <div className="metric-cell">
-          <div className="metric-cell-head">
-            <span>待处理问题</span>
-            {summary.openCount > 0 && <span className="status-dot" style={{ color: 'var(--danger)' }} />}
+      {/* 4 Elevated KPI Cards */}
+      <div className="admin-kpi-grid" role="region" aria-label="诊断指标摘要">
+        <article className="admin-kpi-card" data-tone="obsidian">
+          <div className="admin-kpi-head">
+            <span>累计诊断上报</span>
+            <span className="admin-kpi-dot" />
           </div>
-          <div className="metric-cell-value" style={{ color: summary.openCount > 0 ? 'var(--danger)' : undefined }}>
+          <div className="admin-kpi-value">{summary.totalCount}</div>
+          <div className="admin-kpi-sub">已修复并关闭 {summary.resolvedCount} 条</div>
+        </article>
+
+        <article className="admin-kpi-card" data-tone={summary.openCount > 0 ? 'danger' : 'celadon'}>
+          <div className="admin-kpi-head">
+            <span>待处理问题</span>
+            <span className="admin-kpi-dot" />
+          </div>
+          <div className="admin-kpi-value" style={{ color: summary.openCount > 0 ? 'var(--danger)' : undefined }}>
             {summary.openCount}
           </div>
-          <div className="metric-cell-sub">包含排查中工单</div>
-        </div>
-        <div className="metric-cell">
-          <div className="metric-cell-head"><span>致命闪退记录</span></div>
-          <div className="metric-cell-value" style={{ color: summary.fatalCount > 0 ? 'var(--danger)' : undefined }}>
+          <div className="admin-kpi-sub">包含排查中与未认领工单</div>
+        </article>
+
+        <article className="admin-kpi-card" data-tone={summary.fatalCount > 0 ? 'terracotta' : 'celadon'}>
+          <div className="admin-kpi-head">
+            <span>致命闪退记录</span>
+            <span className="admin-kpi-dot" />
+          </div>
+          <div className="admin-kpi-value" style={{ color: summary.fatalCount > 0 ? 'var(--danger)' : undefined }}>
             {summary.fatalCount}
           </div>
-          <div className="metric-cell-sub">自动抓取崩溃现场</div>
-        </div>
-        <div className="metric-cell">
-          <div className="metric-cell-head"><span>聚合独立问题</span></div>
-          <div className="metric-cell-value">{summary.uniqueGroups}</div>
-          <div className="metric-cell-sub">按异常指纹自动归并</div>
-        </div>
+          <div className="admin-kpi-sub">由客户端异常捕获器自动上报</div>
+        </article>
+
+        <article className="admin-kpi-card" data-tone="celadon">
+          <div className="admin-kpi-head">
+            <span>聚合独立问题</span>
+            <span className="admin-kpi-dot" />
+          </div>
+          <div className="admin-kpi-value">{summary.uniqueGroups}</div>
+          <div className="admin-kpi-sub">相同根因自动归并去重</div>
+        </article>
       </div>
 
       {/* Architectural Underline Tabs */}
@@ -308,14 +382,14 @@ export function CrashesPanel() {
           {groups.map((g) => {
             const sev = SEVERITY_BADGE[g.severity] || SEVERITY_BADGE.error;
             return (
-              <div key={g.fingerprint} className="panel" style={{ display: 'grid', gap: 10 }}>
+              <div key={g.fingerprint} className="admin-card">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 14, flexWrap: 'wrap' }}>
                   <div style={{ display: 'grid', gap: 6, flex: 1, minInlineSize: 240 }}>
                     <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                       <span className={`badge ${sev.cls}`}>{sev.label}</span>
                       <span className="badge">{g.category}</span>
                       <span className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                        #{g.fingerprint}
+                        指纹 #{g.fingerprint}
                       </span>
                     </div>
                     <div style={{ fontSize: 15.5, fontWeight: 600 }}>{g.diagnosisSummary}</div>
@@ -328,7 +402,7 @@ export function CrashesPanel() {
                   <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 8 }}>
                     <div className="tabular" style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
                       累计 <strong style={{ color: 'var(--ink-primary)' }}>{g.count}</strong> 次（待处理 {g.openCount}）·{' '}
-                      {g.affectedModels} 款机型 · v{g.latestVersion}
+                      {g.affectedModels} 款机型 · 版本 {g.latestVersion}
                     </div>
                     <div style={{ display: 'flex', gap: 8 }}>
                       <button
@@ -361,8 +435,10 @@ export function CrashesPanel() {
             );
           })}
           {groups.length === 0 && (
-            <div className="panel" style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 36, fontSize: 13.5 }}>
-              当前暂无客户端异常上报。手机端在「我的 → 上传诊断日志」提交后，将自动聚类并生成中文根因定位。
+            <div className="admin-card">
+              <div className="admin-empty-state">
+                当前暂无客户端异常上报。手机端在「我的 → 上传诊断日志」提交后，将自动聚类并生成中文根因定位。
+              </div>
             </div>
           )}
         </section>
@@ -371,140 +447,149 @@ export function CrashesPanel() {
       {/* TAB 2: All Logs + Root-Cause Inspector */}
       {tab === 'list' && (
         <div style={{ display: 'grid', gap: 16 }}>
-          <div className="panel" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', padding: '14px 16px' }}>
-            <select
-              className="select"
-              style={{ maxInlineSize: 148 }}
-              value={severityFilter}
-              onChange={(e) => setSeverityFilter(e.target.value)}
-              aria-label="按级别筛选"
-            >
-              <option value="all">全部级别</option>
-              <option value="fatal">致命闪退</option>
-              <option value="error">功能异常</option>
-              <option value="warn">网络/警告</option>
-              <option value="info">用户反馈</option>
-            </select>
-            <select
-              className="select"
-              style={{ maxInlineSize: 148 }}
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              aria-label="按状态筛选"
-            >
-              <option value="all">全部状态</option>
-              <option value="open">待处理</option>
-              <option value="investigating">排查中</option>
-              <option value="resolved">已修复</option>
-              <option value="ignored">已忽略</option>
-            </select>
-            <input
-              type="search"
-              className="input"
-              style={{ flex: 1, minInlineSize: 200 }}
-              placeholder="搜索机型、异常类、堆栈关键字或用户描述..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') loadData();
-              }}
-            />
-            {fpFilter && (
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setFpFilter('')}>
-                清除 #{fpFilter}
+          <div className="admin-card" style={{ padding: '14px 18px' }}>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+              <select
+                className="select"
+                style={{ maxInlineSize: 148 }}
+                value={severityFilter}
+                onChange={(e) => setSeverityFilter(e.target.value)}
+                aria-label="按级别筛选"
+              >
+                <option value="all">全部级别</option>
+                <option value="fatal">致命闪退</option>
+                <option value="error">功能异常</option>
+                <option value="warn">网络警告</option>
+                <option value="info">用户反馈</option>
+              </select>
+              <select
+                className="select"
+                style={{ maxInlineSize: 148 }}
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                aria-label="按状态筛选"
+              >
+                <option value="all">全部状态</option>
+                <option value="open">待处理</option>
+                <option value="investigating">排查中</option>
+                <option value="resolved">已修复</option>
+                <option value="ignored">已忽略</option>
+              </select>
+              <input
+                type="search"
+                className="input"
+                style={{ flex: 1, minInlineSize: 200 }}
+                placeholder="搜索机型、异常关键字或用户描述..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') loadData();
+                }}
+              />
+              {fpFilter && (
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setFpFilter('')}>
+                  清除指纹 #{fpFilter}
+                </button>
+              )}
+              <button type="button" className="btn btn-primary btn-sm" onClick={loadData}>
+                筛选
               </button>
-            )}
-            <button type="button" className="btn btn-primary btn-sm" onClick={loadData}>
-              筛选
-            </button>
+            </div>
           </div>
 
-          <div tabIndex={0} role="region" aria-label="客户端诊断日志明细表" className="table-wrapper">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>工单 / 时间</th>
-                  <th>级别 / 状态</th>
-                  <th>分类与自动解析摘要</th>
-                  <th>机型与版本</th>
-                  <th>定位代码</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {crashes.map((c) => {
-                  const sev = SEVERITY_BADGE[c.severity] || SEVERITY_BADGE.error;
-                  const st = STATUS_BADGE[c.status] || STATUS_BADGE.open;
-                  return (
-                    <tr
-                      key={c.id}
-                      style={{
-                        background: selectedCrash?.id === c.id ? 'var(--surface-console)' : undefined,
-                        cursor: 'pointer'
-                      }}
-                      onClick={() => openCrashDetail(c)}
-                    >
-                      <th className="mono" style={{ fontSize: 12 }}>
-                        #{c.id} · {formatLocalTime(c.createdAt).slice(5)}
-                      </th>
-                      <td data-label="级别 / 状态">
-                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
-                          <span className={`badge ${sev.cls}`}>{sev.label}</span>
-                          <span className={`badge ${st.cls}`}>{st.label}</span>
-                        </div>
-                      </td>
-                      <td data-label="分类与自动解析摘要" style={{ maxInlineSize: 320 }}>
-                        <div style={{ fontWeight: 600, fontSize: 13 }}>{c.category}</div>
-                        <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-                          {c.diagnosisSummary || c.errorType}
-                        </div>
-                      </td>
-                      <td data-label="机型与版本">
-                        {c.deviceBrand} {c.deviceModel}
-                        <div className="tabular" style={{ fontSize: 11.5, color: 'var(--ink-tertiary)' }}>
-                          版本 {c.appVersion} · 系统接口 {c.androidSdk}
-                        </div>
-                      </td>
-                      <td data-label="定位代码" className="mono" style={{ fontSize: 12 }}>
-                        {c.rootCauseFrame || c.module}
-                      </td>
-                      <td data-label="操作">
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            openCrashDetail(c);
-                          }}
-                        >
-                          查看解析
-                        </button>
+          <section className="admin-card" style={{ padding: 0 }}>
+            <div tabIndex={0} role="region" aria-label="客户端诊断日志明细表" className="table-wrapper" style={{ border: 'none' }}>
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>工单 / 时间</th>
+                    <th>级别 / 状态</th>
+                    <th>分类与自动解析摘要</th>
+                    <th>机型与版本</th>
+                    <th>所属模块与定位</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {crashes.map((c) => {
+                    const sev = SEVERITY_BADGE[c.severity] || SEVERITY_BADGE.error;
+                    const st = STATUS_BADGE[c.status] || STATUS_BADGE.open;
+                    return (
+                      <tr
+                        key={c.id}
+                        style={{
+                          background: selectedCrash?.id === c.id ? '#f0fdfa' : undefined,
+                          cursor: 'pointer'
+                        }}
+                        onClick={() => openCrashDetail(c)}
+                      >
+                        <th className="mono" style={{ fontSize: 12 }}>
+                          #{c.id} · {formatLocalTime(c.createdAt).slice(5)}
+                        </th>
+                        <td data-label="级别 / 状态">
+                          <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                            <span className={`badge ${sev.cls}`}>{sev.label}</span>
+                            <span className={`badge ${st.cls}`}>{st.label}</span>
+                          </div>
+                        </td>
+                        <td data-label="分类与自动解析摘要" style={{ maxInlineSize: 320 }}>
+                          <div style={{ fontWeight: 600, fontSize: 13 }}>{c.category}</div>
+                          <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+                            {c.diagnosisSummary || c.errorType}
+                          </div>
+                        </td>
+                        <td data-label="机型与版本">
+                          {c.deviceBrand} {c.deviceModel}
+                          <div className="tabular" style={{ fontSize: 11.5, color: 'var(--ink-tertiary)' }}>
+                            版本 {c.appVersion} · 系统接口 {c.androidSdk}
+                          </div>
+                        </td>
+                        <td data-label="所属模块与定位" style={{ fontSize: 12 }}>
+                          <span className="badge">{MODULE_LABELS[c.module] || c.module}</span>
+                          {c.rootCauseFrame && (
+                            <div className="mono" style={{ fontSize: 11.5, color: 'var(--ink-tertiary)', marginBlockStart: 3 }}>
+                              {c.rootCauseFrame}
+                            </div>
+                          )}
+                        </td>
+                        <td data-label="操作">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openCrashDetail(c);
+                            }}
+                          >
+                            查看解析
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {crashes.length === 0 && (
+                    <tr>
+                      <td colSpan={6} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 28 }}>
+                        暂无符合条件的诊断日志
                       </td>
                     </tr>
-                  );
-                })}
-                {crashes.length === 0 && (
-                  <tr>
-                    <td colSpan={6} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 26 }}>
-                      暂无符合条件的诊断日志
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
 
           {selectedCrash && (
-            <section className="panel" style={{ display: 'grid', gap: 16, borderColor: 'var(--ink-primary)' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+            <section className="admin-card" style={{ borderColor: 'var(--brand-celadon)' }}>
+              <div className="admin-card-head">
                 <div>
-                  <h2 style={{ fontSize: 17 }}>
+                  <h2 className="admin-card-title">
                     工单 #{selectedCrash.id} · {selectedCrash.category}
                   </h2>
-                  <div className="tabular" style={{ fontSize: 12, color: 'var(--ink-tertiary)', marginBlockStart: 3 }}>
+                  <p className="admin-card-sub">
                     指纹 #{selectedCrash.fingerprint} · {selectedCrash.deviceBrand} {selectedCrash.deviceModel} · 系统接口{' '}
                     {selectedCrash.androidSdk} · 版本 {selectedCrash.appVersion} · {formatLocalTime(selectedCrash.createdAt)}
-                  </div>
+                  </p>
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   {selectedCrash.recommendCloudRule && (
@@ -598,7 +683,7 @@ export function CrashesPanel() {
                 <input
                   className="input"
                   style={{ flex: 1, minInlineSize: 220 }}
-                  placeholder="填写排查结论或修复版本号（如 v1.3.0 已修复）"
+                  placeholder="填写排查结论或修复版本号（例如：版本 1.3.2 已修复）"
                   value={editNote}
                   onChange={(e) => setEditNote(e.target.value)}
                 />
@@ -613,12 +698,15 @@ export function CrashesPanel() {
 
       {/* TAB 3: Live Paste / Upload Log Instant Analyzer */}
       {tab === 'analyzer' && (
-        <section className="panel" style={{ display: 'grid', gap: 16 }}>
-          <div>
-            <h2 style={{ fontSize: 16 }}>在线原始日志智能解析器</h2>
-            <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-              拖入本地日志文件或粘贴客户端崩溃堆栈与传输轨迹，实时返回中文根因定位与修复建议
-            </p>
+        <section className="admin-card">
+          <div className="admin-card-head">
+            <div>
+              <h2 className="admin-card-title">在线原始日志智能解析器</h2>
+              <p className="admin-card-sub">
+                拖入本地日志文件或粘贴客户端崩溃堆栈与传输轨迹，实时返回中文根因定位与修复建议
+              </p>
+            </div>
+            <span className="admin-card-pill">不落盘即时分析</span>
           </div>
 
           <FileDropInput
@@ -631,8 +719,6 @@ export function CrashesPanel() {
               setRawLogFile(f);
               if (!f) return;
               try {
-                // Slice raw File before reading text so multi-hundred-MB logs never spike browser RAM
-                // and JSON-escaped payloads stay safely below the server's 128 KB request body cap.
                 const txt = await f.slice(0, 64 * 1024).text();
                 setRawLogInput(sliceToMaxUtf8Bytes(txt, 64 * 1024));
                 setErrorTip('');
@@ -654,7 +740,7 @@ export function CrashesPanel() {
             <input
               className="input"
               style={{ flex: 1, minInlineSize: 220 }}
-              placeholder="可选：补充现象描述（如“红米手机压缩 4K 视频报错”）"
+              placeholder="可选：补充现象描述（如“红米手机压缩高清视频报错”）"
               value={rawNoteInput}
               onChange={(e) => setRawNoteInput(e.target.value)}
             />
@@ -676,7 +762,7 @@ export function CrashesPanel() {
                 </span>
                 <span className="badge">{liveAnalysis.category}</span>
                 <span className="mono" style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                  {liveAnalysis.exceptionClass} · #{liveAnalysis.fingerprint}
+                  指纹 #{liveAnalysis.fingerprint}
                 </span>
               </div>
               <div style={{ fontSize: 15, fontWeight: 600 }}>{liveAnalysis.diagnosisSummary}</div>
@@ -701,45 +787,57 @@ export function CrashesPanel() {
         </section>
       )}
 
-      {/* TAB 4: Admin Audit Logs */}
+      {/* TAB 4: Admin Audit Logs (100% Pure Chinese Action Badges) */}
       {tab === 'audit' && (
-        <div tabIndex={0} role="region" aria-label="后台审计日志表" className="table-wrapper">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>管理员</th>
-                <th>操作项</th>
-                <th>目标</th>
-                <th>来源地址</th>
-              </tr>
-            </thead>
-            <tbody>
-              {logs.map((l) => (
-                <tr key={l.id}>
-                  <th className="mono" style={{ fontSize: 12 }}>
-                    {formatLocalTime(l.createdAt)}
-                  </th>
-                  <td data-label="管理员">{l.adminUser}</td>
-                  <td data-label="操作项" className="mono">
-                    {l.action}
-                  </td>
-                  <td data-label="目标">{l.target}</td>
-                  <td data-label="来源地址" className="mono">
-                    {l.ip}
-                  </td>
-                </tr>
-              ))}
-              {logs.length === 0 && (
+        <section className="admin-card" style={{ padding: 0 }}>
+          <div style={{ padding: '18px 22px 12px', borderBlockEnd: '1px solid rgba(17,18,21,0.06)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+            <div>
+              <h2 className="admin-card-title">后台操作安全审计日志</h2>
+              <p className="admin-card-sub">自动记录全部登录、发版、公告、流控与数据清理操作，不可篡改</p>
+            </div>
+            <span className="admin-card-pill">共 {logs.length} 条记录</span>
+          </div>
+          <div tabIndex={0} role="region" aria-label="后台审计日志表" className="table-wrapper" style={{ border: 'none' }}>
+            <table className="data-table">
+              <thead>
                 <tr>
-                  <td colSpan={5} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 24 }}>
-                    暂无审计日志
-                  </td>
+                  <th>操作时间</th>
+                  <th>管理员账号</th>
+                  <th>操作类型</th>
+                  <th>变更对象</th>
+                  <th>操作来源地址</th>
                 </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody>
+                {logs.map((l) => {
+                  const meta = AUDIT_ACTION_LABELS[l.action] || { label: l.action, cls: '' };
+                  return (
+                    <tr key={l.id}>
+                      <th className="mono" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+                        {formatLocalTime(l.createdAt)}
+                      </th>
+                      <td data-label="管理员账号" style={{ fontWeight: 500 }}>{l.adminUser}</td>
+                      <td data-label="操作类型">
+                        <span className={`badge ${meta.cls}`}>{meta.label}</span>
+                      </td>
+                      <td data-label="变更对象">{humanizeAuditTarget(l.target)}</td>
+                      <td data-label="操作来源地址" className="mono" style={{ fontSize: 12.5 }}>
+                        {l.ip}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {logs.length === 0 && (
+                  <tr>
+                    <td colSpan={5} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 28 }}>
+                      暂无后台操作审计记录
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
       )}
     </div>
   );

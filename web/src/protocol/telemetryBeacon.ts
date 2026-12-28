@@ -45,7 +45,7 @@ export function collectBrowserContext(): Omit<PingVisitPayload, 'path' | 'eventT
   }
 
   const cores = typeof nav.hardwareConcurrency === 'number' && nav.hardwareConcurrency > 0 ? `${nav.hardwareConcurrency} 核` : '';
-  const mem = typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 ? `${nav.deviceMemory}GB 内存` : '';
+  const mem = typeof nav.deviceMemory === 'number' && nav.deviceMemory > 0 ? `${nav.deviceMemory}G 内存` : '';
   const hardwareSpec = [cores, mem].filter(Boolean).join(' · ');
 
   const conn = nav.connection;

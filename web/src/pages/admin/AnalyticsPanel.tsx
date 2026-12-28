@@ -6,6 +6,7 @@ import {
   toChinaMapShortName,
   toFullProvinceName
 } from '../../components/EChartCanvas';
+import { IconGlobe } from '../../components/Icons';
 
 const EVENT_LABELS: Record<string, string> = {
   web_visit: '官网与网页访问',
@@ -25,17 +26,35 @@ const CLIENT_LABELS: Record<string, string> = {
   desktop: '电脑网页端'
 };
 
-const CHART_PALETTE = ['#0f766e', '#1e293b', '#c2410c', '#0284c7', '#4f46e5', '#64748b', '#a16207', '#71717a'];
+const CHART_PALETTE = ['#0f766e', '#1e293b', '#c2410c', '#d97706', '#0369a1', '#475569', '#6d28d9', '#71717a'];
+const FUNNEL_COLORS = ['#111215', '#334155', '#0f766e', '#c2410c'];
 
 type CleanupMode = 'all' | 'older_7' | 'older_30' | 'ip';
 type PortraitTab = 'client' | 'os' | 'browser' | 'resolution';
 
 function formatDwell(sec?: number): string {
-  if (!sec || sec <= 0) return '—';
+  if (!sec || sec <= 0) return '暂无';
   if (sec < 60) return `${sec} 秒`;
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return s > 0 ? `${m} 分 ${s} 秒` : `${m} 分钟`;
+}
+
+function humanizeActionLabel(raw?: string, eventType?: string): string {
+  const s = (raw || '').trim();
+  if (s && !s.startsWith('/')) return s;
+  if (s.startsWith('/dl/') || (s.includes('/releases/') && s.includes('/download'))) {
+    return '下载安卓安装包';
+  }
+  if (s.startsWith('/api/v1/ws/signal')) return '局域网设备互传配对';
+  if (s.startsWith('/api/v1/ws/relay')) return '跨网加密转发通道';
+  if (s.startsWith('/api/v1/client/check-update')) return '安卓端启动检查更新';
+  if (s.startsWith('/api/v1/client/telemetry') || s.startsWith('/api/v1/client/crash')) return '客户端诊断日志上报';
+  if (s.startsWith('/api/v1/client/resources')) return '按需下载离线资源包';
+  if (s.startsWith('/transfer')) return '打开网页互传工作台';
+  if (s === '/' || s === '') return EVENT_LABELS[eventType || ''] || '访问流匣官网首页';
+  if (s.startsWith('/api/')) return '系统服务接口访问';
+  return s;
 }
 
 function escapeCsvCell(val: string | number | undefined): string {
@@ -135,7 +154,7 @@ export function AnalyticsPanel() {
         v.browserName,
         v.deviceModel,
         v.referrerHost,
-        v.actionDetail,
+        humanizeActionLabel(v.actionDetail || v.path, v.eventType),
         v.screenRes
       ]
         .filter(Boolean)
@@ -253,8 +272,8 @@ export function AnalyticsPanel() {
         v.referrerHost || '直接访问',
         v.dwellSec ?? 0,
         EVENT_LABELS[v.eventType] || v.eventType,
-        v.actionDetail || v.path,
-        v.appVersion ? `v${v.appVersion}` : '网页端'
+        humanizeActionLabel(v.actionDetail || v.path, v.eventType),
+        v.appVersion ? `版本 ${v.appVersion}` : '网页端'
       ]
         .map(escapeCsvCell)
         .join(',')
@@ -278,6 +297,25 @@ export function AnalyticsPanel() {
   };
 
   const maxProvUV = Math.max(1, ...(data?.provinceStats || []).map((p) => p.uniqueVisitors));
+
+  // Window summaries for card header callouts
+  const trendWindowSummary = useMemo(() => {
+    const list = data?.dailyTrend || [];
+    const totalEvents = list.reduce((s, p) => s + p.totalEvents, 0);
+    const totalDownloads = list.reduce((s, p) => s + p.downloads, 0);
+    return { totalEvents, totalDownloads };
+  }, [data]);
+
+  const peakHourSummary = useMemo(() => {
+    const hours = data?.hourlyTrend || [];
+    let best = { hour: '—', totalEvents: 0 };
+    for (const h of hours) {
+      if (h.totalEvents > best.totalEvents) {
+        best = { hour: h.hour, totalEvents: h.totalEvents };
+      }
+    }
+    return best;
+  }, [data]);
 
   // 1. ECharts China 34-Province Choropleth Map
   const chinaMapOption = useMemo<EChartsOption>(() => {
@@ -307,8 +345,8 @@ export function AnalyticsPanel() {
     return {
       tooltip: {
         trigger: 'item',
-        backgroundColor: '#111215',
-        borderColor: '#27272a',
+        backgroundColor: 'rgba(17, 18, 21, 0.94)',
+        borderColor: 'rgba(255, 255, 255, 0.12)',
         borderWidth: 1,
         padding: [10, 14],
         textStyle: { color: '#fafafa', fontSize: 12.5 },
@@ -326,7 +364,7 @@ export function AnalyticsPanel() {
           return [
             `<div style="font-weight:600;margin-bottom:4px">${label}</div>`,
             `<div>独立访客：<strong>${d.value}</strong> 人（占比 ${d.share ?? 0}%）</div>`,
-            `<div style="color:#d4d4d8">累计操作：${d.events ?? 0} 次 · 点击筛选明细</div>`
+            `<div style="color:#d4d4d8">累计操作：${d.events ?? 0} 次 · 点击联动筛选</div>`
           ].join('');
         }
       },
@@ -336,7 +374,7 @@ export function AnalyticsPanel() {
         left: 14,
         bottom: 14,
         itemWidth: 10,
-        itemHeight: 84,
+        itemHeight: 82,
         text: ['高活跃', '低'],
         textStyle: { color: '#52525b', fontSize: 11 },
         inRange: {
@@ -358,7 +396,7 @@ export function AnalyticsPanel() {
             color: '#3f3f46'
           },
           itemStyle: {
-            areaColor: '#f5f5f4',
+            areaColor: '#f6f5f2',
             borderColor: '#d4d4d8',
             borderWidth: 0.9
           },
@@ -376,25 +414,27 @@ export function AnalyticsPanel() {
     };
   }, [data, selectedProvince]);
 
-  // 2. ECharts Multi-Day Trend Composite Chart (Bars + Smooth Gradient Area + Downloads Line)
+  // 2. ECharts Multi-Day Trend Composite Chart
   const trendOption = useMemo<EChartsOption>(() => {
     const trend = data?.dailyTrend || [];
     return {
       tooltip: {
         trigger: 'axis',
-        backgroundColor: '#111215',
-        borderColor: '#27272a',
+        backgroundColor: 'rgba(17, 18, 21, 0.94)',
+        borderColor: 'rgba(255, 255, 255, 0.12)',
+        padding: [10, 14],
         textStyle: { color: '#fafafa', fontSize: 12.5 },
-        axisPointer: { type: 'cross', lineStyle: { color: '#a1a1aa' } }
+        axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(15, 118, 110, 0.06)' } }
       },
       legend: {
         top: 0,
-        right: 8,
+        right: 4,
         itemWidth: 12,
         itemHeight: 8,
+        itemGap: 16,
         textStyle: { color: '#52525b', fontSize: 12 }
       },
-      grid: { top: 38, left: 42, right: 20, bottom: trend.length > 14 ? 48 : 28 },
+      grid: { top: 38, left: 40, right: 16, bottom: trend.length > 14 ? 46 : 26 },
       dataZoom:
         trend.length > 14
           ? [{ type: 'inside' }, { type: 'slider', height: 16, bottom: 4, borderColor: '#e4e4e7' }]
@@ -408,27 +448,38 @@ export function AnalyticsPanel() {
       },
       yAxis: {
         type: 'value',
+        min: 0,
         minInterval: 1,
-        splitLine: { lineStyle: { color: '#f1f1f3', type: 'dashed' } },
+        splitLine: { lineStyle: { color: '#f1f0ec', type: 'dashed' } },
         axisLabel: { color: '#71717a', fontSize: 11 }
       },
       series: [
         {
           name: '总访问与操作',
           type: 'bar',
-          barMaxWidth: 20,
+          barMaxWidth: 22,
           itemStyle: {
-            borderRadius: [5, 5, 0, 0],
-            color: 'rgba(17, 18, 21, 0.14)'
+            borderRadius: [6, 6, 0, 0],
+            color: {
+              type: 'linear',
+              x: 0,
+              y: 0,
+              x2: 0,
+              y2: 1,
+              colorStops: [
+                { offset: 0, color: 'rgba(30, 41, 59, 0.28)' },
+                { offset: 1, color: 'rgba(30, 41, 59, 0.07)' }
+              ]
+            }
           },
-          emphasis: { itemStyle: { color: 'rgba(17, 18, 21, 0.34)' } },
+          emphasis: { itemStyle: { color: 'rgba(30, 41, 59, 0.45)' } },
           data: trend.map((p) => p.totalEvents)
         },
         {
           name: '独立访客',
           type: 'line',
-          smooth: 0.35,
-          symbolSize: 6,
+          smooth: 0.25,
+          symbolSize: 7,
           lineStyle: { width: 2.6, color: '#0f766e' },
           itemStyle: { color: '#0f766e', borderColor: '#ffffff', borderWidth: 2 },
           areaStyle: {
@@ -449,50 +500,64 @@ export function AnalyticsPanel() {
         {
           name: '安装包下载',
           type: 'line',
-          smooth: 0.35,
-          symbolSize: 5,
+          smooth: 0.25,
+          symbolSize: 6,
           lineStyle: { width: 2, color: '#c2410c', type: 'dashed' },
-          itemStyle: { color: '#c2410c' },
+          itemStyle: { color: '#c2410c', borderColor: '#ffffff', borderWidth: 1.5 },
           data: trend.map((p) => p.downloads)
         }
       ]
     };
   }, [data]);
 
-  // 3. ECharts 24-Hour Peak Distribution Chart
+  // 3. ECharts 24-Hour Peak Distribution Chart (Highlight Peak Bar + Min-0 Monotone Curve)
   const hourlyOption = useMemo<EChartsOption>(() => {
     const hours = data?.hourlyTrend || [];
+    const maxEv = Math.max(1, ...hours.map((h) => h.totalEvents));
     return {
       tooltip: {
         trigger: 'axis',
-        backgroundColor: '#111215',
-        borderColor: '#27272a',
-        textStyle: { color: '#fafafa', fontSize: 12 }
+        backgroundColor: 'rgba(17, 18, 21, 0.94)',
+        borderColor: 'rgba(255, 255, 255, 0.12)',
+        padding: [10, 14],
+        textStyle: { color: '#fafafa', fontSize: 12 },
+        axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(15, 118, 110, 0.06)' } }
       },
-      grid: { top: 18, left: 34, right: 14, bottom: 26 },
+      legend: {
+        top: 0,
+        right: 4,
+        itemWidth: 12,
+        itemHeight: 8,
+        itemGap: 14,
+        textStyle: { color: '#52525b', fontSize: 12 }
+      },
+      grid: { top: 38, left: 36, right: 12, bottom: 26 },
       xAxis: {
         type: 'category',
-        data: hours.map((h) => h.hour.slice(0, 2)),
+        data: hours.map((h) => `${h.hour.slice(0, 2)}时`),
         axisLine: { lineStyle: { color: '#e4e4e7' } },
         axisTick: { show: false },
         axisLabel: { color: '#71717a', fontSize: 10.5, interval: 2 }
       },
       yAxis: {
         type: 'value',
+        min: 0,
         minInterval: 1,
-        splitLine: { lineStyle: { color: '#f1f1f3', type: 'dashed' } },
+        splitLine: { lineStyle: { color: '#f1f0ec', type: 'dashed' } },
         axisLabel: { color: '#71717a', fontSize: 10.5 }
       },
       series: [
         {
           name: '活跃事件',
           type: 'bar',
-          barMaxWidth: 12,
+          barMaxWidth: 13,
           itemStyle: {
-            borderRadius: [4, 4, 0, 0],
+            borderRadius: [5, 5, 0, 0],
             color: (params) => {
               const v = Number(params.value || 0);
-              return v > 0 ? '#0f766e' : '#e4e4e7';
+              if (v <= 0) return '#efeee9';
+              if (v === maxEv) return '#c2410c';
+              return '#0f766e';
             }
           },
           data: hours.map((h) => h.totalEvents)
@@ -500,59 +565,18 @@ export function AnalyticsPanel() {
         {
           name: '独立访客',
           type: 'line',
-          smooth: 0.4,
-          symbol: 'none',
+          smooth: false,
+          symbol: 'circle',
+          symbolSize: 4,
           lineStyle: { width: 2, color: '#111215' },
+          itemStyle: { color: '#111215' },
           data: hours.map((h) => h.uniqueVisitors)
         }
       ]
     };
   }, [data]);
 
-  // 4. ECharts Visitor Conversion Funnel
-  const funnelOption = useMemo<EChartsOption>(() => {
-    const items = data?.funnelStats || [];
-    const maxVal = Math.max(1, ...items.map((i) => i.count));
-    return {
-      tooltip: {
-        trigger: 'item',
-        backgroundColor: '#111215',
-        borderColor: '#27272a',
-        textStyle: { color: '#fafafa', fontSize: 12.5 },
-        formatter: (params: unknown) => {
-          const p = params as { name?: string; value?: number };
-          const pct = Math.round(((p.value || 0) / maxVal) * 1000) / 10;
-          return `${p.name}：<strong>${p.value || 0}</strong> 人（转化率 ${pct}%）`;
-        }
-      },
-      color: ['#111215', '#334155', '#0f766e', '#c2410c'],
-      series: [
-        {
-          name: '访客转化漏斗',
-          type: 'funnel',
-          left: '8%',
-          right: '8%',
-          top: 10,
-          bottom: 10,
-          minSize: '26%',
-          maxSize: '100%',
-          sort: 'none',
-          gap: 4,
-          label: {
-            show: true,
-            position: 'inside',
-            color: '#ffffff',
-            fontSize: 12,
-            formatter: '{b} · {c}人'
-          },
-          itemStyle: { borderColor: '#ffffff', borderWidth: 1.5, borderRadius: 4 },
-          data: items.map((i) => ({ name: i.label, value: i.count }))
-        }
-      ]
-    };
-  }, [data]);
-
-  // 5. ECharts Device/OS/Browser/Resolution Portrait Donut
+  // 4. Device / OS / Browser / Resolution Portrait Donut (Centered Total + Structured Legend List)
   const activePortraitList = useMemo(() => {
     if (!data) return [];
     switch (portraitTab) {
@@ -567,101 +591,104 @@ export function AnalyticsPanel() {
     }
   }, [data, portraitTab]);
 
+  const portraitTotal = useMemo(
+    () => activePortraitList.reduce((sum, item) => sum + item.count, 0),
+    [activePortraitList]
+  );
+
   const portraitOption = useMemo<EChartsOption>(() => {
     return {
       tooltip: {
         trigger: 'item',
-        backgroundColor: '#111215',
-        borderColor: '#27272a',
+        backgroundColor: 'rgba(17, 18, 21, 0.94)',
+        borderColor: 'rgba(255, 255, 255, 0.12)',
         textStyle: { color: '#fafafa', fontSize: 12.5 },
         formatter: '{b}：<strong>{c}</strong>（{d}%）'
       },
-      legend: {
-        orient: 'vertical',
-        right: 6,
-        top: 'middle',
-        itemWidth: 10,
-        itemHeight: 10,
-        textStyle: { color: '#3f3f46', fontSize: 12 }
+      title: {
+        text: String(portraitTotal),
+        subtext: portraitTab === 'resolution' ? '分辨率样本' : '独立设备数',
+        left: 'center',
+        top: '38%',
+        textStyle: { fontSize: 22, fontWeight: 700, color: '#111215' },
+        subtextStyle: { fontSize: 11, color: '#71717a' },
+        itemGap: 4
       },
       color: CHART_PALETTE,
       series: [
         {
           name: '访客设备画像',
           type: 'pie',
-          radius: ['48%', '76%'],
-          center: ['33%', '50%'],
+          radius: ['60%', '84%'],
+          center: ['50%', '50%'],
           avoidLabelOverlap: true,
-          itemStyle: { borderRadius: 6, borderColor: '#ffffff', borderWidth: 2 },
+          itemStyle: { borderRadius: 6, borderColor: '#ffffff', borderWidth: 2.5 },
           label: { show: false },
-          emphasis: {
-            label: { show: true, fontSize: 13, fontWeight: 600, color: '#111215' }
-          },
           data: activePortraitList.map((item) => ({ name: item.label, value: item.count }))
         }
       ]
     };
-  }, [activePortraitList]);
+  }, [activePortraitList, portraitTotal, portraitTab]);
 
-  // 6. ECharts Referrer Sources Horizontal Bar
-  const referrerOption = useMemo<EChartsOption>(() => {
-    const items = [...(data?.referrerStats || [])].reverse();
-    return {
-      tooltip: {
-        trigger: 'axis',
-        axisPointer: { type: 'shadow' },
-        backgroundColor: '#111215',
-        borderColor: '#27272a',
-        textStyle: { color: '#fafafa', fontSize: 12 }
-      },
-      grid: { top: 8, left: 104, right: 28, bottom: 16 },
-      xAxis: {
-        type: 'value',
-        minInterval: 1,
-        splitLine: { lineStyle: { color: '#f1f1f3', type: 'dashed' } },
-        axisLabel: { color: '#71717a', fontSize: 11 }
-      },
-      yAxis: {
-        type: 'category',
-        data: items.map((i) => i.label),
-        axisLine: { show: false },
-        axisTick: { show: false },
-        axisLabel: { color: '#27272a', fontSize: 12, width: 92, overflow: 'truncate' }
-      },
-      series: [
-        {
-          name: '来源次数',
-          type: 'bar',
-          barMaxWidth: 16,
-          itemStyle: { borderRadius: [0, 6, 6, 0], color: '#0f766e' },
-          label: { show: true, position: 'right', color: '#52525b', fontSize: 11 },
-          data: items.map((i) => i.count)
-        }
-      ]
-    };
+  // Referrer channels derived summary
+  const referrerItems = data?.referrerStats || [];
+  const referrerTotal = useMemo(
+    () => Math.max(1, referrerItems.reduce((sum, item) => sum + item.count, 0)),
+    [referrerItems]
+  );
+
+  // Funnel stages derived values
+  const funnelItems = data?.funnelStats || [];
+  const funnelTop = Math.max(1, funnelItems[0]?.count || 1);
+
+  // Action stats derived values (clean Chinese labels guaranteed)
+  const actionItems = useMemo(() => {
+    const raw = data?.actionStats || [];
+    const merged = new Map<string, number>();
+    for (const item of raw) {
+      const label = humanizeActionLabel(item.label);
+      merged.set(label, (merged.get(label) || 0) + item.count);
+    }
+    return Array.from(merged.entries())
+      .map(([label, count]) => ({ key: label, label, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 8);
   }, [data]);
 
+  const totalActionCount = useMemo(
+    () => Math.max(1, actionItems.reduce((sum, item) => sum + item.count, 0)),
+    [actionItems]
+  );
+
   return (
-    <div style={{ display: 'grid', gap: 22 }}>
-      {/* Header & Controls */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: 12 }}>
-        <div>
-          <h1 style={{ fontSize: 22 }}>访客洞察与全国地域可视化大屏</h1>
-          <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-            实时汇总访客地理热力、终端系统、来源渠道、停留时长与功能转化漏斗，全部基于真实访问数据
-          </p>
+    <div className="admin-stack">
+      {/* Executive Page Header */}
+      <header className="admin-page-hero">
+        <div className="admin-hero-title-group">
+          <span className="admin-hero-icon" data-tone="celadon">
+            <IconGlobe size={20} />
+          </span>
+          <div>
+            <h1 className="admin-hero-title">访客洞察与全国地域可视化大屏</h1>
+            <p className="admin-hero-sub">
+              实时呈现全国访客热力、终端环境画像、访问渠道、页面停留与转化路径，数据全部源自真实访问记录
+            </p>
+          </div>
         </div>
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-          {[7, 14, 30].map((d) => (
-            <button
-              key={d}
-              type="button"
-              className={`btn btn-sm ${days === d ? 'btn-primary' : 'btn-secondary'}`}
-              onClick={() => setDays(d)}
-            >
-              近 {d} 天
-            </button>
-          ))}
+        <div className="admin-hero-actions">
+          <div className="admin-segmented" role="group" aria-label="统计时间范围">
+            {[7, 14, 30].map((d) => (
+              <button
+                key={d}
+                type="button"
+                className="admin-segmented-btn"
+                aria-pressed={days === d}
+                onClick={() => setDays(d)}
+              >
+                近 {d} 天
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
@@ -671,7 +698,7 @@ export function AnalyticsPanel() {
             导出表格
           </button>
           <button type="button" className="btn btn-outline btn-sm" onClick={() => load(days, selectedProvince)}>
-            刷新
+            刷新数据
           </button>
           <button
             type="button"
@@ -682,67 +709,88 @@ export function AnalyticsPanel() {
             清理记录
           </button>
         </div>
-      </div>
+      </header>
 
       {error && <div className="notice-banner notice-banner-danger">{error}</div>}
       {notice && <div className="notice-banner notice-banner-success">{notice}</div>}
 
-      {/* 6-Cell KPI Strip (Pure Chinese) */}
-      <div className="metric-strip metric-strip-3" role="region" aria-label="访客规模核心指标">
-        <div className="metric-cell">
-          <div className="metric-cell-head"><span>累计独立访客</span></div>
-          <div className="metric-cell-value">{data?.summary.totalUniqueUsers ?? 0}</div>
-          <div className="metric-cell-sub">累计产生 {data?.summary.totalEvents ?? 0} 次访问与互动</div>
-        </div>
-        <div className="metric-cell">
-          <div className="metric-cell-head">
+      {/* 6 Elevated KPI Cards */}
+      <div className="admin-kpi-grid admin-kpi-grid-3" role="region" aria-label="访客规模核心指标">
+        <article className="admin-kpi-card" data-tone="obsidian">
+          <div className="admin-kpi-head">
+            <span>累计独立访客</span>
+            <span className="admin-kpi-dot" />
+          </div>
+          <div className="admin-kpi-value">{data?.summary.totalUniqueUsers ?? 0}</div>
+          <div className="admin-kpi-sub">累计产生 {data?.summary.totalEvents ?? 0} 次访问与功能互动</div>
+        </article>
+
+        <article className="admin-kpi-card" data-tone="celadon">
+          <div className="admin-kpi-head">
             <span>今日活跃访客</span>
             <span className="status-dot status-dot-live status-dot-pulse" />
           </div>
-          <div className="metric-cell-value">{data?.summary.todayUniqueUsers ?? 0}</div>
-          <div className="metric-cell-sub">今日共 {data?.summary.todayEvents ?? 0} 次操作事件</div>
-        </div>
-        <div className="metric-cell">
-          <div className="metric-cell-head"><span>近七日活跃与回访</span></div>
-          <div className="metric-cell-value">{data?.summary.weekUniqueUsers ?? 0}</div>
-          <div className="metric-cell-sub">
-            多次回访占比 {data?.summary.returnVisitorRate ?? 0}%
+          <div className="admin-kpi-value">{data?.summary.todayUniqueUsers ?? 0}</div>
+          <div className="admin-kpi-sub">今日共产生 {data?.summary.todayEvents ?? 0} 次操作事件</div>
+        </article>
+
+        <article className="admin-kpi-card" data-tone="amber">
+          <div className="admin-kpi-head">
+            <span>近七日活跃与回访</span>
+            <span className="admin-kpi-dot" />
           </div>
-        </div>
-        <div className="metric-cell">
-          <div className="metric-cell-head"><span>平均页面停留</span></div>
-          <div className="metric-cell-value">{formatDwell(data?.summary.avgDwellSec)}</div>
-          <div className="metric-cell-sub">按真实离页心跳统计</div>
-        </div>
-        <div className="metric-cell">
-          <div className="metric-cell-head"><span>工具体验与下载</span></div>
-          <div className="metric-cell-value">{(data?.summary.toolUses ?? 0) + (data?.summary.totalDownloads ?? 0)}</div>
-          <div className="metric-cell-sub">
-            工具与互传 {data?.summary.toolUses ?? 0} · 下载 {data?.summary.totalDownloads ?? 0}
+          <div className="admin-kpi-value">{data?.summary.weekUniqueUsers ?? 0}</div>
+          <div className="admin-kpi-sub">多次回访占比 {data?.summary.returnVisitorRate ?? 0}%</div>
+        </article>
+
+        <article className="admin-kpi-card" data-tone="celadon">
+          <div className="admin-kpi-head">
+            <span>平均页面停留时长</span>
+            <span className="admin-kpi-dot" />
           </div>
-        </div>
-        <div className="metric-cell">
-          <div className="metric-cell-head"><span>覆盖全国省份与地区</span></div>
-          <div className="metric-cell-value">{data?.summary.provinceCount ?? 0}</div>
-          <div className="metric-cell-sub">自动归并省市与运营商</div>
-        </div>
+          <div className="admin-kpi-value">{formatDwell(data?.summary.avgDwellSec)}</div>
+          <div className="admin-kpi-sub">按访客真实离页心跳自动计算</div>
+        </article>
+
+        <article className="admin-kpi-card" data-tone="terracotta">
+          <div className="admin-kpi-head">
+            <span>工具体验与安装包下载</span>
+            <span className="admin-kpi-dot" />
+          </div>
+          <div className="admin-kpi-value">{(data?.summary.toolUses ?? 0) + (data?.summary.totalDownloads ?? 0)}</div>
+          <div className="admin-kpi-sub">
+            工具与互传 {data?.summary.toolUses ?? 0} 次 · 下载 {data?.summary.totalDownloads ?? 0} 次
+          </div>
+        </article>
+
+        <article className="admin-kpi-card" data-tone="obsidian">
+          <div className="admin-kpi-head">
+            <span>覆盖全国省份与地区</span>
+            <span className="admin-kpi-dot" />
+          </div>
+          <div className="admin-kpi-value">{data?.summary.provinceCount ?? 0}</div>
+          <div className="admin-kpi-sub">自动归并省市行政区与宽带运营商</div>
+        </article>
       </div>
 
       {/* Visual Row 1: Interactive China Choropleth Map + Province Leaderboard */}
       <div className="viz-grid-map">
-        <section className="panel" style={{ display: 'grid', gap: 10 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <section className="admin-card">
+          <div className="admin-card-head">
             <div>
-              <h2 style={{ fontSize: 15.5 }}>全国访客地理热力地图</h2>
-              <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                支持滚轮缩放与拖拽，点击地图任意省份即可联动筛选下方访客明细
-              </p>
+              <h2 className="admin-card-title">全国访客地理热力地图</h2>
+              <p className="admin-card-sub">支持滚轮缩放与拖拽，点击任意省份即可联动筛选右侧排行与明细表</p>
             </div>
-            {selectedProvince && (
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setSelectedProvince('')}>
-                已选：{selectedProvince} · 清除
-              </button>
-            )}
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <span className="admin-card-pill admin-card-pill-celadon">
+                已覆盖 {data?.summary.provinceCount ?? 0} 个省份
+              </span>
+              {selectedProvince && (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setSelectedProvince('')}>
+                  已选：{selectedProvince} · 清除
+                </button>
+              )}
+            </div>
           </div>
 
           <EChartCanvas
@@ -758,48 +806,39 @@ export function AnalyticsPanel() {
           />
         </section>
 
-        <section className="panel" style={{ display: 'grid', gap: 14, alignContent: 'start' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+        <section className="admin-card">
+          <div className="admin-card-head">
             <div>
-              <h2 style={{ fontSize: 15.5 }}>省级活跃排行</h2>
-              <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                与左侧地图实时双向联动
-              </p>
+              <h2 className="admin-card-title">省级活跃排行</h2>
+              <p className="admin-card-sub">与左侧热力地图实时双向联动</p>
             </div>
-            {selectedProvince && (
+            {selectedProvince ? (
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSelectedProvince('')}>
                 查看全国
               </button>
+            ) : (
+              <span className="admin-card-pill">共 {(data?.provinceStats || []).length} 个地区</span>
             )}
           </div>
 
-          <div style={{ display: 'grid', gap: 8, maxBlockSize: 360, overflowY: 'auto', paddingInlineEnd: 4 }}>
+          <div style={{ display: 'grid', gap: 8, maxBlockSize: 380, overflowY: 'auto', paddingInlineEnd: 4 }}>
             {(data?.provinceStats || []).map((p, idx) => {
-              const pct = Math.max(5, Math.round((p.uniqueVisitors / maxProvUV) * 100));
+              const pct = Math.max(6, Math.round((p.uniqueVisitors / maxProvUV) * 100));
               const active = selectedProvince === p.province;
               return (
                 <button
                   key={p.province}
                   type="button"
+                  className="admin-prov-btn"
+                  data-active={active ? 'true' : 'false'}
                   onClick={() => setSelectedProvince(active ? '' : p.province)}
-                  style={{
-                    textAlign: 'start',
-                    padding: '10px 12px',
-                    borderRadius: 'var(--radius-sm)',
-                    border: `1px solid ${active ? 'var(--brand-celadon)' : 'var(--border-hairline)'}`,
-                    background: active ? 'var(--brand-celadon-tint)' : '#ffffff',
-                    cursor: 'pointer',
-                    display: 'grid',
-                    gap: 7,
-                    transition: 'border-color 160ms ease, background-color 160ms ease'
-                  }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
-                    <span style={{ fontWeight: 600 }}>
-                      <span className="mono" style={{ color: 'var(--ink-tertiary)', marginInlineEnd: 8 }}>
-                        {String(idx + 1).padStart(2, '0')}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontWeight: 600, fontSize: 13 }}>
+                      <span className="admin-hot-rank" data-rank={idx < 3 ? idx + 1 : undefined}>
+                        {idx + 1}
                       </span>
-                      {p.province}
+                      <span>{p.province}</span>
                     </span>
                     <span className="tabular" style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
                       <strong style={{ color: 'var(--ink-primary)' }}>{p.uniqueVisitors}</strong> 人 · {p.events} 次（{p.sharePercent}%）
@@ -810,7 +849,7 @@ export function AnalyticsPanel() {
                       className="progress-fill"
                       style={{
                         width: `${pct}%`,
-                        background: idx === 0 ? 'var(--brand-celadon)' : idx === 1 ? '#1e293b' : '#64748b'
+                        background: idx === 0 ? 'var(--brand-celadon)' : idx === 1 ? '#111215' : '#64748b'
                       }}
                     />
                   </div>
@@ -818,9 +857,9 @@ export function AnalyticsPanel() {
               );
             })}
             {!loading && (data?.provinceStats || []).length === 0 && (
-              <p style={{ color: 'var(--ink-tertiary)', fontSize: 13, textAlign: 'center', padding: 28 }}>
+              <div className="admin-empty-state">
                 暂无地域统计数据，访客打开官网或客户端后将实时解析归属省份
-              </p>
+              </div>
             )}
           </div>
         </section>
@@ -828,33 +867,43 @@ export function AnalyticsPanel() {
 
       {/* Visual Row 2: Multi-Day Composite Trend + 24-Hour Peak Distribution */}
       <div className="viz-grid-map">
-        <section className="panel" style={{ display: 'grid', gap: 10 }}>
-          <div>
-            <h2 style={{ fontSize: 15.5 }}>近 {days} 日访客、操作与下载趋势</h2>
-            <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
-              按北京时间自然日聚合，悬停十字准星查看每日独立访客与下载转化
-            </p>
+        <section className="admin-card">
+          <div className="admin-card-head">
+            <div>
+              <h2 className="admin-card-title">近 {days} 日访客、操作与下载趋势</h2>
+              <p className="admin-card-sub">按北京时间自然日聚合，悬停查看每日独立访客与下载转化</p>
+            </div>
+            <span className="admin-card-pill">
+              窗口合计 {trendWindowSummary.totalEvents} 次操作 · {trendWindowSummary.totalDownloads} 次下载
+            </span>
           </div>
           <EChartCanvas option={trendOption} height={272} ariaLabel="近多日独立访客与操作趋势图" />
         </section>
 
-        <section className="panel" style={{ display: 'grid', gap: 10 }}>
-          <div>
-            <h2 style={{ fontSize: 15.5 }}>全天 24 小时访问高峰分布</h2>
-            <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
-              识别访客集中活跃时段，便于选择最佳发版与公告推送窗口
-            </p>
+        <section className="admin-card">
+          <div className="admin-card-head">
+            <div>
+              <h2 className="admin-card-title">全天 24 小时访问高峰分布</h2>
+              <p className="admin-card-sub">赤陶色柱体自动标出全天最高活跃时段，便于选择发版窗口</p>
+            </div>
+            <span className="admin-card-pill admin-card-pill-celadon">
+              高峰 {peakHourSummary.hour} · {peakHourSummary.totalEvents} 次
+            </span>
           </div>
           <EChartCanvas option={hourlyOption} height={272} ariaLabel="全天24小时访问高峰分布图" />
         </section>
       </div>
 
-      {/* Visual Row 3: Visitor Portrait + Referrer Sources + Conversion Funnel */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 18 }}>
-        <section className="panel" style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-            <h2 style={{ fontSize: 15.5 }}>访客设备与环境画像</h2>
-            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+      {/* Visual Row 3: Device Portrait + Referrer Channels + Architectural Conversion Funnel */}
+      <div className="admin-viz-triple">
+        {/* Card A: Visitor Portrait (Center Total Donut + Crisp Structured Rows) */}
+        <section className="admin-card">
+          <div className="admin-card-head">
+            <div>
+              <h2 className="admin-card-title">访客设备与环境画像</h2>
+              <p className="admin-card-sub">支持按系统、浏览器、终端与屏幕尺寸切换</p>
+            </div>
+            <div className="admin-segmented" role="tablist" aria-label="画像维度切换">
               {(
                 [
                   ['os', '系统'],
@@ -866,8 +915,9 @@ export function AnalyticsPanel() {
                 <button
                   key={key}
                   type="button"
-                  className={`btn btn-sm ${portraitTab === key ? 'btn-primary' : 'btn-secondary'}`}
-                  style={{ minBlockSize: 28, padding: '0 10px', fontSize: 12 }}
+                  role="tab"
+                  aria-selected={portraitTab === key}
+                  className="admin-segmented-btn"
                   onClick={() => setPortraitTab(key)}
                 >
                   {label}
@@ -875,74 +925,238 @@ export function AnalyticsPanel() {
               ))}
             </div>
           </div>
+
           {activePortraitList.length > 0 ? (
-            <EChartCanvas option={portraitOption} height={236} ariaLabel="访客设备与系统分布图" />
-          ) : (
-            <div style={{ blockSize: 236, display: 'grid', placeItems: 'center', color: 'var(--ink-tertiary)', fontSize: 13 }}>
-              等待访客接入后自动生成画像
+            <div className="admin-portrait-layout">
+              <EChartCanvas option={portraitOption} height={176} ariaLabel="访客设备与系统分布图" />
+              <div className="admin-portrait-list">
+                {activePortraitList.slice(0, 5).map((item, idx) => {
+                  const pct = portraitTotal > 0 ? Math.round((item.count / portraitTotal) * 1000) / 10 : 0;
+                  const color = CHART_PALETTE[idx % CHART_PALETTE.length];
+                  return (
+                    <div key={item.key} className="admin-portrait-row">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontWeight: 500, minInlineSize: 0 }}>
+                          <span style={{ inlineSize: 8, blockSize: 8, borderRadius: '50%', background: color, flexShrink: 0 }} />
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {item.label}
+                          </span>
+                        </span>
+                        <span className="tabular" style={{ color: 'var(--ink-secondary)', flexShrink: 0 }}>
+                          <strong style={{ color: 'var(--ink-primary)' }}>{item.count}</strong> · {pct}%
+                        </span>
+                      </div>
+                      <div className="progress-track" style={{ blockSize: 4 }}>
+                        <div className="progress-fill" style={{ width: `${Math.max(4, pct)}%`, background: color }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
+          ) : (
+            <div className="admin-empty-state">等待访客接入后自动生成画像</div>
           )}
         </section>
 
-        <section className="panel" style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
-          <div>
-            <h2 style={{ fontSize: 15.5 }}>访问来源渠道分析</h2>
-            <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
-              自动归类直接访问、代码仓库、搜索引擎与社媒分享
-            </p>
-          </div>
-          {(data?.referrerStats || []).length > 0 ? (
-            <EChartCanvas option={referrerOption} height={236} ariaLabel="访问来源渠道分布图" />
-          ) : (
-            <div style={{ blockSize: 236, display: 'grid', placeItems: 'center', color: 'var(--ink-tertiary)', fontSize: 13 }}>
-              暂无来源记录
+        {/* Card B: Referrer Channels (Proportional Stacked Showcase + Ranked Rows, Zero Empty Void) */}
+        <section className="admin-card">
+          <div className="admin-card-head">
+            <div>
+              <h2 className="admin-card-title">访问来源渠道分析</h2>
+              <p className="admin-card-sub">自动归类直接访问、代码仓库、搜索引擎与社交分享</p>
             </div>
+            <span className="admin-card-pill">{referrerItems.length} 个来源</span>
+          </div>
+
+          {referrerItems.length > 0 ? (
+            <div style={{ display: 'grid', gap: 14 }}>
+              <div className="admin-channel-highlight">
+                <div style={{ display: 'grid', gap: 2 }}>
+                  <span style={{ fontSize: 11.5, color: '#0f766e', fontWeight: 600 }}>主力访问来源</span>
+                  <strong style={{ fontSize: 16, color: 'var(--ink-primary)' }}>{referrerItems[0].label}</strong>
+                </div>
+                <div style={{ textAlign: 'end' }}>
+                  <div className="tabular" style={{ fontSize: 22, fontWeight: 700, color: '#0f766e', lineHeight: 1.1 }}>
+                    {Math.round((referrerItems[0].count / referrerTotal) * 1000) / 10}%
+                  </div>
+                  <div className="tabular" style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>
+                    共 {referrerItems[0].count} 次访问
+                  </div>
+                </div>
+              </div>
+
+              <div className="admin-channel-stacked" role="img" aria-label="来源渠道占比条">
+                {referrerItems.map((item, idx) => {
+                  const pct = Math.max(3, (item.count / referrerTotal) * 100);
+                  return (
+                    <div
+                      key={item.key}
+                      title={`${item.label}：${item.count} 次`}
+                      style={{
+                        width: `${pct}%`,
+                        background: CHART_PALETTE[idx % CHART_PALETTE.length],
+                        borderRadius: 999
+                      }}
+                    />
+                  );
+                })}
+              </div>
+
+              <div className="admin-channel-list">
+                {referrerItems.slice(0, 6).map((item, idx) => {
+                  const pct = Math.round((item.count / referrerTotal) * 1000) / 10;
+                  const color = CHART_PALETTE[idx % CHART_PALETTE.length];
+                  return (
+                    <div key={item.key} className="admin-channel-row">
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minInlineSize: 0 }}>
+                        <span style={{ inlineSize: 9, blockSize: 9, borderRadius: 3, background: color, flexShrink: 0 }} />
+                        <span style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {item.label}
+                        </span>
+                      </span>
+                      <span className="tabular" style={{ flexShrink: 0, color: 'var(--ink-secondary)', fontSize: 12.5 }}>
+                        <strong style={{ color: 'var(--ink-primary)' }}>{item.count}</strong> 次 · {pct}%
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {referrerItems.length <= 2 && (
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+                    gap: 8,
+                    paddingBlockStart: 8,
+                    borderBlockStart: '1px solid rgba(17, 18, 21, 0.06)'
+                  }}
+                >
+                  {[
+                    ['老访客回访占比', `${data?.summary.returnVisitorRate ?? 0}%`],
+                    ['平均页面停留', formatDwell(data?.summary.avgDwellSec)],
+                    ['覆盖省份数量', `${data?.summary.provinceCount ?? 0} 个`],
+                    ['工具与下载互动', `${(data?.summary.toolUses ?? 0) + (data?.summary.totalDownloads ?? 0)} 次`]
+                  ].map(([k, v]) => (
+                    <div
+                      key={k}
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: 10,
+                        background: '#f9f8f5',
+                        border: '1px solid rgba(17, 18, 21, 0.05)',
+                        display: 'grid',
+                        gap: 3
+                      }}
+                    >
+                      <span style={{ fontSize: 11.5, color: 'var(--ink-tertiary)' }}>{k}</span>
+                      <strong className="tabular" style={{ fontSize: 15, color: 'var(--ink-primary)' }}>{v}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="admin-empty-state">暂无来源渠道记录</div>
           )}
         </section>
 
-        <section className="panel" style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
-          <div>
-            <h2 style={{ fontSize: 15.5 }}>访客使用转化漏斗</h2>
-            <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
-              从打开官网到深度停留、使用工具或下载安装包的完整路径
-            </p>
+        {/* Card C: Custom Architectural Conversion Funnel (Zero Text Clipping + Step Conversion Rates) */}
+        <section className="admin-card">
+          <div className="admin-card-head">
+            <div>
+              <h2 className="admin-card-title">访客使用转化漏斗</h2>
+              <p className="admin-card-sub">追踪从打开官网到深度互动、使用互传与下载安装的完整转化</p>
+            </div>
+            {funnelItems.length >= 4 && funnelTop > 0 && (
+              <span className="admin-card-pill admin-card-pill-celadon">
+                总转化 {Math.round((funnelItems[3].count / funnelTop) * 1000) / 10}%
+              </span>
+            )}
           </div>
-          <EChartCanvas option={funnelOption} height={236} ariaLabel="访客使用转化漏斗图" />
+
+          <div className="admin-funnel" role="list" aria-label="访客使用转化漏斗">
+            {funnelItems.map((stage, idx) => {
+              const overallPct = Math.round((stage.count / funnelTop) * 1000) / 10;
+              const prevCount = idx > 0 ? funnelItems[idx - 1].count : stage.count;
+              const stepPct = prevCount > 0 ? Math.min(100, Math.round((stage.count / prevCount) * 1000) / 10) : 0;
+              const color = FUNNEL_COLORS[idx % FUNNEL_COLORS.length];
+              return (
+                <div key={stage.key} role="listitem" style={{ display: 'grid', gap: 4 }}>
+                  {idx > 0 && (
+                    <div className="admin-funnel-connector">
+                      <span>↓ 较上一环节转化 {stepPct}%</span>
+                    </div>
+                  )}
+                  <div className="admin-funnel-item">
+                    <div className="admin-funnel-row">
+                      <span className="admin-funnel-label">
+                        <span className="admin-funnel-step-num" style={{ background: color }}>
+                          {idx + 1}
+                        </span>
+                        <span>{stage.label}</span>
+                      </span>
+                      <span className="tabular" style={{ fontSize: 12.5, color: 'var(--ink-secondary)', flexShrink: 0 }}>
+                        <strong style={{ color: 'var(--ink-primary)', fontSize: 14 }}>{stage.count}</strong> 人 · {overallPct}%
+                      </span>
+                    </div>
+                    <div className="admin-funnel-track">
+                      <div
+                        className="admin-funnel-bar"
+                        style={{
+                          width: `${stage.count > 0 ? Math.max(8, overallPct) : 0}%`,
+                          background: color
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </section>
       </div>
 
-      {/* Hot Pages / Feature Usage Strip */}
-      {(data?.actionStats || []).length > 0 && (
-        <section className="panel" style={{ display: 'grid', gap: 12 }}>
-          <h2 style={{ fontSize: 15.5 }}>热门页面与在线功能使用排行</h2>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
-            {(data?.actionStats || []).slice(0, 8).map((act, idx) => {
-              const top = Math.max(1, data?.actionStats?.[0]?.count || 1);
-              const pct = Math.max(6, Math.round((act.count / top) * 100));
+      {/* Hot Pages & Feature Usage Leaderboard (100% Chinese, Overflow-Proof) */}
+      {actionItems.length > 0 && (
+        <section className="admin-card">
+          <div className="admin-card-head">
+            <div>
+              <h2 className="admin-card-title">热门页面与在线功能使用排行</h2>
+              <p className="admin-card-sub">自动归并相同功能的访问与下载路径，直观展示最受访客欢迎的核心能力</p>
+            </div>
+            <span className="admin-card-pill">前 {actionItems.length} 项热门行为</span>
+          </div>
+
+          <div className="admin-hot-grid">
+            {actionItems.map((act, idx) => {
+              const top = Math.max(1, actionItems[0]?.count || 1);
+              const barPct = Math.max(6, Math.round((act.count / top) * 100));
+              const sharePct = Math.round((act.count / totalActionCount) * 1000) / 10;
               return (
-                <div
-                  key={act.key}
-                  style={{
-                    padding: '10px 12px',
-                    borderRadius: 'var(--radius-sm)',
-                    border: '1px solid var(--border-hairline)',
-                    background: 'var(--surface-console)',
-                    display: 'grid',
-                    gap: 6
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, gap: 8 }}>
-                    <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {idx + 1}. {act.label}
+                <div key={act.key} className="admin-hot-card">
+                  <div className="admin-hot-top">
+                    <span className="admin-hot-rank" data-rank={idx < 3 ? idx + 1 : undefined}>
+                      {idx + 1}
                     </span>
-                    <span className="tabular" style={{ color: 'var(--ink-secondary)', flexShrink: 0 }}>
-                      {act.count} 次
+                    <span className="admin-hot-name" title={act.label}>
+                      {act.label}
                     </span>
                   </div>
-                  <div className="progress-track" style={{ blockSize: 4 }}>
+                  <div className="admin-hot-meta">
+                    <span>
+                      <strong style={{ color: 'var(--ink-primary)', fontSize: 15 }}>{act.count}</strong> 次
+                    </span>
+                    <span>占比 {sharePct}%</span>
+                  </div>
+                  <div className="progress-track" style={{ blockSize: 5 }}>
                     <div
                       className="progress-fill"
-                      style={{ width: `${pct}%`, background: idx === 0 ? 'var(--brand-celadon)' : '#1e293b' }}
+                      style={{
+                        width: `${barPct}%`,
+                        background: idx === 0 ? 'var(--brand-celadon)' : idx === 1 ? '#111215' : idx === 2 ? '#c2410c' : '#64748b'
+                      }}
                     />
                   </div>
                 </div>
@@ -953,23 +1167,21 @@ export function AnalyticsPanel() {
       )}
 
       {/* Rich Real-Time Visitor Details Table */}
-      <section className="panel" style={{ display: 'grid', gap: 14 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+      <section className="admin-card">
+        <div className="admin-card-head">
           <div>
-            <h2 style={{ fontSize: 15.5 }}>
+            <h2 className="admin-card-title">
               实时访客明细与设备画像（{filteredVisits.length}）
               {selectedProvince ? ` · ${selectedProvince}` : ''}
             </h2>
-            <p style={{ margin: '2px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
-              点击任意访客行可查看完整硬件、分辨率、时区、网络与来访频次画像
-            </p>
+            <p className="admin-card-sub">点击任意访客行即可打开完整硬件、分辨率、时区、网络与来访频次详情</p>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
             <input
               type="search"
               className="input"
               style={{ inlineSize: 260, maxInlineSize: '100%' }}
-              placeholder="搜索地址、省市、系统、浏览器或来源..."
+              placeholder="搜索地址、省市、系统、浏览器或行为..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
@@ -999,76 +1211,73 @@ export function AnalyticsPanel() {
               </tr>
             </thead>
             <tbody>
-              {filteredVisits.map((v) => (
-                <tr
-                  key={v.id}
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => setDetailVisit(v)}
-                >
-                  <th className="mono" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
-                    {formatLocalTime(v.createdAt).slice(5)}
-                  </th>
-                  <td data-label="来源地址与归属地">
-                    <div className="mono" style={{ fontSize: 12.5, fontWeight: 500 }}>{v.ip}</div>
-                    <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                      {v.province || '解析中'}
-                      {v.city ? ` · ${v.city}` : ''}
-                      {v.isp ? ` · ${v.isp}` : ''}
-                    </div>
-                  </td>
-                  <td data-label="系统与浏览器">
-                    <div style={{ fontSize: 12.5, fontWeight: 500 }}>
-                      {v.osName || CLIENT_LABELS[v.clientType] || v.clientType}
-                    </div>
-                    <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                      {v.browserName || '—'}
-                      {v.deviceModel ? ` · ${v.deviceModel}` : ''}
-                    </div>
-                  </td>
-                  <td data-label="分辨率与网络">
-                    <div className="tabular" style={{ fontSize: 12.5 }}>{v.screenRes || '—'}</div>
-                    <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
-                      {[v.networkType, v.hardwareSpec].filter(Boolean).join(' · ') || '—'}
-                    </div>
-                  </td>
-                  <td data-label="来源渠道">
-                    <span className="badge">{v.referrerHost || '直接访问'}</span>
-                  </td>
-                  <td data-label="停留时长" className="tabular" style={{ whiteSpace: 'nowrap' }}>
-                    {formatDwell(v.dwellSec)}
-                  </td>
-                  <td data-label="触发行为">
-                    <div style={{ fontSize: 12.5, fontWeight: 500 }}>
-                      {v.actionDetail || EVENT_LABELS[v.eventType] || v.eventType}
-                    </div>
-                    <div style={{ fontSize: 11.5, color: 'var(--ink-tertiary)' }}>
-                      {v.appVersion ? `版本 ${v.appVersion}` : CLIENT_LABELS[v.clientType] || '网页端'}
-                      {v.visitCount && v.visitCount > 1 ? ` · 累计来访 ${v.visitCount} 次` : ''}
-                    </div>
-                  </td>
-                  <td data-label="操作" onClick={(e) => e.stopPropagation()}>
-                    <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        style={{ minBlockSize: 28, padding: '0 9px', fontSize: 12 }}
-                        onClick={() => setDetailVisit(v)}
-                      >
-                        画像
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        style={{ minBlockSize: 28, padding: '0 9px', fontSize: 12 }}
-                        disabled={deletingId === v.id}
-                        onClick={() => void handleDeleteSingle(v.id)}
-                      >
-                        {deletingId === v.id ? '删中' : '删除'}
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+              {filteredVisits.map((v) => {
+                const actionLabel = humanizeActionLabel(v.actionDetail || v.path, v.eventType);
+                return (
+                  <tr key={v.id} style={{ cursor: 'pointer' }} onClick={() => setDetailVisit(v)}>
+                    <th className="mono" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+                      {formatLocalTime(v.createdAt).slice(5)}
+                    </th>
+                    <td data-label="来源地址与归属地">
+                      <div className="mono" style={{ fontSize: 12.5, fontWeight: 500 }}>{v.ip}</div>
+                      <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+                        {v.province || '解析中'}
+                        {v.city ? ` · ${v.city}` : ''}
+                        {v.isp ? ` · ${v.isp}` : ''}
+                      </div>
+                    </td>
+                    <td data-label="系统与浏览器">
+                      <div style={{ fontSize: 12.5, fontWeight: 500 }}>
+                        {v.osName || CLIENT_LABELS[v.clientType] || v.clientType}
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+                        {v.browserName || '未知浏览器'}
+                        {v.deviceModel ? ` · ${v.deviceModel}` : ''}
+                      </div>
+                    </td>
+                    <td data-label="分辨率与网络">
+                      <div className="tabular" style={{ fontSize: 12.5 }}>{v.screenRes || '未上报'}</div>
+                      <div style={{ fontSize: 12, color: 'var(--ink-tertiary)' }}>
+                        {[v.networkType, v.hardwareSpec].filter(Boolean).join(' · ') || '—'}
+                      </div>
+                    </td>
+                    <td data-label="来源渠道">
+                      <span className="badge">{v.referrerHost || '直接访问'}</span>
+                    </td>
+                    <td data-label="停留时长" className="tabular" style={{ whiteSpace: 'nowrap' }}>
+                      {formatDwell(v.dwellSec)}
+                    </td>
+                    <td data-label="触发行为">
+                      <div style={{ fontSize: 12.5, fontWeight: 500 }}>{actionLabel}</div>
+                      <div style={{ fontSize: 11.5, color: 'var(--ink-tertiary)' }}>
+                        {v.appVersion ? `版本 ${v.appVersion}` : CLIENT_LABELS[v.clientType] || '网页端'}
+                        {v.visitCount && v.visitCount > 1 ? ` · 累计来访 ${v.visitCount} 次` : ''}
+                      </div>
+                    </td>
+                    <td data-label="操作" onClick={(e) => e.stopPropagation()}>
+                      <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          style={{ minBlockSize: 28, padding: '0 9px', fontSize: 12 }}
+                          onClick={() => setDetailVisit(v)}
+                        >
+                          画像
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          style={{ minBlockSize: 28, padding: '0 9px', fontSize: 12 }}
+                          disabled={deletingId === v.id}
+                          onClick={() => void handleDeleteSingle(v.id)}
+                        >
+                          {deletingId === v.id ? '删中' : '删除'}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
               {filteredVisits.length === 0 && (
                 <tr>
                   <td colSpan={8} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 28 }}>
@@ -1135,8 +1344,8 @@ export function AnalyticsPanel() {
                   ['访问来源渠道', detailVisit.referrerHost || '直接访问'],
                   ['页面停留时长', formatDwell(detailVisit.dwellSec)],
                   ['同访客累计互动', `${detailVisit.visitCount || 1} 次`],
-                  ['触发事件', EVENT_LABELS[detailVisit.eventType] || detailVisit.eventType],
-                  ['页面与功能详情', detailVisit.actionDetail || detailVisit.path || '/']
+                  ['触发事件类型', EVENT_LABELS[detailVisit.eventType] || detailVisit.eventType],
+                  ['访问页面与功能', humanizeActionLabel(detailVisit.actionDetail || detailVisit.path, detailVisit.eventType)]
                 ].map(([label, val]) => (
                   <div
                     key={label}
@@ -1223,8 +1432,8 @@ export function AnalyticsPanel() {
                     textAlign: 'start',
                     padding: '12px 14px',
                     borderRadius: 'var(--radius-sm)',
-                    border: `1px solid ${selected ? 'var(--ink-primary)' : 'var(--border-hairline)'}`,
-                    background: selected ? 'var(--surface-console)' : '#ffffff',
+                    border: `1px solid ${selected ? 'var(--brand-celadon)' : 'var(--border-hairline)'}`,
+                    background: selected ? '#f0fdfa' : '#ffffff',
                     cursor: 'pointer',
                     display: 'grid',
                     gap: 3

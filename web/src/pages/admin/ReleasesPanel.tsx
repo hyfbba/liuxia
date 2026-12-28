@@ -1,7 +1,8 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { api, formatLocalTime, uploadFormWithProgress, type ReleaseInfo } from '../../api/client';
 import { formatBytes } from '../../protocol/filename';
 import { FileDropInput } from '../../components/FileDropInput';
+import { IconPackage } from '../../components/Icons';
 
 const STATUS_META: Record<string, { label: string; cls: string }> = {
   published: { label: '已发布', cls: 'badge-success' },
@@ -81,6 +82,18 @@ export function ReleasesPanel() {
     }
   }, [editing]);
 
+  const stats = useMemo(() => {
+    const published = list.filter((r) => r.status === 'published');
+    const totalDownloads = list.reduce((sum, r) => sum + (r.downloadCount || 0), 0);
+    const totalBytes = list.reduce((sum, r) => sum + (r.fileSize || 0), 0);
+    return {
+      publishedCount: published.length,
+      latestVersion: published[0]?.versionName || list[0]?.versionName || '暂无',
+      totalDownloads,
+      totalBytes
+    };
+  }, [list]);
+
   const openEditModal = (rel: ReleaseInfo) => {
     setEditing(rel);
     setEditRollout(rel.rolloutPercent);
@@ -94,7 +107,7 @@ export function ReleasesPanel() {
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!file) {
-      setError('请选择要发布的 APK 文件');
+      setError('请先选择要发布的正式安卓安装包');
       return;
     }
     setBusy(true);
@@ -120,7 +133,9 @@ export function ReleasesPanel() {
       });
       uploadAbortRef.current = abort;
       const created = await promise;
-      setNotice(`已发布 v${created.versionName}（${ABI_LABELS[created.abi] || created.abi} / ${CHANNEL_LABELS[created.channel] || created.channel}），完整性校验值已自动入库`);
+      setNotice(
+        `已发布版本 ${created.versionName}（${ABI_LABELS[created.abi] || created.abi} / ${CHANNEL_LABELS[created.channel] || created.channel}），完整性校验值已自动入库`
+      );
       setFile(null);
       load();
     } catch (err) {
@@ -148,7 +163,7 @@ export function ReleasesPanel() {
         status: editStatus,
         changelog: editChangelog
       });
-      setNotice(`已更新 v${editing.versionName}（${editing.abi}）的灰度与发布配置`);
+      setNotice(`已更新版本 ${editing.versionName}（${ABI_LABELS[editing.abi] || editing.abi}）的灰度与发布配置`);
       setEditing(null);
       load();
     } catch (err) {
@@ -165,7 +180,7 @@ export function ReleasesPanel() {
     try {
       const next = rel.status === 'published' ? 'disabled' : 'published';
       await api.adminUpdateRelease(rel.id, { status: next });
-      setNotice(`已将 v${rel.versionName}（${rel.abi}）设为「${STATUS_META[next]?.label || next}」`);
+      setNotice(`已将版本 ${rel.versionName}（${ABI_LABELS[rel.abi] || rel.abi}）设为「${STATUS_META[next]?.label || next}」`);
       load();
     } catch (err) {
       setError(err instanceof Error ? err.message : '切换状态失败');
@@ -175,7 +190,7 @@ export function ReleasesPanel() {
   };
 
   const removeRelease = async (rel: ReleaseInfo) => {
-    if (!window.confirm(`确认删除 v${rel.versionName}（${rel.abi}，编码 ${rel.versionCode}）及其服务器 APK 文件吗？`)) {
+    if (!window.confirm(`确认删除版本 ${rel.versionName}（${ABI_LABELS[rel.abi] || rel.abi}，编码 ${rel.versionCode}）及其服务器安装包文件吗？`)) {
       return;
     }
     setRowBusyId(rel.id);
@@ -183,7 +198,7 @@ export function ReleasesPanel() {
     setNotice('');
     try {
       await api.adminDeleteRelease(rel.id);
-      setNotice(`已删除 v${rel.versionName}（${rel.abi}）并回收磁盘文件`);
+      setNotice(`已删除版本 ${rel.versionName}（${ABI_LABELS[rel.abi] || rel.abi}）并回收磁盘空间`);
       load();
     } catch (err) {
       setError(err instanceof Error ? err.message : '删除版本失败');
@@ -193,16 +208,58 @@ export function ReleasesPanel() {
   };
 
   return (
-    <div style={{ display: 'grid', gap: 22 }}>
-      <div>
-        <h1 style={{ fontSize: 24 }}>安卓版本发布与分架构灰度管理</h1>
-        <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--ink-tertiary)' }}>
-          上传官方安装包自动生成完整性校验码，支持按架构精准下发、设备哈希百分比灰度与发布后动态放量
-        </p>
+    <div className="admin-stack">
+      <header className="admin-page-hero">
+        <div className="admin-hero-title-group">
+          <span className="admin-hero-icon" data-tone="celadon">
+            <IconPackage size={20} />
+          </span>
+          <div>
+            <h1 className="admin-hero-title">安卓版本发布与分架构灰度管理</h1>
+            <p className="admin-hero-sub">
+              上传官方签名安装包自动生成完整性校验码，支持按架构精准下发、设备哈希百分比灰度与动态放量
+            </p>
+          </div>
+        </div>
+        <div className="admin-hero-actions">
+          <span className="admin-card-pill admin-card-pill-celadon">当前最新：版本 {stats.latestVersion}</span>
+        </div>
+      </header>
+
+      <div className="admin-kpi-grid admin-kpi-grid-3">
+        <article className="admin-kpi-card" data-tone="celadon">
+          <div className="admin-kpi-head">
+            <span>在线生效安装包</span>
+            <span className="admin-kpi-dot" />
+          </div>
+          <div className="admin-kpi-value">{stats.publishedCount}</div>
+          <div className="admin-kpi-sub">仓储共保存 {list.length} 个架构版本</div>
+        </article>
+        <article className="admin-kpi-card" data-tone="terracotta">
+          <div className="admin-kpi-head">
+            <span>安装包累计下载</span>
+            <span className="admin-kpi-dot" />
+          </div>
+          <div className="admin-kpi-value">{stats.totalDownloads}</div>
+          <div className="admin-kpi-sub">官网直链与客户端内自动更新合计</div>
+        </article>
+        <article className="admin-kpi-card" data-tone="obsidian">
+          <div className="admin-kpi-head">
+            <span>仓储磁盘占用</span>
+            <span className="admin-kpi-dot" />
+          </div>
+          <div className="admin-kpi-value">{formatBytes(stats.totalBytes)}</div>
+          <div className="admin-kpi-sub">旧版可随时删除以自动回收空间</div>
+        </article>
       </div>
 
-      <section className="panel">
-        <h2 style={{ fontSize: 18, marginBlockEnd: 16 }}>上传新版本安装包</h2>
+      <section className="admin-card">
+        <div className="admin-card-head">
+          <div>
+            <h2 className="admin-card-title">上传新版本安装包</h2>
+            <p className="admin-card-sub">支持按 64 位与 32 位架构分别上传，官网下载入口会自动为不同手机匹配最小体积</p>
+          </div>
+        </div>
         <form onSubmit={handleUpload} style={{ display: 'grid', gap: 14 }}>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12 }}>
             <div className="field">
@@ -241,7 +298,7 @@ export function ReleasesPanel() {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
             <div className="field">
               <label htmlFor="rel-models">白名单机型（逗号分隔，可留空）</label>
-              <input id="rel-models" className="input" placeholder="例如：小米 15, 红米 K80" value={targetModels} onChange={(e) => setTargetModels(e.target.value)} />
+              <input id="rel-models" className="input" placeholder="例如：小米 15, 红米旗舰版" value={targetModels} onChange={(e) => setTargetModels(e.target.value)} />
             </div>
             <FileDropInput
               id="rel-file"
@@ -298,91 +355,96 @@ export function ReleasesPanel() {
           </div>
         </form>
 
-        {notice && <div className="notice-banner notice-banner-success" style={{ marginBlockStart: 12 }}>{notice}</div>}
-        {error && <div className="notice-banner notice-banner-danger" style={{ marginBlockStart: 12 }}>{error}</div>}
+        {notice && <div className="notice-banner notice-banner-success">{notice}</div>}
+        {error && <div className="notice-banner notice-banner-danger">{error}</div>}
       </section>
 
-      <div tabIndex={0} role="region" aria-label="已发布版本列表" className="table-wrapper">
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th>版本</th>
-              <th>架构 / 渠道</th>
-              <th>体积</th>
-              <th>灰度比例</th>
-              <th>下载次数</th>
-              <th>发布时间</th>
-              <th>状态</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {list.map((rel) => {
-              const st = STATUS_META[rel.status] || { label: rel.status, cls: '' };
-              const isRowBusy = rowBusyId === rel.id;
-              return (
-                <tr key={rel.id}>
-                  <th>
-                    v{rel.versionName}（{rel.versionCode}）
-                    {rel.forceUpdate && (
-                      <span className="badge badge-danger" style={{ marginInlineStart: 6, fontSize: 11 }}>
-                        强制
-                      </span>
-                    )}
-                  </th>
-                  <td data-label="架构 / 渠道" style={{ fontSize: 12.5 }}>
-                    {ABI_LABELS[rel.abi] || rel.abi} · {CHANNEL_LABELS[rel.channel || 'stable'] || rel.channel}
-                  </td>
-                  <td data-label="体积">{formatBytes(rel.fileSize)}</td>
-                  <td data-label="灰度比例">{rel.rolloutPercent}%</td>
-                  <td data-label="下载次数">{rel.downloadCount}</td>
-                  <td data-label="发布时间" className="mono" style={{ fontSize: 12 }}>
-                    {formatLocalTime(rel.createdAt)}
-                  </td>
-                  <td data-label="状态">
-                    <span className={`badge ${st.cls}`}>{st.label}</span>
-                  </td>
-                  <td data-label="操作">
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={isRowBusy}
-                        onClick={() => openEditModal(rel)}
-                      >
-                        编辑灰度
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        disabled={isRowBusy}
-                        onClick={() => void toggleStatus(rel)}
-                      >
-                        {rel.status === 'published' ? '停用' : '启用'}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        disabled={isRowBusy}
-                        onClick={() => void removeRelease(rel)}
-                      >
-                        删除
-                      </button>
-                    </div>
+      <section className="admin-card" style={{ padding: 0 }}>
+        <div style={{ padding: '18px 22px 12px', borderBlockEnd: '1px solid rgba(17,18,21,0.06)' }}>
+          <h2 className="admin-card-title">已发布版本仓储（{list.length}）</h2>
+        </div>
+        <div tabIndex={0} role="region" aria-label="已发布版本列表" className="table-wrapper" style={{ border: 'none' }}>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>版本</th>
+                <th>架构与渠道</th>
+                <th>体积</th>
+                <th>灰度比例</th>
+                <th>下载次数</th>
+                <th>发布时间</th>
+                <th>状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {list.map((rel) => {
+                const st = STATUS_META[rel.status] || { label: rel.status, cls: '' };
+                const isRowBusy = rowBusyId === rel.id;
+                return (
+                  <tr key={rel.id}>
+                    <th>
+                      版本 {rel.versionName}（{rel.versionCode}）
+                      {rel.forceUpdate && (
+                        <span className="badge badge-danger" style={{ marginInlineStart: 6, fontSize: 11 }}>
+                          强制
+                        </span>
+                      )}
+                    </th>
+                    <td data-label="架构与渠道" style={{ fontSize: 12.5 }}>
+                      {ABI_LABELS[rel.abi] || rel.abi} · {CHANNEL_LABELS[rel.channel || 'stable'] || rel.channel}
+                    </td>
+                    <td data-label="体积">{formatBytes(rel.fileSize)}</td>
+                    <td data-label="灰度比例">{rel.rolloutPercent}%</td>
+                    <td data-label="下载次数">{rel.downloadCount}</td>
+                    <td data-label="发布时间" className="mono" style={{ fontSize: 12 }}>
+                      {formatLocalTime(rel.createdAt)}
+                    </td>
+                    <td data-label="状态">
+                      <span className={`badge ${st.cls}`}>{st.label}</span>
+                    </td>
+                    <td data-label="操作">
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={isRowBusy}
+                          onClick={() => openEditModal(rel)}
+                        >
+                          编辑灰度
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={isRowBusy}
+                          onClick={() => void toggleStatus(rel)}
+                        >
+                          {rel.status === 'published' ? '停用' : '启用'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={isRowBusy}
+                          onClick={() => void removeRelease(rel)}
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+              {list.length === 0 && (
+                <tr>
+                  <td colSpan={8} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 26 }}>
+                    暂无已上传版本
                   </td>
                 </tr>
-              );
-            })}
-            {list.length === 0 && (
-              <tr>
-                <td colSpan={8} style={{ textAlign: 'center', color: 'var(--ink-tertiary)', padding: 24 }}>
-                  暂无已上传版本
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       {/* Edit Release Rollout & Changelog Dialog */}
       <dialog
@@ -398,7 +460,7 @@ export function ReleasesPanel() {
           <form onSubmit={handleSaveEdit} style={{ display: 'contents' }}>
             <div className="modal-header">
               <h2 id={editTitleId} style={{ fontSize: 18 }}>
-                调整版本灰度与说明 · v{editing.versionName}（{ABI_LABELS[editing.abi] || editing.abi}）
+                调整版本灰度与说明 · 版本 {editing.versionName}（{ABI_LABELS[editing.abi] || editing.abi}）
               </h2>
               <p className="mono" style={{ margin: '4px 0 0', fontSize: 12, color: 'var(--ink-tertiary)' }}>
                 完整性校验码：{editing.sha256.slice(0, 24)}...
@@ -440,7 +502,7 @@ export function ReleasesPanel() {
                   className="input"
                   value={editModels}
                   onChange={(e) => setEditModels(e.target.value)}
-                  placeholder="例如：Redmi K80, Xiaomi 15"
+                  placeholder="例如：小米 15, 红米旗舰版"
                 />
               </div>
 

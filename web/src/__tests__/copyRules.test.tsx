@@ -166,18 +166,44 @@ describe('website visual copy compliance and mandatory UX safeguards', () => {
     expect(tokensCss).not.toContain('animation-duration: 0.01ms');
   });
 
-  it('keeps admin dashboard and analytics free of raw English UV/DAU/WAU/Go Runtime micro-labels', () => {
-    const analyticsSrc = fs.readFileSync(
-      path.resolve(process.cwd(), 'src/pages/admin/AnalyticsPanel.tsx'),
-      'utf8'
-    );
-    const dashboardSrc = fs.readFileSync(
-      path.resolve(process.cwd(), 'src/pages/admin/DashboardPanel.tsx'),
-      'utf8'
-    );
-    for (const bad of ['（UV）', '（DAU）', '（WAU）', 'Go Runtime', 'LAN-{peer']) {
-      expect(analyticsSrc).not.toContain(bad);
-      expect(dashboardSrc).not.toContain(bad);
+  it('keeps all admin panels pure Chinese without raw API/JSON/APK/Windows/UV jargon and translates audit & cloud rules', () => {
+    const adminDir = path.resolve(process.cwd(), 'src/pages/admin');
+    const adminFiles = fs
+      .readdirSync(adminDir)
+      .filter((name) => name.endsWith('.tsx'))
+      .map((name) => path.join(adminDir, name));
+
+    expect(adminFiles.length).toBeGreaterThanOrEqual(8);
+
+    const forbiddenAdminCopy = [
+      '（UV）',
+      '（DAU）',
+      '（WAU）',
+      'Go Runtime',
+      'LAN-{peer',
+      'Windows 10/11',
+      '最低 API',
+      'JSON 语法',
+      'APK 文件',
+      'Redmi K80',
+      'Xiaomi 15'
+    ];
+
+    for (const file of adminFiles) {
+      const src = fs.readFileSync(file, 'utf8');
+      for (const bad of forbiddenAdminCopy) {
+        expect(src, `${path.basename(file)} should not contain ${bad}`).not.toContain(bad);
+      }
     }
+
+    const crashesSrc = fs.readFileSync(path.join(adminDir, 'CrashesPanel.tsx'), 'utf8');
+    expect(crashesSrc).toContain('AUDIT_ACTION_LABELS');
+    expect(crashesSrc).toContain('analytics.clear');
+    expect(crashesSrc).toContain('release.create');
+
+    const cloudSrc = fs.readFileSync(path.join(adminDir, 'CloudConfigPanel.tsx'), 'utf8');
+    expect(cloudSrc).toContain('全部品牌');
+    expect(cloudSrc).toContain('全部机型');
+    expect(cloudSrc).toContain('describeCloudConfigTags');
   });
 });
