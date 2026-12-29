@@ -39,6 +39,8 @@ class EndpointStore(context: Context, private val defaultOfficialOrigin: String)
         prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATE, enabled).apply()
     }
 
+    fun hasUserLowPowerGlassPreference(): Boolean = prefs.contains(KEY_LOW_POWER_GLASS)
+
     fun isLowPowerGlassEnabled(): Boolean = prefs.getBoolean(KEY_LOW_POWER_GLASS, false)
 
     fun setLowPowerGlassEnabled(enabled: Boolean) {
@@ -151,7 +153,8 @@ class EndpointStore(context: Context, private val defaultOfficialOrigin: String)
         private const val KEY_CUSTOM_ACCENT_ARGB = "custom_accent_argb"
         private const val DEFAULT_CUSTOM_ACCENT_ARGB = 0xFF1A5D47.toInt()
         private val VALID_THEME_PRESETS = setOf(
-            "obsidian", "pine", "terracotta", "bronze", "slate", "vermilion", "custom"
+            "obsidian", "pine", "terracotta", "bronze", "slate", "vermilion",
+            "celadon", "espresso", "olive", "plum", "custom"
         )
         private const val KEY_HAPTICS_ENABLED = "haptics_enabled"
         private const val KEY_DEVICE_NAME = "custom_device_name"

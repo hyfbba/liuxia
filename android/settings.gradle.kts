@@ -17,6 +17,9 @@ dependencyResolutionManagement {
 
 rootProject.name = "LiuXia"
 include(":app")
+if (file("admin-app").isDirectory) {
+    include(":admin-app")
+}
 include(":core:common")
 include(":core:network")
 include(":core:ui")

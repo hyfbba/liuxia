@@ -54,8 +54,12 @@ class AppUpdaterAndShareTest {
         assertEquals(LiuxiaThemePreset.OBSIDIAN, LiuxiaThemePreset.fromKey(null))
         assertEquals(LiuxiaThemePreset.OBSIDIAN, LiuxiaThemePreset.fromKey("unknown"))
         assertEquals(LiuxiaThemePreset.PINE, LiuxiaThemePreset.fromKey("pine"))
+        assertEquals(LiuxiaThemePreset.CELADON, LiuxiaThemePreset.fromKey("celadon"))
+        assertEquals(LiuxiaThemePreset.ESPRESSO, LiuxiaThemePreset.fromKey("espresso"))
+        assertEquals(LiuxiaThemePreset.OLIVE, LiuxiaThemePreset.fromKey("olive"))
+        assertEquals(LiuxiaThemePreset.PLUM, LiuxiaThemePreset.fromKey("plum"))
         assertEquals(LiuxiaThemePreset.CUSTOM, LiuxiaThemePreset.fromKey("custom"))
-        assertEquals(7, LiuxiaThemePreset.entries.size)
+        assertEquals(11, LiuxiaThemePreset.entries.size)
 
         val color = hslToColor(156f, 0.56f, 0.36f)
         val (h, s, l) = colorToHsl(color)

@@ -902,13 +902,16 @@ fun LiuxiaSwitchRow(
 fun LiuxiaTextField(
     value: String,
     onValueChange: (String) -> Unit,
-    placeholder: String,
+    placeholder: String = "",
     modifier: Modifier = Modifier,
+    label: String? = null,
     singleLine: Boolean = true,
+    minLines: Int = 1,
     onDarkSurface: Boolean = false,
     visualTransformation: VisualTransformation = VisualTransformation.None,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
+    leadingIcon: (@Composable () -> Unit)? = null,
     trailingIcon: (@Composable () -> Unit)? = null
 ) {
     val colors = if (onDarkSurface) {
@@ -933,17 +936,33 @@ fun LiuxiaTextField(
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
-        placeholder = {
-            Text(
-                text = placeholder,
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (onDarkSurface) Color.White.copy(alpha = 0.68f) else MaterialTheme.colorScheme.onSurfaceVariant
-            )
+        label = label?.let { text ->
+            {
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        placeholder = if (placeholder.isNotEmpty()) {
+            {
+                Text(
+                    text = placeholder,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (onDarkSurface) Color.White.copy(alpha = 0.68f) else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else {
+            null
         },
         singleLine = singleLine,
+        minLines = if (singleLine) 1 else minLines,
         visualTransformation = visualTransformation,
         keyboardOptions = keyboardOptions,
         keyboardActions = keyboardActions,
+        leadingIcon = leadingIcon,
         trailingIcon = trailingIcon,
         shape = LiuxiaCardDefaults.InputShape,
         colors = colors,

@@ -229,7 +229,7 @@ fun LiuxiaAppShell(
             }
             apiClient.fetchCloudConfig(android.os.Build.BRAND, android.os.Build.MODEL, android.os.Build.VERSION.SDK_INT)
                 .onSuccess { cfg ->
-                    if (cfg.lowPowerGlass && !lowPowerGlass) {
+                    if (cfg.lowPowerGlass && !lowPowerGlass && !endpointStore.hasUserLowPowerGlassPreference()) {
                         lowPowerGlass = true
                     }
                 }
@@ -459,11 +459,11 @@ fun LiuxiaAppShell(
         if (isPagerDragged) {
             pagerSwipeActive = true
         } else if (!pagerState.isScrollInProgress) {
-            if (pagerSwipeActive) {
-                pagerSwipeActive = false
-            }
             if (pagerScrollJob?.isActive != true) {
                 requestedTab = pagerState.settledPage
+            }
+            if (pagerSwipeActive) {
+                pagerSwipeActive = false
             }
         }
     }
@@ -488,7 +488,7 @@ fun LiuxiaAppShell(
         pagerScrollJob = scope.launch {
             pagerState.animateScrollToPage(
                 page = clamped,
-                animationSpec = spring(dampingRatio = 1f, stiffness = 480f)
+                animationSpec = spring(dampingRatio = 0.92f, stiffness = 560f)
             )
         }
     }
@@ -692,9 +692,9 @@ fun LiuxiaAppShell(
             LiquidGlassBottomBar(
                 tabs = tabs,
                 selectedIndex = requestedTab,
-                pageOffsetFraction = pagerState.currentPageOffsetFraction,
-                pagerPosition = pagerState.currentPage.toFloat() + pagerState.currentPageOffsetFraction,
-                isPagerSwiping = pagerSwipeActive,
+                pagerPositionProvider = { pagerState.currentPage.toFloat() + pagerState.currentPageOffsetFraction },
+                pageOffsetFractionProvider = { pagerState.currentPageOffsetFraction },
+                isPagerSwipingProvider = { pagerSwipeActive },
                 backdrop = backdrop,
                 hapticsEnabled = hapticsEnabled,
                 lowPowerMode = lowPowerGlass,

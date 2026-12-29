@@ -114,4 +114,62 @@ class LiquidDockPhysicsEngineTest {
         assertEquals(RoundedCornerStyle.Continuous, innerShape.style)
         assertEquals(RoundedCornerStyle.Continuous, pillShape.style)
     }
+
+    @Test
+    fun rapidConsecutiveTapsWhileGlidingNeverJumpOrStallAndSettleFast() {
+        val engine = LiquidDockPhysicsEngine(initialIndex = 0f, maxIndex = 3f)
+        engine.animateToTab(3f)
+        // Step 8 frames (~133ms) mid-flight, then immediately redirect to tab 1
+        repeat(8) { engine.step(1f / 60f) }
+        val posBeforeRedirect = engine.pos
+        assertTrue("Droplet must already be moving smoothly right", posBeforeRedirect > 0.5f && posBeforeRedirect < 3f)
+
+        engine.animateToTab(1f)
+        // Must settle crisply within 55 frames (~0.92s) with zero NaN or runaway overshoot
+        repeat(55) { engine.step(1f / 60f) }
+        assertFalse(engine.pos.isNaN())
+        assertEquals(1f, engine.pos, 0.005f)
+        assertEquals(0f, engine.press, 0.005f)
+        assertFalse("Rapid redirect must settle cleanly to IDLE", engine.isSimulationActive)
+    }
+
+    @Test
+    fun pressAndDragOverflowDockHeightLikeIos26LiquidGlass() {
+        val engine = LiquidDockPhysicsEngine(initialIndex = 0f, maxIndex = 3f)
+        engine.beginActiveTabPress()
+        repeat(24) { engine.step(1f / 60f) }
+
+        // 56dp droplet * 1.393 = 78dp > 64dp dock -> visibly overflows 7dp above & below bar!
+        assertTrue("Holding must swell droplet to iOS 26 ~78/56 overflow scale (scaleY=${engine.combinedScaleY()})", engine.combinedScaleY() >= 1.35f)
+        assertTrue("Holding must also swell droplet width past tab slot (scaleX=${engine.combinedScaleX()})", engine.combinedScaleX() >= 1.35f)
+
+        // Even while dragging fast across tabs, vertical scale must stay well above 64/56=1.143 so droplet visibly overflows!
+        for (i in 1..10) {
+            engine.updateDrag(i * 0.22f, i * 24f)
+            engine.step(1f / 60f)
+        }
+        assertTrue("Fast horizontal drag must keep droplet overflowing the 64dp bar (scaleY=${engine.combinedScaleY()})", engine.combinedScaleY() >= 1.24f)
+    }
+
+    @Test
+    fun pagerSwipeFollowsSilky1To1WithZeroDropletFlashAndZeroJumpOnSettle() {
+        val engine = LiquidDockPhysicsEngine(initialIndex = 0f, maxIndex = 3f)
+        // Simulate smooth swipe across page 0 -> page 1 (Compose offset flips +0.5 -> -0.5 at midpoint)
+        val steps = listOf(
+            0.05f to 0.05f, 0.20f to 0.20f, 0.45f to 0.45f,
+            0.55f to -0.45f, 0.80f to -0.20f, 0.99f to -0.01f, 1.0f to 0.0f
+        )
+        for ((pos, off) in steps) {
+            engine.updatePagerSwipe(pos, off, 1f / 60f)
+            engine.step(1f / 60f)
+            assertEquals("Pager swipe must NOT inflate/flash GPU droplet", 0f, engine.press, 0.001f)
+            assertEquals("Pager swipe must track 1:1 with zero lag", pos, engine.pos, 0.001f)
+        }
+        engine.finishPagerSwipe(1f)
+        // External sync with selectedIndex=1 immediately after settle must NOT re-bloom or jump!
+        engine.syncExternalSelection(1f)
+        assertEquals(1f, engine.pos, 0.001f)
+        assertEquals(0f, engine.press, 0.001f)
+        assertFalse("Settled pager swipe must stay IDLE with zero double-jump", engine.isSimulationActive)
+    }
 }

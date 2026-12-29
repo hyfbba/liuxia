@@ -9,6 +9,14 @@ import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,6 +25,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -39,6 +48,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -65,6 +75,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -75,8 +86,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.liuxia.app.BuildConfig
 import com.liuxia.core.common.CacheGovernance
 import com.liuxia.core.common.CrashLogStore
@@ -95,6 +109,7 @@ import com.liuxia.core.ui.LiuxiaChoicePill
 import com.liuxia.core.ui.LiuxiaColors
 import com.liuxia.core.ui.LiuxiaExpandableRow
 import com.liuxia.core.ui.LiuxiaFeedbackBanner
+import com.liuxia.core.ui.LiuxiaHaptics
 import com.liuxia.core.ui.LiuxiaHeroCard
 import com.liuxia.core.ui.LiuxiaHeroTone
 import com.liuxia.core.ui.LiuxiaKeyValueRow
@@ -336,28 +351,31 @@ fun ProfileScreen(
             }
         }
 
-        // 2. Designer Theme Presets, Custom Color Studio, Liquid Glass & Haptics
+        // 2. Designer Theme Presets (10 Curated Non-AI Themes + Live Custom Color Studio), Liquid Glass & Haptics
         item {
+            val view = LocalView.current
             val activePreset = remember(themePreset) { LiuxiaThemePreset.fromKey(themePreset) }
-            val initialHsl = remember { colorToHsl(Color(customAccentArgb)) }
+            val curatedPresets = remember { LiuxiaThemePreset.entries.filter { it != LiuxiaThemePreset.CUSTOM } }
+            val initialHsl = remember(customAccentArgb) { colorToHsl(Color(customAccentArgb)) }
             var customHue by remember { mutableFloatStateOf(initialHsl.first) }
             var customSat by remember { mutableFloatStateOf(initialHsl.second.coerceIn(0.18f, 0.78f)) }
+            var lastHueStep by remember { mutableIntStateOf((customHue / 12f).toInt()) }
             val quickSwatches = remember {
                 listOf(
-                    0xFF1A5D47.toInt(), // 松烟绿
-                    0xFFB34D29.toInt(), // 赤陶铜
-                    0xFF8F6008.toInt(), // 琥珀金
-                    0xFF9F2436.toInt(), // 朱砂红
-                    0xFF475569.toInt(), // 钛岩灰
-                    0xFF5B3A70.toInt(), // 暮霭紫
-                    0xFF1E5B70.toInt(), // 远山青
-                    0xFF6B4F3B.toInt()  // 胡桃棕
+                    0xFF1A5D47.toInt(), // 松烟黛绿
+                    0xFFB34D29.toInt(), // 赤陶暖铜
+                    0xFF8F6008.toInt(), // 琥珀流金
+                    0xFF9F2436.toInt(), // 朱砂墨韵
+                    0xFF3B6E75.toInt(), // 天青汝窑
+                    0xFF5C3D2E.toInt(), // 焙咖胡桃
+                    0xFF4A5D23.toInt(), // 苔藓橄榄
+                    0xFF6B2D5C.toInt()  // 暮梅绛紫
                 )
             }
 
             LiuxiaSectionCard(
-                title = "主题风格、自定义配色与液态玻璃",
-                subtitle = "精选多套质感主题与自由色相调色盘，浅深模式实时切换",
+                title = "外观主题、自由调色盘与液态玻璃",
+                subtitle = "10 套建筑美学非 AI 预设配色 + 自定义色相调色盘，全端与液态玻璃实时联动",
                 leadingIcon = Icons.Rounded.Palette
             ) {
                 Text("浅色 / 深色模式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -374,66 +392,131 @@ fun ProfileScreen(
                     }
                 )
 
-                Text("精选质感主题（点选即刻切换）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(LiuxiaThemePreset.entries) { preset ->
-                        val selected = activePreset == preset
-                        val dotColor = if (preset == LiuxiaThemePreset.CUSTOM) Color(customAccentArgb) else preset.swatchColor
-                        Surface(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable { onThemePresetChanged(preset.key) },
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                            border = androidx.compose.foundation.BorderStroke(
-                                width = if (selected) 1.4.dp else 0.75.dp,
-                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-                            )
+                Text("10 套精选非 AI 主题色板（点选即刻切换）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    curatedPresets.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
+                            pair.forEach { preset ->
+                                val selected = activePreset == preset
+                                Surface(
                                     modifier = Modifier
-                                        .size(18.dp)
-                                        .clip(CircleShape)
-                                        .background(dotColor)
-                                        .border(1.dp, Color.White.copy(alpha = 0.7f), CircleShape),
-                                    contentAlignment = Alignment.Center
+                                        .weight(1f)
+                                        .clip(LiuxiaCardDefaults.InnerTileShape)
+                                        .clickable {
+                                            LiuxiaHaptics.tabTick(view, hapticsEnabled)
+                                            onThemePresetChanged(preset.key)
+                                        },
+                                    shape = LiuxiaCardDefaults.InnerTileShape,
+                                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                                    border = BorderStroke(
+                                        width = if (selected) 1.35.dp else 0.75.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                                    )
                                 ) {
-                                    if (selected) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Check,
-                                            contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(12.dp)
-                                        )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 11.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(22.dp)
+                                                .clip(CircleShape)
+                                                .background(preset.swatchColor)
+                                                .border(1.4.dp, Color.White.copy(alpha = 0.60f), CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (selected) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = "已选中",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                            }
+                                        }
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                            Text(
+                                                text = preset.label,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontSize = 13.5.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = preset.tagline,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontSize = 10.5.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
                                     }
                                 }
-                                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                    Text(
-                                        text = preset.label,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = preset.tagline,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
                             }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
                         }
                     }
                 }
 
-                if (activePreset == LiuxiaThemePreset.CUSTOM) {
+                // Full-width Custom Color Studio Toggle
+                val customSelected = activePreset == LiuxiaThemePreset.CUSTOM
+                val previewCustomColor = remember(customHue, customSat) { hslToColor(customHue, customSat, 0.38f) }
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(LiuxiaCardDefaults.InnerTileShape)
+                        .clickable {
+                            LiuxiaHaptics.tabTick(view, hapticsEnabled)
+                            onThemePresetChanged(LiuxiaThemePreset.CUSTOM.key)
+                            onCustomAccentChanged(hslToArgb(customHue, customSat, 0.38f))
+                        },
+                    shape = LiuxiaCardDefaults.InnerTileShape,
+                    color = if (customSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(
+                        width = if (customSelected) 1.35.dp else 0.75.dp,
+                        color = if (customSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 11.dp),
+                        horizontalArrangement = Arrangement.spacedBy(11.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(previewCustomColor)
+                                .border(1.5.dp, Color.White.copy(alpha = 0.65f), CircleShape)
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text("自定义专属调色盘", style = MaterialTheme.typography.titleMedium, fontSize = 14.sp)
+                            Text("拖动色相与饱和度滑条，实时定制流匣主色调", style = MaterialTheme.typography.labelMedium, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Icon(
+                            imageVector = if (customSelected) Icons.Rounded.Check else Icons.Rounded.ColorLens,
+                            contentDescription = null,
+                            tint = if (customSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = customSelected,
+                    enter = fadeIn(tween(180)) + expandVertically(spring(dampingRatio = 0.76f, stiffness = 440f)),
+                    exit = fadeOut(tween(130)) + shrinkVertically(spring(dampingRatio = 0.84f, stiffness = 480f))
+                ) {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = MaterialTheme.colorScheme.surfaceContainer,
-                        border = androidx.compose.foundation.BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline)
+                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline)
                     ) {
                         Column(
                             modifier = Modifier
@@ -451,7 +534,7 @@ fun ProfileScreen(
                                     modifier = Modifier
                                         .size(22.dp)
                                         .clip(CircleShape)
-                                        .background(hslToColor(customHue, customSat, 0.36f))
+                                        .background(previewCustomColor)
                                         .border(1.5.dp, MaterialTheme.colorScheme.outline, CircleShape)
                                 )
                             }
@@ -473,6 +556,7 @@ fun ProfileScreen(
                                                 shape = CircleShape
                                             )
                                             .clickable {
+                                                LiuxiaHaptics.tabTick(view, hapticsEnabled)
                                                 val (nh, ns, _) = colorToHsl(Color(argb))
                                                 customHue = nh
                                                 customSat = ns.coerceIn(0.18f, 0.78f)
@@ -484,30 +568,35 @@ fun ProfileScreen(
 
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text("色相", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("色相角度", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     Text("${customHue.toInt()}°", style = MaterialTheme.typography.labelMedium)
                                 }
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(8.dp)
+                                        .height(9.dp)
                                         .clip(CircleShape)
                                         .background(
                                             Brush.horizontalGradient(
-                                                (0..6).map { i -> hslToColor(i * 60f, 0.68f, 0.44f) }
+                                                (0..6).map { i -> hslToColor(i * 60f, customSat, 0.42f) }
                                             )
                                         )
                                 )
                                 Slider(
                                     value = customHue,
-                                    onValueChange = { customHue = it },
-                                    onValueChangeFinished = {
+                                    onValueChange = { next ->
+                                        customHue = next
+                                        val step = (next / 12f).toInt()
+                                        if (step != lastHueStep) {
+                                            lastHueStep = step
+                                            LiuxiaHaptics.scrubTick(view, hapticsEnabled)
+                                        }
                                         onCustomAccentChanged(hslToArgb(customHue, customSat, 0.38f))
                                     },
                                     valueRange = 0f..359f,
                                     colors = SliderDefaults.colors(
-                                        thumbColor = MaterialTheme.colorScheme.primary,
-                                        activeTrackColor = MaterialTheme.colorScheme.primary
+                                        thumbColor = previewCustomColor,
+                                        activeTrackColor = previewCustomColor
                                     )
                                 )
                             }
@@ -519,14 +608,14 @@ fun ProfileScreen(
                                 }
                                 Slider(
                                     value = customSat,
-                                    onValueChange = { customSat = it },
-                                    onValueChangeFinished = {
+                                    onValueChange = { next ->
+                                        customSat = next
                                         onCustomAccentChanged(hslToArgb(customHue, customSat, 0.38f))
                                     },
                                     valueRange = 0.18f..0.78f,
                                     colors = SliderDefaults.colors(
-                                        thumbColor = MaterialTheme.colorScheme.primary,
-                                        activeTrackColor = MaterialTheme.colorScheme.primary
+                                        thumbColor = previewCustomColor,
+                                        activeTrackColor = previewCustomColor
                                     )
                                 )
                             }
@@ -535,10 +624,18 @@ fun ProfileScreen(
                 }
 
                 LiuxiaSwitchRow(
-                    title = "液态玻璃节能模式",
-                    subtitle = "关闭底部实时光学折射，改用轻盈纯色浮雕胶囊底栏（更省电）",
-                    checked = lowPowerGlass,
-                    onCheckedChange = onToggleLowPowerGlass
+                    title = "液态玻璃水滴导航",
+                    subtitle = if (!lowPowerGlass) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            "已开启 · GPU 实时光学水滴折射（防透底无黑圈），想关随时关"
+                        } else {
+                            "当前系统版本低于安卓 13，已自动启用精工实色浮雕悬浮底栏"
+                        }
+                    } else {
+                        "已关闭 · 已切换为纯矢量精工悬浮底栏，零 GPU 着色器负担且更省电"
+                    },
+                    checked = !lowPowerGlass,
+                    onCheckedChange = { glassEnabled -> onToggleLowPowerGlass(!glassEnabled) }
                 )
 
                 LiuxiaSwitchRow(

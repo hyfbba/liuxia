@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import * as echarts from 'echarts/core';
-import { BarChart, EffectScatterChart, LineChart, MapChart, PieChart, ScatterChart } from 'echarts/charts';
+import { BarChart, EffectScatterChart, LineChart, LinesChart, MapChart, PieChart, ScatterChart } from 'echarts/charts';
 import {
   DataZoomComponent,
   GeoComponent,
@@ -18,6 +18,7 @@ echarts.use([
   BarChart,
   EffectScatterChart,
   LineChart,
+  LinesChart,
   MapChart,
   PieChart,
   ScatterChart,
@@ -32,42 +33,13 @@ echarts.use([
   CanvasRenderer
 ]);
 
-export const CHINA_PROVINCE_COORDS: Record<string, [number, number]> = {
-  北京: [116.4, 39.9],
-  天津: [117.2, 39.13],
-  河北: [114.51, 38.04],
-  山西: [112.55, 37.87],
-  内蒙古: [111.75, 40.84],
-  辽宁: [123.43, 41.8],
-  吉林: [125.32, 43.82],
-  黑龙江: [126.64, 45.75],
-  上海: [121.47, 31.23],
-  江苏: [118.8, 32.06],
-  浙江: [120.15, 30.28],
-  安徽: [117.28, 31.86],
-  福建: [119.3, 26.08],
-  江西: [115.86, 28.68],
-  山东: [117.0, 36.67],
-  河南: [113.65, 34.76],
-  湖北: [114.3, 30.59],
-  湖南: [112.94, 28.23],
-  广东: [113.26, 23.13],
-  广西: [108.37, 22.82],
-  海南: [110.2, 20.04],
-  重庆: [106.55, 29.56],
-  四川: [104.07, 30.67],
-  贵州: [106.71, 26.57],
-  云南: [102.71, 25.04],
-  西藏: [91.11, 29.65],
-  陕西: [108.94, 34.34],
-  甘肃: [103.83, 36.06],
-  青海: [101.78, 36.62],
-  宁夏: [106.23, 38.49],
-  新疆: [87.62, 43.79],
-  台湾: [121.52, 25.03],
-  香港: [114.17, 22.32],
-  澳门: [113.54, 22.19]
-};
+export {
+  ALL_34_CHINA_PROVINCES,
+  CHINA_PROVINCE_CALLOUTS,
+  CHINA_PROVINCE_COORDS,
+  toChinaMapShortName,
+  toFullProvinceName
+} from './chinaMapConfig';
 
 let chinaMapRegistered = false;
 
@@ -77,40 +49,6 @@ export async function ensureChinaMapRegistered(): Promise<void> {
   const geo = (mod as unknown as { default?: unknown }).default || mod;
   echarts.registerMap('china', geo as Parameters<typeof echarts.registerMap>[1]);
   chinaMapRegistered = true;
-}
-
-export function toChinaMapShortName(province: string): string {
-  const s = (province || '').trim();
-  if (!s) return '';
-  return s
-    .replace(/特别行政区$/, '')
-    .replace(/壮族自治区$/, '')
-    .replace(/回族自治区$/, '')
-    .replace(/维吾尔自治区$/, '')
-    .replace(/自治区$/, '')
-    .replace(/[省市]$/, '');
-}
-
-export function toFullProvinceName(shortName: string): string {
-  const s = (shortName || '').trim();
-  const map: Record<string, string> = {
-    北京: '北京市',
-    天津: '天津市',
-    上海: '上海市',
-    重庆: '重庆市',
-    内蒙古: '内蒙古自治区',
-    广西: '广西壮族自治区',
-    西藏: '西藏自治区',
-    宁夏: '宁夏回族自治区',
-    新疆: '新疆维吾尔自治区',
-    香港: '香港特别行政区',
-    澳门: '澳门特别行政区'
-  };
-  if (map[s]) return map[s];
-  if (s.endsWith('省') || s.endsWith('市') || s.includes('自治区') || s.includes('特别行政区')) {
-    return s;
-  }
-  return `${s}省`;
 }
 
 interface EChartCanvasProps {

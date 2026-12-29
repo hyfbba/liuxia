@@ -1,5 +1,6 @@
-# Superpowers scratch
+# Superpowers scratch & local planning drafts
 .superpowers/
+docs/superpowers/
 
 # Local release packaging artifacts (publish APKs via GitHub Releases, never commit)
 dist-release/
@@ -30,6 +31,7 @@ web/.vite/
 android/.gradle/
 android/local.properties
 android/**/build/
+android/admin-app/
 android/captures/
 *.apk
 *.aab

@@ -1,12 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { EChartsOption } from 'echarts';
 import { api, formatLocalTime, type AnalyticsOverview, type RecentVisitInfo } from '../../api/client';
-import {
-  CHINA_PROVINCE_COORDS,
-  EChartCanvas,
-  toChinaMapShortName,
-  toFullProvinceName
-} from '../../components/EChartCanvas';
+import { EChartCanvas, toFullProvinceName } from '../../components/EChartCanvas';
+import { analyzeChinaMapStats, buildChinaMapChartOption } from '../../components/chinaMapConfig';
 import { IconGlobe, IconSheet } from '../../components/Icons';
 import { downloadXlsxWorkbook } from '../../protocol/excelExport';
 import { copyTextReliable } from '../../protocol/clipboard';
@@ -93,8 +89,8 @@ export function AnalyticsPanel() {
   const [batchDeleting, setBatchDeleting] = useState(false);
 
   const [portraitTab, setPortraitTab] = useState<PortraitTab>('os');
-  const [mapShowPulse, setMapShowPulse] = useState(true);
-  const [mapShowAllLabels, setMapShowAllLabels] = useState(false);
+  const [mapShowCounts, setMapShowCounts] = useState(true);
+  const [mapShowAllLabels, setMapShowAllLabels] = useState(true);
   const [mapResetSeq, setMapResetSeq] = useState(0);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [detailVisit, setDetailVisit] = useState<RecentVisitInfo | null>(null);
@@ -475,390 +471,23 @@ export function AnalyticsPanel() {
     return best;
   }, [data]);
 
-  // 1. Flagship Architectural China 34-Province Choropleth + Pulsing Beacons
-  const mapAnalysis = useMemo(() => {
-    const provStats = data?.provinceStats || [];
-    const statByShort = new Map<string, { full: string; uv: number; events: number; share: number }>();
-    let domesticCount = 0;
-    let overseasCount = 0;
-    let topDomestic: { full: string; short: string; uv: number; events: number; share: number } | null = null;
-    let selectedStat: { full: string; uv: number; events: number; share: number } | null = null;
+  // 1. Museum-Grade 34-Province China Cartography (zero missing labels, zero beacon-on-text overlap)
+  const mapAnalysis = useMemo(
+    () => analyzeChinaMapStats(data?.provinceStats || [], selectedProvince, theme.id),
+    [data, selectedProvince, theme.id]
+  );
 
-    for (const p of provStats) {
-      if (selectedProvince && p.province === selectedProvince) {
-        selectedStat = { full: p.province, uv: p.uniqueVisitors, events: p.events, share: p.sharePercent };
-      }
-      const short = toChinaMapShortName(p.province);
-      if (short && CHINA_PROVINCE_COORDS[short]) {
-        domesticCount += 1;
-        statByShort.set(short, {
-          full: p.province,
-          uv: p.uniqueVisitors,
-          events: p.events,
-          share: p.sharePercent
-        });
-        if (!topDomestic || p.uniqueVisitors > topDomestic.uv) {
-          topDomestic = {
-            full: p.province,
-            short,
-            uv: p.uniqueVisitors,
-            events: p.events,
-            share: p.sharePercent
-          };
-        }
-      } else if (p.province.startsWith('海外') || p.province === '未知地区') {
-        overseasCount += 1;
-      }
-    }
-
-    const maxDomesticUV = Math.max(5, ...Array.from(statByShort.values()).map((s) => s.uv));
-    const t2 = maxDomesticUV <= 20 ? 5 : Math.max(5, Math.round(maxDomesticUV * 0.22));
-    const t3 = maxDomesticUV <= 20 ? 12 : Math.max(t2 + 3, Math.round(maxDomesticUV * 0.55));
-
-    const palette =
-      theme.id === 'pine-ink'
-        ? {
-            empty: '#fbfcfa',
-            border: '#d3dbd7',
-            tiers: ['#fbfcfa', '#d6e5de', '#95bfb0', '#4d8775', '#234f42'] as const,
-            pulse: '#234f42',
-            pulseRing: 'rgba(35, 79, 66, 0.34)',
-            hover: '#1b3f35',
-            hoverGlow: 'rgba(35, 79, 66, 0.28)',
-            selected: '#18362d',
-            badgeCount: '#234f42'
-          }
-        : theme.id === 'zinc-mono'
-          ? {
-              empty: '#fcfcfd',
-              border: '#d9d9de',
-              tiers: ['#fcfcfd', '#e4e4e7', '#bebec6', '#767680', '#3f3f46'] as const,
-              pulse: '#27272a',
-              pulseRing: 'rgba(39, 39, 42, 0.28)',
-              hover: '#27272a',
-              hoverGlow: 'rgba(24, 24, 27, 0.22)',
-              selected: '#18181b',
-              badgeCount: '#18181b'
-            }
-          : {
-              empty: '#fcfbf8',
-              border: '#dad6cc',
-              tiers: ['#fcfbf8', '#f0dec9', '#dfa67e', '#c96b42', '#9a3e20'] as const,
-              pulse: '#c25934',
-              pulseRing: 'rgba(194, 89, 52, 0.35)',
-              hover: '#863318',
-              hoverGlow: 'rgba(154, 62, 32, 0.30)',
-              selected: '#7a2d14',
-              badgeCount: '#a84220'
-            };
-
-    const legendItems = [
-      { label: '暂无', color: palette.tiers[0] },
-      { label: '1–2', color: palette.tiers[1] },
-      { label: `3–${t2}`, color: palette.tiers[2] },
-      { label: `${t2 + 1}–${t3}`, color: palette.tiers[3] },
-      { label: `${t3 + 1}+`, color: palette.tiers[4] }
-    ];
-
-    return {
-      statByShort,
-      domesticCount,
-      overseasCount,
-      topDomestic,
-      selectedStat,
-      t2,
-      t3,
-      palette,
-      legendItems
-    };
-  }, [data, selectedProvince, theme.id]);
-
-  const chinaMapOption = useMemo<EChartsOption>(() => {
-    const { statByShort, t2, t3, palette } = mapAnalysis;
-
-    const mapData = Array.from(statByShort.entries()).map(([short, s]) => ({
-      name: short,
-      value: s.uv,
-      selected: selectedProvince === s.full,
-      fullProvince: s.full,
-      events: s.events,
-      share: s.share,
-      itemStyle: {
-        borderColor: '#ffffff',
-        borderWidth: 1.25
-      }
-    }));
-
-    const activeBeacons = Array.from(statByShort.entries())
-      .filter(([, s]) => s.uv > 0)
-      .sort((a, b) => b[1].uv - a[1].uv)
-      .map(([short, s], idx) => {
-        const coord = CHINA_PROVINCE_COORDS[short];
-        return {
-          name: short,
-          value: [coord[0], coord[1], s.uv],
-          fullProvince: s.full,
-          uv: s.uv,
-          events: s.events,
-          share: s.share,
-          rank: idx + 1
-        };
-      });
-
-    const allLabelPoints = Object.entries(CHINA_PROVINCE_COORDS).map(([short, coord]) => {
-      const st = statByShort.get(short);
-      const isDarkFill = Boolean(st && st.uv > t2) || selectedProvince === toFullProvinceName(short);
-      return {
-        name: short,
-        value: [coord[0], coord[1], st?.uv ?? 0],
-        label: {
-          color: isDarkFill ? '#ffffff' : '#52525b',
-          fontWeight: st && st.uv > 0 ? 600 : 500,
-          textBorderColor: isDarkFill ? 'rgba(24, 24, 27, 0.35)' : 'rgba(255, 255, 255, 0.85)',
-          textBorderWidth: 1.5
-        }
-      };
-    });
-
-    const series: NonNullable<EChartsOption['series']> = [
-      {
-        name: '全国地域分布',
-        type: 'map',
-        geoIndex: 0,
-        data: mapData
-      }
-    ];
-
-    if (mapShowPulse && activeBeacons.length > 0) {
-      series.push({
-        name: '活跃热点',
-        type: 'effectScatter',
-        coordinateSystem: 'geo',
-        geoIndex: 0,
-        zlevel: 2,
-        rippleEffect: {
-          brushType: 'stroke',
-          scale: 4.1,
-          period: 4.6,
-          number: 2
-        },
-        symbol: 'circle',
-        symbolSize: (val: unknown) => {
-          const arr = Array.isArray(val) ? val : [];
-          const uv = Number(arr[2] || 1);
-          return Math.max(7, Math.min(15, Math.round(6 + Math.sqrt(uv) * 1.75)));
-        },
-        itemStyle: {
-          color: palette.pulse,
-          borderColor: '#ffffff',
-          borderWidth: 1.8,
-          shadowBlur: 10,
-          shadowColor: palette.pulseRing
-        },
-        emphasis: {
-          scale: 1.25
-        },
-        label: {
-          show: !mapShowAllLabels,
-          position: 'top',
-          distance: 7,
-          formatter: (params: unknown) => {
-            const p = params as {
-              name?: string;
-              data?: { uv?: number; rank?: number };
-            };
-            if (!p.data || (p.data.rank ?? 99) > 6) return '';
-            return `{prov|${p.name ?? ''}} {cnt|${p.data.uv ?? 0}}`;
-          },
-          backgroundColor: 'rgba(255, 255, 255, 0.94)',
-          borderColor: 'rgba(24, 24, 27, 0.12)',
-          borderWidth: 1,
-          borderRadius: 6,
-          padding: [3, 7],
-          shadowBlur: 8,
-          shadowColor: 'rgba(24, 24, 27, 0.08)',
-          shadowOffsetY: 2,
-          rich: {
-            prov: {
-              color: '#18181b',
-              fontSize: 11,
-              fontWeight: 600,
-              lineHeight: 14
-            },
-            cnt: {
-              color: palette.badgeCount,
-              fontSize: 11,
-              fontWeight: 700,
-              lineHeight: 14
-            }
-          }
-        },
-        labelLayout: {
-          hideOverlap: true,
-          moveOverlap: 'shiftY'
-        },
-        data: activeBeacons
-      });
-    }
-
-    if (mapShowAllLabels) {
-      series.push({
-        name: '省份标签',
-        type: 'scatter',
-        coordinateSystem: 'geo',
-        geoIndex: 0,
-        zlevel: 3,
-        silent: true,
-        symbolSize: 0,
-        tooltip: { show: false },
-        label: {
-          show: true,
-          formatter: '{b}',
-          position: 'inside',
-          fontSize: 10.5
-        },
-        labelLayout: {
-          hideOverlap: true
-        },
-        data: allLabelPoints
-      });
-    }
-
-    const selectedShort = selectedProvince ? toChinaMapShortName(selectedProvince) : '';
-    const geoRegions: Array<Record<string, unknown>> = [
-      {
-        name: '南海诸岛',
-        silent: true,
-        itemStyle: {
-          areaColor: '#faf9f5',
-          borderColor: palette.border,
-          borderWidth: 0.9
-        },
-        label: {
-          show: true,
-          fontSize: 9.5,
-          color: '#8c8a82'
-        }
-      }
-    ];
-    if (selectedShort && CHINA_PROVINCE_COORDS[selectedShort]) {
-      geoRegions.push({
-        name: selectedShort,
-        selected: true,
-        itemStyle: {
-          areaColor: palette.selected,
-          borderColor: '#18181b',
-          borderWidth: 1.8
-        }
-      });
-    }
-
-    return {
-      tooltip: {
-        trigger: 'item',
-        confine: true,
-        backgroundColor: 'rgba(24, 24, 27, 0.95)',
-        borderColor: 'rgba(255, 255, 255, 0.12)',
-        borderWidth: 1,
-        padding: [11, 15],
-        extraCssText: 'border-radius: 10px; box-shadow: 0 12px 32px rgba(24,24,27,0.22);',
-        textStyle: { color: '#fafaf9', fontSize: 12.5 },
-        formatter: (params: unknown) => {
-          const p = params as {
-            name?: string;
-            seriesType?: string;
-            data?: { fullProvince?: string; value?: number | number[]; uv?: number; events?: number; share?: number };
-          };
-          const short = p.name || '';
-          if (!short || short === '南海诸岛') return '';
-          const lookup = statByShort.get(short);
-          const label = p.data?.fullProvince || lookup?.full || toFullProvinceName(short);
-          const uv = p.data?.uv ?? (typeof p.data?.value === 'number' ? p.data.value : lookup?.uv ?? 0);
-          const events = p.data?.events ?? lookup?.events ?? 0;
-          const share = p.data?.share ?? lookup?.share ?? 0;
-          if (!uv) {
-            return [
-              `<div style="font-weight:600;font-size:13px;margin-bottom:3px">${label}</div>`,
-              `<div style="color:#a1a1aa;font-size:12px">当前周期暂无访客记录</div>`
-            ].join('');
-          }
-          return [
-            `<div style="display:flex;align-items:center;gap:7px;margin-bottom:6px">`,
-            `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${palette.tiers[3]}"></span>`,
-            `<strong style="font-size:13.5px;letter-spacing:-0.01em">${label}</strong>`,
-            `<span style="margin-left:auto;padding:1px 6px;border-radius:4px;background:rgba(255,255,255,0.12);font-size:11px;color:#e4e4e7">${share}%</span>`,
-            `</div>`,
-            `<div style="display:flex;gap:14px;font-size:12px;color:#d4d4d8">`,
-            `<span>独立访客 <strong style="color:#ffffff;font-size:13.5px">${uv}</strong> 人</span>`,
-            `<span>互动操作 <strong style="color:#ffffff;font-size:13.5px">${events}</strong> 次</span>`,
-            `</div>`,
-            `<div style="margin-top:6px;padding-top:5px;border-top:1px solid rgba(255,255,255,0.1);font-size:11px;color:#a1a1aa">点击即可联动筛选右侧排行与明细表</div>`
-          ].join('');
-        }
-      },
-      visualMap: {
-        type: 'piecewise',
-        show: false,
-        seriesIndex: 0,
-        pieces: [
-          { min: t3 + 1, color: palette.tiers[4] },
-          { min: t2 + 1, max: t3, color: palette.tiers[3] },
-          { min: 3, max: t2, color: palette.tiers[2] },
-          { min: 1, max: 2, color: palette.tiers[1] },
-          { value: 0, color: palette.tiers[0] }
-        ]
-      },
-      geo: {
-        map: 'china',
-        roam: true,
-        scaleLimit: { min: 0.85, max: 5 },
-        aspectScale: 0.78,
-        layoutCenter: ['53%', '52.5%'],
-        layoutSize: '116%',
-        selectedMode: 'single',
-        label: { show: false },
-        itemStyle: {
-          areaColor: palette.empty,
-          borderColor: palette.border,
-          borderWidth: 1
-        },
-        emphasis: {
-          label: {
-            show: true,
-            color: '#ffffff',
-            fontWeight: 600,
-            fontSize: 11,
-            backgroundColor: 'rgba(24, 24, 27, 0.82)',
-            padding: [3, 7],
-            borderRadius: 5
-          },
-          itemStyle: {
-            areaColor: palette.hover,
-            borderColor: '#ffffff',
-            borderWidth: 1.4
-          }
-        },
-        select: {
-          label: {
-            show: true,
-            color: '#ffffff',
-            fontWeight: 600,
-            fontSize: 11,
-            backgroundColor: 'rgba(24, 24, 27, 0.88)',
-            padding: [3, 7],
-            borderRadius: 5
-          },
-          itemStyle: {
-            areaColor: palette.selected,
-            borderColor: '#18181b',
-            borderWidth: 1.8
-          }
-        },
-        regions: geoRegions
-      },
-      series
-    };
-  }, [mapAnalysis, selectedProvince, mapShowPulse, mapShowAllLabels]);
+  const chinaMapOption = useMemo<EChartsOption>(
+    () =>
+      buildChinaMapChartOption({
+        provinceStats: data?.provinceStats || [],
+        selectedProvince,
+        themeId: theme.id,
+        showAllLabels: mapShowAllLabels,
+        showCounts: mapShowCounts
+      }),
+    [data, selectedProvince, theme.id, mapShowAllLabels, mapShowCounts]
+  );
 
   // 2. Multi-Day Trend Composite Chart
   const trendOption = useMemo<EChartsOption>(() => {
@@ -1288,10 +917,10 @@ export function AnalyticsPanel() {
               <button
                 type="button"
                 className="admin-map-hud-btn"
-                aria-pressed={mapShowPulse}
-                onClick={() => setMapShowPulse((v) => !v)}
+                aria-pressed={mapShowCounts}
+                onClick={() => setMapShowCounts((v) => !v)}
               >
-                热点脉冲
+                人数角标
               </button>
               <button
                 type="button"
@@ -1299,7 +928,7 @@ export function AnalyticsPanel() {
                 aria-pressed={mapShowAllLabels}
                 onClick={() => setMapShowAllLabels((v) => !v)}
               >
-                全部省名
+                全部 34 省
               </button>
               <button
                 type="button"
@@ -1313,7 +942,7 @@ export function AnalyticsPanel() {
             <div className="admin-map-canvas-wrap">
               <EChartCanvas
                 option={chinaMapOption}
-                height={430}
+                height={468}
                 needChinaMap={true}
                 resetTrigger={mapResetSeq}
                 ariaLabel="全国各省份访客分布交互地图"

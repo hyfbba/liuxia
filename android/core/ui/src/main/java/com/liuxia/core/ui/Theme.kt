@@ -33,10 +33,14 @@ enum class LiuxiaThemePreset(
 ) {
     OBSIDIAN("obsidian", "曜石极简", "纯净黑白工业风", Color(0xFF111113)),
     PINE("pine", "松烟黛绿", "沉静松墨护眼", Color(0xFF1A5D47)),
-    TERRACOTTA("terracotta", "赤陶暖铜", "暖调工业陶土", Color(0xFFB34D29)),
+    TERRACOTTA("terracotta", "赤陶暖铜", "暖调窑变陶土", Color(0xFFB34D29)),
     BRONZE("bronze", "琥珀流金", "精密仪表暖金", Color(0xFF8F6008)),
-    SLATE("slate", "青岚钛灰", "冷调钛金属灰", Color(0xFF334155)),
+    SLATE("slate", "青岚钛灰", "冷调阳极钛灰", Color(0xFF334155)),
     VERMILION("vermilion", "朱砂墨韵", "复古刊物印红", Color(0xFF9F2436)),
+    CELADON("celadon", "天青汝窑", "宋瓷矿石天青", Color(0xFF3B6E75)),
+    ESPRESSO("espresso", "焙咖胡桃", "温润胡桃深焙", Color(0xFF5C3D2E)),
+    OLIVE("olive", "苔藓橄榄", "哑光军工苔绿", Color(0xFF4A5D23)),
+    PLUM("plum", "暮梅绛紫", "东方沉稳绛梅", Color(0xFF6B2D5C)),
     CUSTOM("custom", "自定义色", "自由调色盘", Color(0xFF1A5D47));
 
     companion object {
@@ -209,6 +213,10 @@ internal fun buildLiuxiaThemeBundle(
         LiuxiaThemePreset.BRONZE -> Color(0xFF8F6008)
         LiuxiaThemePreset.SLATE -> Color(0xFF334155)
         LiuxiaThemePreset.VERMILION -> Color(0xFF9F2436)
+        LiuxiaThemePreset.CELADON -> Color(0xFF3B6E75)
+        LiuxiaThemePreset.ESPRESSO -> Color(0xFF5C3D2E)
+        LiuxiaThemePreset.OLIVE -> Color(0xFF4A5D23)
+        LiuxiaThemePreset.PLUM -> Color(0xFF6B2D5C)
         LiuxiaThemePreset.CUSTOM -> Color(customAccentArgb)
         LiuxiaThemePreset.OBSIDIAN -> Color(0xFF111113)
     }

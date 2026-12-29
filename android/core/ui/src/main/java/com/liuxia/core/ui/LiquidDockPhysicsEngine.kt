@@ -1,10 +1,7 @@
 package com.liuxia.core.ui
 
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
-import kotlin.math.sign
-import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -21,6 +18,7 @@ import kotlin.math.sqrt
 internal class LiquidDockPhysicsEngine(
     initialIndex: Float,
     private val maxIndex: Float,
+    // Authentic iOS 26 / Kyant0 LiquidBottomTabs ratio: 56dp droplet -> 78dp pressed (overflows 64dp dock by 7dp top & bottom!)
     private val pressedScale: Float = 78f / 56f
 ) {
     enum class Mode {
@@ -117,12 +115,12 @@ internal class LiquidDockPhysicsEngine(
 
         mode = Mode.TAP_GLIDE
         pressTarget = 1f
-        // Guarantee visible crystal lens bloom even on adjacent 1-tab hops (~145ms..185ms)
-        minBloomRemainingSec = (0.145f + (dist - 1f).coerceAtLeast(0f) * 0.028f).coerceAtMost(0.21f)
+        // Lush visible crystal lens bloom (~155ms..205ms) so droplet visibly swells past bar edges during glide
+        minBloomRemainingSec = (0.155f + (dist - 1f).coerceAtLeast(0f) * 0.025f).coerceAtMost(0.205f)
         // Kickstart organic water elongation along travel launch
-        stretchVel += (1.15f + (dist - 1f).coerceAtLeast(0f) * 0.35f).coerceAtMost(1.85f)
-        scaleXVel += 0.85f
-        scaleYVel += 0.55f
+        stretchVel += (1.25f + (dist - 1f).coerceAtLeast(0f) * 0.35f).coerceAtMost(1.85f)
+        scaleXVel += 1.05f
+        scaleYVel += 0.85f
     }
 
     /**
@@ -196,30 +194,48 @@ internal class LiquidDockPhysicsEngine(
     }
 
     /**
-     * Tracks HorizontalPager finger swipe directly with live velocity stretch and curved droplet lift.
+     * Tracks HorizontalPager direct page-swipe 1:1 cleanly without popping/flashing the GPU water droplet
+     * (real iOS 26 only inflates the overflowing magnifying droplet when touching/tapping the dock itself).
      */
     fun updatePagerSwipe(pagerPos: Float, pageOffsetFraction: Float, dtSec: Float = 1f / 60f) {
         val clamped = pagerPos.coerceIn(0f, maxIndex)
-        val safeDt = dtSec.coerceIn(0.004f, 0.05f)
-        val instantVel = ((clamped - pos) / safeDt).coerceIn(-18f, 18f)
-        posVel = posVel * 0.55f + instantVel * 0.45f
+        posVel = 0f
         pos = clamped
         posTarget = clamped
         edgeOverscroll = 0f
         panelDragTargetPx = 0f
+        pressTarget = 0f
         mode = Mode.PAGER_SWIPE
-
-        val lift = sin(abs(pageOffsetFraction).coerceIn(0f, 1f) * PI).toFloat().coerceIn(0f, 1f)
-        pressTarget = (lift * 0.96f).coerceIn(0f, 1f)
     }
 
     /**
-     * Called when HorizontalPager finger swipe finishes.
+     * Called when HorizontalPager finger swipe finishes; glides smoothly to settled page with zero flash/jump.
      */
     fun finishPagerSwipe(settledIndex: Float) {
         if (mode != Mode.PAGER_SWIPE) return
-        posTarget = settledIndex.coerceIn(0f, maxIndex)
-        enterSettlingWithSplash()
+        val target = settledIndex.coerceIn(0f, maxIndex)
+        posTarget = target
+        pressTarget = 0f
+        minBloomRemainingSec = 0f
+        edgeOverscroll = 0f
+        panelDragTargetPx = 0f
+        if (abs(pos - target) < 0.004f && press < 0.004f && abs(scaleX - 1f) < 0.004f && abs(scaleY - 1f) < 0.004f) {
+            pos = target
+            posVel = 0f
+            press = 0f
+            pressVel = 0f
+            scaleX = 1f
+            scaleXVel = 0f
+            scaleY = 1f
+            scaleYVel = 0f
+            stretch = 0f
+            stretchVel = 0f
+            panelDragPx = 0f
+            panelDragVelPx = 0f
+            mode = Mode.IDLE
+        } else {
+            mode = Mode.SETTLING
+        }
     }
 
     /**
@@ -246,8 +262,8 @@ internal class LiquidDockPhysicsEngine(
         // 1. Position spring
         when (mode) {
             Mode.DRAGGING -> {
-                // Silky damped water-drop follow behind finger (stiffness=440, zeta=0.84)
-                val (nextPos, nextVel) = stepSpring(pos, posVel, posTarget, stiffness = 440f, dampingRatio = 0.84f, dt = dt)
+                // Tight, immediate damped water-drop follow behind finger (stiffness=580, zeta=0.86)
+                val (nextPos, nextVel) = stepSpring(pos, posVel, posTarget, stiffness = 580f, dampingRatio = 0.86f, dt = dt)
                 pos = nextPos.coerceIn(-0.22f, maxIndex + 0.22f)
                 posVel = nextVel
             }
@@ -256,8 +272,8 @@ internal class LiquidDockPhysicsEngine(
                 posVel *= (1f - 10f * dt).coerceAtLeast(0f)
             }
             else -> {
-                // Juicy liquid glide / settle (stiffness=340, zeta=0.82)
-                val (nextPos, nextVel) = stepSpring(pos, posVel, posTarget, stiffness = 340f, dampingRatio = 0.82f, dt = dt)
+                // Snappy liquid glide / settle (stiffness=460, zeta=0.80)
+                val (nextPos, nextVel) = stepSpring(pos, posVel, posTarget, stiffness = 460f, dampingRatio = 0.80f, dt = dt)
                 pos = nextPos.coerceIn(-0.12f, maxIndex + 0.12f)
                 posVel = nextVel
             }
@@ -270,38 +286,38 @@ internal class LiquidDockPhysicsEngine(
             enterSettlingWithSplash()
         }
 
-        // 2. Press / refraction bloom spring
-        val pressStiffness = if (pressTarget > press) 880f else 360f
+        // 2. Press / refraction bloom spring (fast pop-in, smooth release synced with scale settle)
+        val pressStiffness = if (pressTarget > press) 980f else 340f
         val (nextPress, nextPressVel) = stepSpring(
             press,
             pressVel,
             pressTarget,
             stiffness = pressStiffness,
-            dampingRatio = 0.96f,
+            dampingRatio = 0.94f,
             dt = dt
         )
         press = nextPress.coerceIn(0f, 1f)
         pressVel = nextPressVel
 
-        // 3. Asymmetric underdamped X/Y jelly scale springs (Kyant0 secret: different damping ratios!)
+        // 3. Asymmetric underdamped X/Y jelly scale springs matching Kyant0 DampedDragAnimation (0.6/250 vs 0.7/250)
         val targetScale = 1f + (pressedScale - 1f) * pressTarget
-        val (nextSx, nextSxVel) = stepSpring(scaleX, scaleXVel, targetScale, stiffness = 260f, dampingRatio = 0.56f, dt = dt)
-        val (nextSy, nextSyVel) = stepSpring(scaleY, scaleYVel, targetScale, stiffness = 280f, dampingRatio = 0.68f, dt = dt)
-        scaleX = nextSx.coerceIn(0.84f, 1.62f)
+        val (nextSx, nextSxVel) = stepSpring(scaleX, scaleXVel, targetScale, stiffness = 280f, dampingRatio = 0.58f, dt = dt)
+        val (nextSy, nextSyVel) = stepSpring(scaleY, scaleYVel, targetScale, stiffness = 290f, dampingRatio = 0.68f, dt = dt)
+        scaleX = nextSx.coerceIn(0.84f, 1.68f)
         scaleXVel = nextSxVel
-        scaleY = nextSy.coerceIn(0.84f, 1.56f)
+        scaleY = nextSy.coerceIn(0.84f, 1.62f)
         scaleYVel = nextSyVel
 
-        // 4. Velocity-driven water stretch + underdamped slosh spring (zeta=0.42!)
-        val speedStretch = (abs(posVel) * 0.056f).coerceIn(0f, 0.29f)
+        // 4. Velocity-driven water stretch + underdamped slosh spring (zeta=0.44)
+        val speedStretch = (abs(posVel) * 0.052f).coerceIn(0f, 0.27f)
         val edgeStretch = (abs(edgeOverscroll) * 0.65f).coerceIn(0f, 0.14f)
-        val targetStretch = if (mode == Mode.SETTLING) 0f else (speedStretch + edgeStretch).coerceAtMost(0.32f)
+        val targetStretch = if (mode == Mode.SETTLING) 0f else (speedStretch + edgeStretch).coerceAtMost(0.30f)
         val (nextStretch, nextStretchVel) = stepSpring(
             stretch,
             stretchVel,
             targetStretch,
-            stiffness = 240f,
-            dampingRatio = 0.42f,
+            stiffness = 290f,
+            dampingRatio = 0.44f,
             dt = dt
         )
         stretch = nextStretch.coerceIn(-0.15f, 0.34f)
@@ -384,11 +400,13 @@ internal class LiquidDockPhysicsEngine(
     }
 
     /**
-     * Computes final volume-preserving droplet scaleX / scaleY combining jelly bloom + fluid stretch.
+     * Computes final droplet scaleX / scaleY combining iOS 26 overflow bloom (78/56 = 1.393x) + fluid stretch.
+     * Keeps vertical squash gentle (~20% of horizontal stretch, matching Kyant0's 0.25/0.75 ratio) so the
+     * water droplet stays visibly overflowing above & below the 64dp navigation bar even during fast drags!
      */
-    fun combinedScaleX(): Float = (scaleX * (1f + stretch)).coerceIn(0.84f, 1.88f)
+    fun combinedScaleX(): Float = (scaleX * (1f + stretch)).coerceIn(0.84f, 1.98f)
 
-    fun combinedScaleY(): Float = (scaleY * (1f - stretch * 0.54f)).coerceIn(0.76f, 1.58f)
+    fun combinedScaleY(): Float = (scaleY * (1f - stretch * 0.20f)).coerceIn(0.82f, 1.66f)
 
     private fun stepSpring(
         value: Float,

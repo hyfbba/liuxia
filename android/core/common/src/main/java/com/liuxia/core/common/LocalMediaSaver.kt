@@ -132,6 +132,8 @@ object LocalMediaSaver {
         "m4a" -> "audio/mp4"
         "mp3" -> "audio/mpeg"
         "pdf" -> "application/pdf"
+        "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        "json" -> "application/json"
         "zip" -> "application/zip"
         "apk" -> "application/vnd.android.package-archive"
         else -> "application/octet-stream"

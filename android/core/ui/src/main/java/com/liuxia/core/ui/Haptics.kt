@@ -45,4 +45,24 @@ object LiuxiaHaptics {
         }
         view.performHapticFeedback(code)
     }
+
+    fun confirm(view: View, enabled: Boolean) {
+        if (!enabled) return
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.CONFIRM
+        } else {
+            HapticFeedbackConstants.CLOCK_TICK
+        }
+        view.performHapticFeedback(code)
+    }
+
+    fun reject(view: View, enabled: Boolean) {
+        if (!enabled) return
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.REJECT
+        } else {
+            HapticFeedbackConstants.LONG_PRESS
+        }
+        view.performHapticFeedback(code)
+    }
 }
