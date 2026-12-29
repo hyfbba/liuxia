@@ -238,8 +238,17 @@ pub fn run() {
             commands::run_lan_speedtest,
             commands::check_github_release,
         ])
-        .run(tauri::generate_context!())
-        .expect("流匣桌面端启动失败");
+        .build(tauri::generate_context!())
+        .expect("流匣桌面端初始化失败")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                // Keep pure-Rust tray engine alive when all WebView2 windows are destroyed to tray;
+                // explicit `app.exit(0)` supplies `code: Some(0)` and exits cleanly.
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
