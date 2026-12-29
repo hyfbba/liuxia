@@ -1,4 +1,4 @@
-const CACHE_NAME = 'liuxia-static-v2';
+const CACHE_NAME = 'liuxia-static-v3';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -25,6 +25,7 @@ self.addEventListener('fetch', (event) => {
   if (
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/dl/') ||
+    url.pathname.startsWith('/downloads/') ||
     url.pathname.startsWith('/admin') ||
     url.pathname === '/robots.txt'
   ) {

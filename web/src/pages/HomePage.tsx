@@ -35,6 +35,16 @@ interface HomePageProps {
   onTrackTool?: (detail: string) => void;
 }
 
+const DESKTOP_SETUP_URL = '/downloads/liuxia-desktop-v1.0.0-x64-setup.exe';
+const DESKTOP_PORTABLE_URL = '/downloads/liuxia-desktop-v1.0.0-x64-portable.zip';
+
+const DESKTOP_HIGHLIGHTS = [
+  { label: '安装包体积', value: '2.32 MB', note: '原生轻量构建，免额外运行时' },
+  { label: '托盘待机内存', value: '约 6 MB', note: '关窗即释渲染进程，常驻无感' },
+  { label: '局域网直连', value: '千兆满速', note: '原生加密直传，0 云端流量' },
+  { label: '硬盘读写保护', value: '顺序预分配', note: '单次顺序直写，64 MB 断点续传' }
+];
+
 const WORKFLOW_STEPS = [
   {
     num: '01',
@@ -107,7 +117,7 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload, onTrack
           </h1>
 
           <p className="hero-lead hero-enter hero-enter-delay-1">
-            手机离线完成文档扫描、文字识别与硬件视频压缩；电脑打开网页即可与安卓端局域网满速互传相册、文档与安装包，服务端严格零落盘。
+            手机离线完成文档扫描、文字识别与硬件视频压缩；电脑使用轻量原生桌面端或直接打开网页，即可与安卓端局域网满速互传相册、大文件与安装包，服务端严格零落盘。
           </p>
 
           <div className="hero-cta-row hero-enter hero-enter-delay-2">
@@ -115,9 +125,18 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload, onTrack
               <IconDownload size={15} />
               <span>下载安卓版（{versionText}）</span>
             </button>
+            <a
+              href={DESKTOP_SETUP_URL}
+              download="liuxia-desktop-v1.0.0-x64-setup.exe"
+              className="btn btn-outline btn-hero"
+              onClick={() => onTrackTool?.('下载桌面端标准安装版 v1.0.0')}
+            >
+              <IconDesktop size={15} />
+              <span>下载电脑桌面端（v1.0.0）</span>
+            </a>
             <button
               type="button"
-              className="btn btn-outline btn-hero"
+              className="btn btn-secondary btn-hero"
               onClick={() => onNavigate('/transfer')}
             >
               <span>打开网页互传</span>
@@ -126,13 +145,13 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload, onTrack
 
           <div className="hero-meta-strip hero-enter hero-enter-delay-2" role="list" aria-label="客户端关键参数">
             <span className="hero-meta-item" role="listitem">
-              {archLabel}
+              安卓 {archLabel} · {sizeText}
             </span>
             <span className="hero-meta-item" role="listitem">
-              体积 {sizeText}
+              桌面端 64 位 · 2.32 MB
             </span>
             <span className="hero-meta-item" role="listitem">
-              安卓 8.0 及以上
+              支持安卓 8.0 与 Windows 10/11
             </span>
             <span className="hero-meta-item" role="listitem">
               <span className="status-dot status-dot-live status-dot-pulse" />
@@ -141,6 +160,66 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload, onTrack
           </div>
 
           <HeroKineticStage />
+        </div>
+      </section>
+
+      {/* Band 1.5 — Native Gigabit Desktop Client Showcase */}
+      <section id="desktop" className="band band-tinted" aria-labelledby="section-desktop-title">
+        <div className="container">
+          <article className="desktop-release-card" data-reveal="">
+            <header className="desktop-release-head">
+              <div className="desktop-release-badges">
+                <span className="badge badge-success">
+                  <span className="status-dot status-dot-live" />
+                  <span>全新发布 · v1.0.0</span>
+                </span>
+                <span className="badge">Windows 10 / 11（64 位）</span>
+                <span className="badge">10 套同源雅致主题</span>
+              </div>
+              <h2 id="section-desktop-title" className="section-title" style={{ marginBlockEnd: 8 }}>
+                流匣千兆桌面端，专为大文件与常驻体验打造
+              </h2>
+              <p className="section-desc" style={{ maxInlineSize: 660 }}>
+                采用原生底层网络栈与无窗口托盘架构，彻底摆脱浏览器大文件限速与内存膨胀。支持与安卓端高速互传、整文件夹保留结构、剪贴板安全同步、离线加密箱加解密与桌面悬浮拖放小窗。
+              </p>
+            </header>
+
+            <dl className="desktop-spec-grid">
+              {DESKTOP_HIGHLIGHTS.map((item) => (
+                <div key={item.label} className="desktop-spec-cell">
+                  <dt>{item.label}</dt>
+                  <dd className="desktop-spec-value tabular">{item.value}</dd>
+                  <dd className="desktop-spec-note">{item.note}</dd>
+                </div>
+              ))}
+            </dl>
+
+            <footer className="desktop-release-footer">
+              <div className="desktop-release-actions">
+                <a
+                  href={DESKTOP_SETUP_URL}
+                  download="liuxia-desktop-v1.0.0-x64-setup.exe"
+                  className="btn btn-primary"
+                  onClick={() => onTrackTool?.('下载桌面端标准安装版 v1.0.0')}
+                >
+                  <IconDownload size={15} />
+                  <span>标准安装版（2.32 MB）</span>
+                </a>
+                <a
+                  href={DESKTOP_PORTABLE_URL}
+                  download="liuxia-desktop-v1.0.0-x64-portable.zip"
+                  className="btn btn-outline"
+                  onClick={() => onTrackTool?.('下载桌面端绿色便携版 v1.0.0')}
+                >
+                  <IconFolder size={15} />
+                  <span>绿色便携压缩包（2.86 MB）</span>
+                </a>
+              </div>
+              <p className="desktop-release-hint">
+                便携版解压即用，配置保存在程序目录内不写注册表；同时兼容现有流匣安卓端纯内网高速模式直连。
+              </p>
+            </footer>
+          </article>
         </div>
       </section>
 
@@ -431,9 +510,18 @@ export function HomePage({ latestRelease, onNavigate, onTriggerDownload, onTrack
                 <IconDownload size={15} />
                 <span>下载安卓版</span>
               </button>
+              <a
+                href={DESKTOP_SETUP_URL}
+                download="liuxia-desktop-v1.0.0-x64-setup.exe"
+                className="btn btn-outline btn-hero"
+                onClick={() => onTrackTool?.('底部下载桌面端安装版 v1.0.0')}
+              >
+                <IconDesktop size={15} />
+                <span>下载电脑桌面端</span>
+              </a>
               <button
                 type="button"
-                className="btn btn-outline btn-hero"
+                className="btn btn-secondary btn-hero"
                 onClick={() => onNavigate('/transfer')}
               >
                 <span>进入网页互传</span>

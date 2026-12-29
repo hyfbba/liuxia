@@ -101,17 +101,33 @@ export function EditorialFooter({
           </div>
 
           <div>
-            <div className="footer-col-title">安卓客户端</div>
+            <div className="footer-col-title">客户端下载</div>
             <ul className="footer-link-list">
               <li>
                 <button type="button" onClick={() => onTriggerDownload('/dl/latest?abi=arm64-v8a')}>
-                  下载主流 64 位版（推荐）
+                  安卓主流 64 位版（推荐）
                 </button>
               </li>
               <li>
                 <button type="button" onClick={() => onTriggerDownload('/dl/latest?abi=armeabi-v7a')}>
-                  下载老机型 32 位兼容版
+                  安卓老机型 32 位兼容版
                 </button>
+              </li>
+              <li>
+                <a
+                  href="/downloads/liuxia-desktop-v1.0.0-x64-setup.exe"
+                  download="liuxia-desktop-v1.0.0-x64-setup.exe"
+                >
+                  电脑桌面端 · 标准安装版（2.32 MB）
+                </a>
+              </li>
+              <li>
+                <a
+                  href="/downloads/liuxia-desktop-v1.0.0-x64-portable.zip"
+                  download="liuxia-desktop-v1.0.0-x64-portable.zip"
+                >
+                  电脑桌面端 · 绿色便携版（2.86 MB）
+                </a>
               </li>
               <li>
                 <a

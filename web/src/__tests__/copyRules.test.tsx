@@ -50,6 +50,9 @@ describe('website visual copy compliance and mandatory UX safeguards', () => {
 
     expect(html).toContain('流匣');
     expect(html).toContain('下载安卓版');
+    expect(html).toContain('下载电脑桌面端');
+    expect(html).toContain('/downloads/liuxia-desktop-v1.0.0-x64-setup.exe');
+    expect(html).toContain('/downloads/liuxia-desktop-v1.0.0-x64-portable.zip');
     expect(html).toContain('打开网页互传');
     expect(html).toContain('五大核心模块');
     expect(html).toContain('三步安全互传');

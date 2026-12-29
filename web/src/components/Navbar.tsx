@@ -22,6 +22,7 @@ interface NavEntry {
 
 const PUBLIC_NAV_ITEMS: NavEntry[] = [
   { key: 'home', label: '产品概览', path: '/' },
+  { key: 'desktop', label: '电脑桌面端', path: '/', hash: 'desktop' },
   { key: 'capabilities', label: '核心能力', path: '/', hash: 'capabilities' },
   { key: 'playground', label: '在线工具', path: '/', hash: 'playground' },
   { key: 'workflow', label: '使用流程', path: '/', hash: 'workflow' },
