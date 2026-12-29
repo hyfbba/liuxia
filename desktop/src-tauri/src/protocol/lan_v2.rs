@@ -49,10 +49,13 @@ const MAX_ALLOWED_BLOCK_SIZE: u64 = 256 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
 const CONNECT_STAGGER: Duration = Duration::from_millis(50);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(25);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(66);
 const SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 const DATA_CHANNEL_CAPACITY: usize = 4;
+const MAX_PIN_ATTEMPTS: u32 = 5;
+const PIN_LOCKOUT_DURATION: Duration = Duration::from_secs(30);
 
 const FRAME_HELLO: u8 = 0x01;
 const FRAME_PAIR_REQ: u8 = 0x02;
@@ -1132,6 +1135,7 @@ struct SpeedtestWaiter {
 }
 
 struct PeerSession {
+    conn_id: Option<u64>,
     peer_info: PeerHelloInfo,
     writer: Arc<AsyncMutex<WriteHalf<TlsStream<TcpStream>>>>,
     shutdown_tx: watch::Sender<bool>,
@@ -1146,7 +1150,18 @@ struct PeerSession {
 impl PeerSession {
     async fn send_frame(&self, frame: &Frame) -> Result<(), String> {
         let mut w = self.writer.lock().await;
-        write_frame(&mut *w, frame).await
+        match tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut *w, frame)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                // Close stream after partial/failed write so framing can never desync.
+                self.request_shutdown();
+                Err(err)
+            }
+            Err(_) => {
+                self.request_shutdown();
+                Err("写入网络帧超时，已断开连接".to_string())
+            }
+        }
     }
 
     fn fail_all_waiters(&self, message: &str) {
@@ -1234,15 +1249,27 @@ struct ActiveReceiveOffer {
     _sleep_guard: SleepGuard,
 }
 
+struct PinState {
+    pin: Option<String>,
+    failed_attempts: u32,
+    locked_until: Option<Instant>,
+}
+
 struct NodeShared {
     identity: DeviceIdentity,
     trust_store: Arc<Mutex<TrustStore>>,
     resume_ledger: Arc<Mutex<ResumeLedger>>,
     config: LanV2Config,
     callbacks: LanV2Callbacks,
-    pairing_pin: Mutex<Option<String>>,
+    ping_interval: Duration,
+    chunk_delay: Option<Duration>,
+    pin_state: Mutex<PinState>,
     sessions: Mutex<HashMap<String, Arc<PeerSession>>>,
     active_transfers: Mutex<HashMap<String, ActiveTransfer>>,
+    next_conn_id: std::sync::atomic::AtomicU64,
+    inbound_tasks: Mutex<HashMap<u64, JoinHandle<()>>>,
+    #[cfg(test)]
+    sender_resume_cache_hits: std::sync::atomic::AtomicUsize,
 }
 
 impl NodeShared {
@@ -1316,16 +1343,48 @@ impl NodeShared {
         store.upsert_peer(peer)
     }
 
-    fn verify_and_consume_pin(&self, candidate: &str) -> bool {
-        let mut guard = self.pairing_pin.lock().unwrap();
-        let Some(ref expected) = *guard else {
-            return false;
+    fn verify_and_consume_pin(&self, candidate: &str) -> Result<(), String> {
+        let mut state = self.pin_state.lock().unwrap();
+        if let Some(until) = state.locked_until {
+            if Instant::now() < until {
+                return Err("配对码错误次数过多，已锁定 30 秒并自动更换".to_string());
+            }
+            state.locked_until = None;
+        }
+        let Some(ref expected) = state.pin else {
+            return Err("当前未启用配对码或已失效，请重新生成".to_string());
         };
         if is_valid_pin(candidate) && constant_time_eq(expected.as_bytes(), candidate.as_bytes()) {
-            *guard = None;
-            true
+            state.pin = None;
+            state.failed_attempts = 0;
+            state.locked_until = None;
+            return Ok(());
+        }
+        state.failed_attempts = state.failed_attempts.saturating_add(1);
+        if state.failed_attempts >= MAX_PIN_ATTEMPTS {
+            // Auto-rotate and lock out to block brute-force guessing against the old PIN.
+            state.pin = Some(generate_pin_6());
+            state.failed_attempts = 0;
+            state.locked_until = Some(Instant::now() + PIN_LOCKOUT_DURATION);
+            return Err("配对码错误次数过多，已自动更换配对码并锁定 30 秒".to_string());
+        }
+        Err(format!(
+            "配对码不正确（剩余 {} 次机会）",
+            MAX_PIN_ATTEMPTS - state.failed_attempts
+        ))
+    }
+
+    fn can_peer_cancel_transfer(&self, active: &ActiveTransfer, session: &PeerSession) -> bool {
+        if active.device_id != session.peer_info.device_id {
+            return false;
+        }
+        if self.has_trusted_entry(&session.peer_info.device_id) {
+            self.is_peer_trusted(
+                &session.peer_info.device_id,
+                &session.peer_info.cert_sha256,
+            )
         } else {
-            false
+            true
         }
     }
 
@@ -1395,17 +1454,6 @@ impl NodeShared {
         }
     }
 
-    fn cleanup_cancelled_receive(&self, offer: &ActiveReceiveOffer) {
-        let parts: Vec<PathBuf> = offer.transfer.part_paths.lock().unwrap().drain(..).collect();
-        for part in parts {
-            let _ = fs::remove_file(to_windows_extended_path(&part));
-        }
-        let file_ids: Vec<u32> = offer.transfer.file_ids.lock().unwrap().drain(..).collect();
-        let mut ledger = self.resume_ledger.lock().unwrap();
-        for fid in file_ids {
-            let _ = ledger.remove_entry(&offer.transfer_id, fid);
-        }
-    }
 }
 
 fn validate_hello(hello: &HelloPayload) -> Result<[u8; 32], String> {
@@ -1565,11 +1613,24 @@ async fn finish_and_drop_receiver(recv: ActiveFileReceiver) {
     let _ = recv.worker.await;
 }
 
-async fn handle_incoming_offer(
+struct OfferDecisionMsg {
+    offer: TransferOfferPayload,
+    sanitized_entries: Vec<(TransferEntry, PathBuf)>,
+    approved: bool,
+}
+
+struct SasDecisionMsg {
+    approved: bool,
+}
+
+async fn prepare_incoming_offer(
     shared: &Arc<NodeShared>,
     session: &Arc<PeerSession>,
     offer: TransferOfferPayload,
-) -> Result<Option<ActiveReceiveOffer>, String> {
+    offer_decision_tx: &mpsc::Sender<OfferDecisionMsg>,
+    pending_offer_ids: &mut HashSet<String>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Result<Option<(TransferOfferPayload, Vec<(TransferEntry, PathBuf)>)>, String> {
     if offer.block_size == 0 || offer.block_size > MAX_ALLOWED_BLOCK_SIZE {
         let _ = session
             .send_frame(&Frame::TransferReject(TransferErrorPayload {
@@ -1581,7 +1642,8 @@ async fn handle_incoming_offer(
         return Ok(None);
     }
 
-    let mut sanitized_entries: Vec<(TransferEntry, PathBuf)> = Vec::with_capacity(offer.entries.len());
+    let mut sanitized_entries: Vec<(TransferEntry, PathBuf)> =
+        Vec::with_capacity(offer.entries.len());
     for entry in &offer.entries {
         match sanitize_rel_path(&entry.rel_path) {
             Ok(safe_rel) => sanitized_entries.push((entry.clone(), safe_rel)),
@@ -1602,120 +1664,178 @@ async fn handle_incoming_offer(
         &session.peer_info.device_id,
         &session.peer_info.cert_sha256,
     );
-    if !auto_accept {
-        let file_count = sanitized_entries.iter().filter(|(e, _)| !e.is_dir).count();
-        let approved = match shared.callbacks.on_incoming_offer {
-            Some(ref cb) => {
-                let (tx, rx) = oneshot::channel();
-                cb(
-                    IncomingOfferEvent {
-                        transfer_id: offer.transfer_id.clone(),
-                        peer_device_id: session.peer_info.device_id.clone(),
-                        peer_name: session.peer_info.name.clone(),
-                        root_name: offer.root_name.clone(),
-                        file_count,
-                        total_bytes: offer.total_bytes,
-                    },
-                    tx,
-                );
-                rx.await.unwrap_or(false)
-            }
-            None => false,
+    if auto_accept {
+        return Ok(Some((offer, sanitized_entries)));
+    }
+
+    let Some(ref cb) = shared.callbacks.on_incoming_offer else {
+        let _ = session
+            .send_frame(&Frame::TransferReject(TransferErrorPayload {
+                transfer_id: offer.transfer_id,
+                reason_code: REASON_REJECTED.to_string(),
+                message: "未获用户确认接收".to_string(),
+            }))
+            .await;
+        return Ok(None);
+    };
+
+    let file_count = sanitized_entries.iter().filter(|(e, _)| !e.is_dir).count();
+    let (tx, rx) = oneshot::channel();
+    cb(
+        IncomingOfferEvent {
+            transfer_id: offer.transfer_id.clone(),
+            peer_device_id: session.peer_info.device_id.clone(),
+            peer_name: session.peer_info.name.clone(),
+            root_name: offer.root_name.clone(),
+            file_count,
+            total_bytes: offer.total_bytes,
+        },
+        tx,
+    );
+    pending_offer_ids.insert(offer.transfer_id.clone());
+
+    let decision_tx = offer_decision_tx.clone();
+    let mut sd = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let approved = tokio::select! {
+            _ = sd.changed() => false,
+            res = rx => res.unwrap_or(false),
         };
-        if !approved {
+        if !*sd.borrow() {
+            let _ = decision_tx
+                .send(OfferDecisionMsg {
+                    offer,
+                    sanitized_entries,
+                    approved,
+                })
+                .await;
+        }
+    });
+    Ok(None)
+}
+
+async fn finalize_incoming_offer(
+    shared: &Arc<NodeShared>,
+    session: &Arc<PeerSession>,
+    offer: TransferOfferPayload,
+    sanitized_entries: Vec<(TransferEntry, PathBuf)>,
+) -> Result<Option<ActiveReceiveOffer>, String> {
+    let shared_prep = Arc::clone(shared);
+    let transfer_id_prep = offer.transfer_id.clone();
+    let block_size = offer.block_size;
+
+    enum PrepOutcome {
+        InvalidPath,
+        LowDisk(String),
+        Ready {
+            accepted: Vec<AcceptedEntry>,
+            pending_files: HashMap<u32, PendingReceiveFile>,
+            bytes_done_initial: u64,
+        },
+    }
+
+    let prep = tokio::task::spawn_blocking(move || -> Result<PrepOutcome, String> {
+        let mut accepted = Vec::new();
+        let mut pending_files = HashMap::new();
+        let mut dirs_to_create = Vec::new();
+        let mut total_remaining: u64 = 0;
+        let mut bytes_done_initial: u64 = 0;
+
+        {
+            let ledger = shared_prep.resume_ledger.lock().unwrap();
+            for (entry, safe_rel) in sanitized_entries {
+                let target_path = shared_prep.config.save_dir.join(&safe_rel);
+                if !target_path.starts_with(&shared_prep.config.save_dir) {
+                    return Ok(PrepOutcome::InvalidPath);
+                }
+                if entry.is_dir {
+                    dirs_to_create.push(target_path);
+                    continue;
+                }
+
+                let part_path = append_part_suffix(&target_path);
+                let mut resume_offset = 0u64;
+                let mut prior_block_hashes = Vec::new();
+                if let Some(saved) = ledger.get_entry(&transfer_id_prep, entry.file_id) {
+                    let aligned = saved.verified_bytes > 0
+                        && saved.verified_bytes <= entry.size
+                        && saved.verified_bytes % block_size == 0
+                        && saved.block_hashes.len() as u64 == saved.verified_bytes / block_size;
+                    let part_matches = saved.part_path == part_path
+                        && saved.rel_path == entry.rel_path
+                        && saved.expected_size == entry.size;
+                    let part_ok = fs::metadata(to_windows_extended_path(&part_path))
+                        .map(|m| m.len() >= saved.verified_bytes)
+                        .unwrap_or(false);
+                    if aligned && part_matches && part_ok {
+                        resume_offset = saved.verified_bytes;
+                        prior_block_hashes = saved.block_hashes.clone();
+                    }
+                }
+
+                total_remaining =
+                    total_remaining.saturating_add(entry.size.saturating_sub(resume_offset));
+                bytes_done_initial = bytes_done_initial.saturating_add(resume_offset);
+                accepted.push(AcceptedEntry {
+                    file_id: entry.file_id,
+                    resume_offset,
+                });
+                pending_files.insert(
+                    entry.file_id,
+                    PendingReceiveFile {
+                        entry,
+                        resume_offset,
+                        prior_block_hashes,
+                    },
+                );
+            }
+        }
+
+        if let Err(err) = check_disk_headroom(&shared_prep.config.save_dir, total_remaining) {
+            return Ok(PrepOutcome::LowDisk(err));
+        }
+
+        for dir_path in dirs_to_create {
+            fs::create_dir_all(to_windows_extended_path(&dir_path))
+                .map_err(|err| format!("创建目标目录失败 ({}): {err}", dir_path.display()))?;
+        }
+
+        Ok(PrepOutcome::Ready {
+            accepted,
+            pending_files,
+            bytes_done_initial,
+        })
+    })
+    .await
+    .map_err(|_| "准备接收目录线程异常退出".to_string())??;
+
+    let (accepted, pending_files, bytes_done_initial) = match prep {
+        PrepOutcome::InvalidPath => {
             let _ = session
                 .send_frame(&Frame::TransferReject(TransferErrorPayload {
                     transfer_id: offer.transfer_id,
-                    reason_code: REASON_REJECTED.to_string(),
-                    message: "未获用户确认接收".to_string(),
+                    reason_code: REASON_INVALID_PATH.to_string(),
+                    message: "目标路径越界，已拒绝接收".to_string(),
                 }))
                 .await;
             return Ok(None);
         }
-    }
-
-    let mut accepted = Vec::new();
-    let mut pending_files = HashMap::new();
-    let mut dirs_to_create = Vec::new();
-    let mut total_remaining: u64 = 0;
-    let mut bytes_done_initial: u64 = 0;
-
-    let mut path_oob = false;
-    {
-        let ledger = shared.resume_ledger.lock().unwrap();
-        for (entry, safe_rel) in sanitized_entries {
-            let target_path = shared.config.save_dir.join(&safe_rel);
-            if !target_path.starts_with(&shared.config.save_dir) {
-                path_oob = true;
-                break;
-            }
-            if entry.is_dir {
-                dirs_to_create.push(target_path);
-                continue;
-            }
-
-            let part_path = append_part_suffix(&target_path);
-            let mut resume_offset = 0u64;
-            let mut prior_block_hashes = Vec::new();
-            if let Some(saved) = ledger.get_entry(&offer.transfer_id, entry.file_id) {
-                let aligned = saved.verified_bytes > 0
-                    && saved.verified_bytes <= entry.size
-                    && saved.verified_bytes % offer.block_size == 0
-                    && saved.block_hashes.len() as u64 == saved.verified_bytes / offer.block_size;
-                let part_matches = saved.part_path == part_path
-                    && saved.rel_path == entry.rel_path
-                    && saved.expected_size == entry.size;
-                let part_ok = fs::metadata(to_windows_extended_path(&part_path))
-                    .map(|m| m.len() >= saved.verified_bytes)
-                    .unwrap_or(false);
-                if aligned && part_matches && part_ok {
-                    resume_offset = saved.verified_bytes;
-                    prior_block_hashes = saved.block_hashes.clone();
-                }
-            }
-
-            total_remaining = total_remaining.saturating_add(entry.size.saturating_sub(resume_offset));
-            bytes_done_initial = bytes_done_initial.saturating_add(resume_offset);
-            accepted.push(AcceptedEntry {
-                file_id: entry.file_id,
-                resume_offset,
-            });
-            pending_files.insert(
-                entry.file_id,
-                PendingReceiveFile {
-                    entry,
-                    resume_offset,
-                    prior_block_hashes,
-                },
-            );
+        PrepOutcome::LowDisk(err) => {
+            let _ = session
+                .send_frame(&Frame::TransferReject(TransferErrorPayload {
+                    transfer_id: offer.transfer_id,
+                    reason_code: REASON_LOW_DISK.to_string(),
+                    message: err,
+                }))
+                .await;
+            return Ok(None);
         }
-    }
-    if path_oob {
-        let _ = session
-            .send_frame(&Frame::TransferReject(TransferErrorPayload {
-                transfer_id: offer.transfer_id,
-                reason_code: REASON_INVALID_PATH.to_string(),
-                message: "目标路径越界，已拒绝接收".to_string(),
-            }))
-            .await;
-        return Ok(None);
-    }
-
-    if let Err(err) = check_disk_headroom(&shared.config.save_dir, total_remaining) {
-        let _ = session
-            .send_frame(&Frame::TransferReject(TransferErrorPayload {
-                transfer_id: offer.transfer_id,
-                reason_code: REASON_LOW_DISK.to_string(),
-                message: err,
-            }))
-            .await;
-        return Ok(None);
-    }
-
-    for dir_path in dirs_to_create {
-        fs::create_dir_all(to_windows_extended_path(&dir_path))
-            .map_err(|err| format!("创建目标目录失败 ({}): {err}", dir_path.display()))?;
-    }
+        PrepOutcome::Ready {
+            accepted,
+            pending_files,
+            bytes_done_initial,
+        } => (accepted, pending_files, bytes_done_initial),
+    };
 
     let sleep_guard = SleepGuard::acquire();
     let (transfer, cancel_rx) = ActiveTransfer::new(session.peer_info.device_id.clone());
@@ -1751,7 +1871,11 @@ async fn handle_incoming_offer(
     });
 
     if pending_files.is_empty() {
-        shared.active_transfers.lock().unwrap().remove(&offer.transfer_id);
+        shared
+            .active_transfers
+            .lock()
+            .unwrap()
+            .remove(&offer.transfer_id);
         shared.emit_progress(TransferProgress {
             transfer_id: offer.transfer_id,
             file_name: offer.root_name,
@@ -1799,7 +1923,24 @@ async fn abort_active_receive(
         .unwrap()
         .remove(&offer.transfer_id);
     if reason == CancelReason::Cancelled && error_msg.is_none() {
-        shared.cleanup_cancelled_receive(&offer);
+        let parts: Vec<PathBuf> = offer.transfer.part_paths.lock().unwrap().drain(..).collect();
+        let file_ids: Vec<u32> = offer.transfer.file_ids.lock().unwrap().drain(..).collect();
+        let tx_id = offer.transfer_id.clone();
+        let shared_cln = Arc::clone(shared);
+        let _ = tokio::task::spawn_blocking(move || {
+            // Remove ledger entries before deleting .part files so the ledger never
+            // points at an already-removed file if interrupted mid-cleanup.
+            {
+                let mut ledger = shared_cln.resume_ledger.lock().unwrap();
+                for fid in file_ids {
+                    let _ = ledger.remove_entry(&tx_id, fid);
+                }
+            }
+            for part in parts {
+                let _ = fs::remove_file(to_windows_extended_path(&part));
+            }
+        })
+        .await;
     }
     let status = if error_msg.is_some() {
         "failed"
@@ -1886,8 +2027,25 @@ async fn handle_session_loop(
     mut reader: ReadHalf<TlsStream<TcpStream>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    // Dedicated reader task makes `handle_session_loop`'s `tokio::select!` 100% cancel-safe:
+    // `PING` ticks, local cancels, and UI decision messages can never drop mid-frame TLS bytes.
+    let (frame_tx, mut frame_rx) =
+        mpsc::channel::<Result<Option<Frame>, String>>(DATA_CHANNEL_CAPACITY);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let res = read_frame_opt(&mut reader).await;
+            let stop = !matches!(res, Ok(Some(_)));
+            if frame_tx.send(res).await.is_err() || stop {
+                break;
+            }
+        }
+    });
+
+    let (offer_decision_tx, mut offer_decision_rx) = mpsc::channel::<OfferDecisionMsg>(8);
+    let (sas_decision_tx, mut sas_decision_rx) = mpsc::channel::<SasDecisionMsg>(4);
+    let mut pending_offer_ids: HashSet<String> = HashSet::new();
     let mut active_receive: Option<ActiveReceiveOffer> = None;
-    let mut ping_ticker = tokio::time::interval(PING_INTERVAL);
+    let mut ping_ticker = tokio::time::interval(shared.ping_interval);
     ping_ticker.tick().await; // consume immediate first tick
 
     loop {
@@ -1899,6 +2057,8 @@ async fn handle_session_loop(
             Shutdown,
             PingTick,
             CancelActive(CancelReason),
+            OfferDecision(OfferDecisionMsg),
+            SasDecision(SasDecisionMsg),
             Frame(Frame),
             Closed,
         }
@@ -1911,10 +2071,12 @@ async fn handle_session_loop(
                     None => std::future::pending::<CancelReason>().await,
                 }
             } => LoopEvent::CancelActive(reason),
+            Some(decision) = offer_decision_rx.recv() => LoopEvent::OfferDecision(decision),
+            Some(sas_decision) = sas_decision_rx.recv() => LoopEvent::SasDecision(sas_decision),
             _ = ping_ticker.tick() => LoopEvent::PingTick,
-            res = read_frame_opt(&mut reader) => match res {
-                Ok(Some(frame)) => LoopEvent::Frame(frame),
-                Ok(None) | Err(_) => LoopEvent::Closed,
+            maybe = frame_rx.recv() => match maybe {
+                Some(Ok(Some(frame))) => LoopEvent::Frame(frame),
+                _ => LoopEvent::Closed,
             },
         };
 
@@ -1924,6 +2086,68 @@ async fn handle_session_loop(
                 if let Some(offer) = active_receive.take() {
                     abort_active_receive(&shared, offer, reason, None).await;
                 }
+                continue;
+            }
+            LoopEvent::OfferDecision(decision) => {
+                if !pending_offer_ids.remove(&decision.offer.transfer_id) {
+                    continue;
+                }
+                if !decision.approved {
+                    let _ = session
+                        .send_frame(&Frame::TransferReject(TransferErrorPayload {
+                            transfer_id: decision.offer.transfer_id,
+                            reason_code: REASON_REJECTED.to_string(),
+                            message: "未获用户确认接收".to_string(),
+                        }))
+                        .await;
+                    continue;
+                }
+                if let Some(prev) = active_receive.take() {
+                    abort_active_receive(&shared, prev, CancelReason::Paused, None).await;
+                }
+                match finalize_incoming_offer(
+                    &shared,
+                    &session,
+                    decision.offer,
+                    decision.sanitized_entries,
+                )
+                .await
+                {
+                    Ok(opt) => active_receive = opt,
+                    Err(_) => break,
+                }
+                continue;
+            }
+            LoopEvent::SasDecision(decision) => {
+                let mut paired = decision.approved;
+                let mut err_msg = if paired {
+                    None
+                } else {
+                    Some("未确认 6 位安全核验码".to_string())
+                };
+                if paired {
+                    let hello = HelloPayload {
+                        v: PROTOCOL_VERSION,
+                        device_id: session.peer_info.device_id.clone(),
+                        name: session.peer_info.name.clone(),
+                        platform: session.peer_info.platform.clone(),
+                        hello_nonce_hex: String::new(),
+                        caps: session.peer_info.caps.clone(),
+                    };
+                    if let Err(err) =
+                        shared.record_trusted_peer(&hello, &session.peer_info.cert_sha256)
+                    {
+                        paired = false;
+                        err_msg = Some(err);
+                    }
+                }
+                let _ = session
+                    .send_frame(&Frame::PairAck(PairAckPayload {
+                        paired,
+                        sas: Some(session.peer_info.sas_6.clone()),
+                        error: err_msg,
+                    }))
+                    .await;
                 continue;
             }
             LoopEvent::PingTick => {
@@ -1981,16 +2205,36 @@ async fn handle_session_loop(
                     break;
                 }
 
-                let mut paired = false;
-                let mut err_msg = None;
                 if let Some(pin) = req.pin {
-                    if shared.verify_and_consume_pin(&pin) {
-                        paired = true;
-                    } else {
-                        err_msg = Some("配对码不正确或已失效".to_string());
+                    let (mut paired, mut err_msg) = match shared.verify_and_consume_pin(&pin) {
+                        Ok(()) => (true, None),
+                        Err(err) => (false, Some(err)),
+                    };
+                    if paired {
+                        let hello = HelloPayload {
+                            v: PROTOCOL_VERSION,
+                            device_id: session.peer_info.device_id.clone(),
+                            name: session.peer_info.name.clone(),
+                            platform: session.peer_info.platform.clone(),
+                            hello_nonce_hex: String::new(),
+                            caps: session.peer_info.caps.clone(),
+                        };
+                        if let Err(err) =
+                            shared.record_trusted_peer(&hello, &session.peer_info.cert_sha256)
+                        {
+                            paired = false;
+                            err_msg = Some(err);
+                        }
                     }
+                    let _ = session
+                        .send_frame(&Frame::PairAck(PairAckPayload {
+                            paired,
+                            sas: Some(session.peer_info.sas_6.clone()),
+                            error: err_msg,
+                        }))
+                        .await;
                 } else if req.sas_confirmed == Some(true) {
-                    let approved = match shared.callbacks.on_sas_confirm {
+                    match shared.callbacks.on_sas_confirm {
                         Some(ref cb) => {
                             let (tx, rx) = oneshot::channel();
                             cb(
@@ -1999,42 +2243,37 @@ async fn handle_session_loop(
                                 session.peer_info.sas_6.clone(),
                                 tx,
                             );
-                            rx.await.unwrap_or(false)
+                            let decision_tx = sas_decision_tx.clone();
+                            let mut sd = shutdown_rx.clone();
+                            tokio::spawn(async move {
+                                let approved = tokio::select! {
+                                    _ = sd.changed() => false,
+                                    res = rx => res.unwrap_or(false),
+                                };
+                                if !*sd.borrow() {
+                                    let _ = decision_tx.send(SasDecisionMsg { approved }).await;
+                                }
+                            });
                         }
-                        None => false,
-                    };
-                    if approved {
-                        paired = true;
-                    } else {
-                        err_msg = Some("未确认 6 位安全核验码".to_string());
+                        None => {
+                            let _ = session
+                                .send_frame(&Frame::PairAck(PairAckPayload {
+                                    paired: false,
+                                    sas: Some(session.peer_info.sas_6.clone()),
+                                    error: Some("未确认 6 位安全核验码".to_string()),
+                                }))
+                                .await;
+                        }
                     }
                 } else {
-                    err_msg = Some("无效的配对请求".to_string());
+                    let _ = session
+                        .send_frame(&Frame::PairAck(PairAckPayload {
+                            paired: false,
+                            sas: Some(session.peer_info.sas_6.clone()),
+                            error: Some("无效的配对请求".to_string()),
+                        }))
+                        .await;
                 }
-
-                if paired {
-                    let hello = HelloPayload {
-                        v: PROTOCOL_VERSION,
-                        device_id: session.peer_info.device_id.clone(),
-                        name: session.peer_info.name.clone(),
-                        platform: session.peer_info.platform.clone(),
-                        hello_nonce_hex: String::new(),
-                        caps: session.peer_info.caps.clone(),
-                    };
-                    if let Err(err) =
-                        shared.record_trusted_peer(&hello, &session.peer_info.cert_sha256)
-                    {
-                        paired = false;
-                        err_msg = Some(err);
-                    }
-                }
-                let _ = session
-                    .send_frame(&Frame::PairAck(PairAckPayload {
-                        paired,
-                        sas: Some(session.peer_info.sas_6.clone()),
-                        error: err_msg,
-                    }))
-                    .await;
             }
             Frame::PairAck(ack) => {
                 if let Some(tx) = session.pair_ack_tx.lock().unwrap().take() {
@@ -2117,11 +2356,33 @@ async fn handle_session_loop(
                 }
             }
             Frame::TransferOffer(offer) => {
-                if let Some(prev) = active_receive.take() {
-                    abort_active_receive(&shared, prev, CancelReason::Paused, None).await;
-                }
-                match handle_incoming_offer(&shared, &session, offer).await {
-                    Ok(opt) => active_receive = opt,
+                match prepare_incoming_offer(
+                    &shared,
+                    &session,
+                    offer,
+                    &offer_decision_tx,
+                    &mut pending_offer_ids,
+                    &shutdown_rx,
+                )
+                .await
+                {
+                    Ok(Some((ready_offer, sanitized_entries))) => {
+                        if let Some(prev) = active_receive.take() {
+                            abort_active_receive(&shared, prev, CancelReason::Paused, None).await;
+                        }
+                        match finalize_incoming_offer(
+                            &shared,
+                            &session,
+                            ready_offer,
+                            sanitized_entries,
+                        )
+                        .await
+                        {
+                            Ok(opt) => active_receive = opt,
+                            Err(_) => break,
+                        }
+                    }
+                    Ok(None) => {}
                     Err(_) => break,
                 }
             }
@@ -2151,6 +2412,7 @@ async fn handle_session_loop(
                 } else {
                     CancelReason::Cancelled
                 };
+                pending_offer_ids.remove(&cancel.transfer_id);
                 if let Some(tx) = session
                     .offer_resp_tx
                     .lock()
@@ -2159,13 +2421,14 @@ async fn handle_session_loop(
                 {
                     let _ = tx.send(OfferResponse::Reject(cancel.clone()));
                 }
-                if let Some(active) = shared
+                let authorized_active = shared
                     .active_transfers
                     .lock()
                     .unwrap()
                     .get(&cancel.transfer_id)
-                    .cloned()
-                {
+                    .filter(|active| shared.can_peer_cancel_transfer(active, &session))
+                    .cloned();
+                if let Some(active) = authorized_active {
                     active.trigger(reason);
                 }
                 if active_receive
@@ -2363,11 +2626,17 @@ async fn handle_session_loop(
 
                 match finalize_res {
                     Ok(final_path) => {
-                        let _ = shared
-                            .resume_ledger
-                            .lock()
-                            .unwrap()
-                            .remove_entry(&offer.transfer_id, end.file_id);
+                        let shared_rm = Arc::clone(&shared);
+                        let tx_rm = offer.transfer_id.clone();
+                        let fid_rm = end.file_id;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = shared_rm
+                                .resume_ledger
+                                .lock()
+                                .unwrap()
+                                .remove_entry(&tx_rm, fid_rm);
+                        })
+                        .await;
                         let saved_rel_path = path_to_posix_rel(&shared.config.save_dir, &final_path);
                         let _ = session
                             .send_frame(&Frame::FileAck(FileAckPayload {
@@ -2428,6 +2697,10 @@ async fn handle_session_loop(
         }
     }
 
+    drop(frame_rx);
+    reader_task.abort();
+    let _ = reader_task.await;
+    pending_offer_ids.clear();
     if let Some(offer) = active_receive.take() {
         abort_active_receive(
             &shared,
@@ -2442,6 +2715,7 @@ async fn handle_session_loop(
 }
 
 async fn run_inbound_connection(
+    conn_id: u64,
     shared: Arc<NodeShared>,
     acceptor: TlsAcceptor,
     stream: TcpStream,
@@ -2512,6 +2786,7 @@ async fn run_inbound_connection(
     let (reader, writer) = tokio::io::split(tls);
     let (sess_sd_tx, sess_sd_rx) = watch::channel(*shutdown_rx.borrow());
     let session = Arc::new(PeerSession {
+        conn_id: Some(conn_id),
         peer_info,
         writer: Arc::new(AsyncMutex::new(writer)),
         shutdown_tx: sess_sd_tx.clone(),
@@ -2596,6 +2871,36 @@ impl LanV2Node {
         config: LanV2Config,
         callbacks: LanV2Callbacks,
     ) -> Result<Self, String> {
+        Self::start_inner(identity, trust_store, config, callbacks, PING_INTERVAL, None).await
+    }
+
+    #[cfg(test)]
+    async fn start_for_test(
+        identity: DeviceIdentity,
+        trust_store: Arc<Mutex<TrustStore>>,
+        config: LanV2Config,
+        callbacks: LanV2Callbacks,
+        ping_interval: Duration,
+        chunk_delay: Option<Duration>,
+    ) -> Result<Self, String> {
+        Self::start_inner(identity, trust_store, config, callbacks, ping_interval, chunk_delay).await
+    }
+
+    #[cfg(test)]
+    fn sender_resume_cache_hits(&self) -> usize {
+        self.shared
+            .sender_resume_cache_hits
+            .load(Ordering::SeqCst)
+    }
+
+    async fn start_inner(
+        identity: DeviceIdentity,
+        trust_store: Arc<Mutex<TrustStore>>,
+        config: LanV2Config,
+        callbacks: LanV2Callbacks,
+        ping_interval: Duration,
+        chunk_delay: Option<Duration>,
+    ) -> Result<Self, String> {
         if config.block_size == 0 || config.block_size > MAX_ALLOWED_BLOCK_SIZE {
             return Err(format!("无效校验块大小配置：{}", config.block_size));
         }
@@ -2633,9 +2938,19 @@ impl LanV2Node {
             resume_ledger,
             config,
             callbacks,
-            pairing_pin: Mutex::new(initial_pin),
+            ping_interval,
+            chunk_delay,
+            pin_state: Mutex::new(PinState {
+                pin: initial_pin,
+                failed_attempts: 0,
+                locked_until: None,
+            }),
             sessions: Mutex::new(HashMap::new()),
             active_transfers: Mutex::new(HashMap::new()),
+            next_conn_id: std::sync::atomic::AtomicU64::new(1),
+            inbound_tasks: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            sender_resume_cache_hits: std::sync::atomic::AtomicUsize::new(0),
         });
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -2651,12 +2966,18 @@ impl LanV2Node {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _peer_addr)) => {
+                                let conn_id = shared_accept
+                                    .next_conn_id
+                                    .fetch_add(1, Ordering::Relaxed);
                                 let s = Arc::clone(&shared_accept);
                                 let a = acceptor.clone();
                                 let sd = shutdown_rx.clone();
-                                tokio::spawn(async move {
-                                    run_inbound_connection(s, a, stream, sd).await;
+                                let handle = tokio::spawn(async move {
+                                    run_inbound_connection(conn_id, s, a, stream, sd).await;
                                 });
+                                let mut tasks = shared_accept.inbound_tasks.lock().unwrap();
+                                tasks.retain(|_, h| !h.is_finished());
+                                tasks.insert(conn_id, handle);
                             }
                             Err(_) => {
                                 if *shutdown_rx.borrow() {
@@ -2693,28 +3014,36 @@ impl LanV2Node {
                 return Err("配对码必须为 6 位数字".to_string());
             }
         }
-        *self.shared.pairing_pin.lock().unwrap() = pin;
+        let mut state = self.shared.pin_state.lock().unwrap();
+        state.pin = pin;
+        state.failed_attempts = 0;
+        state.locked_until = None;
         Ok(())
     }
 
     pub fn rotate_pairing_pin(&self) -> String {
         let pin = generate_pin_6();
-        *self.shared.pairing_pin.lock().unwrap() = Some(pin.clone());
+        let mut state = self.shared.pin_state.lock().unwrap();
+        state.pin = Some(pin.clone());
+        state.failed_attempts = 0;
+        state.locked_until = None;
         pin
     }
 
     pub fn build_qr(&self, ips: &[Ipv4Addr]) -> Result<String, String> {
-        let pin = self
-            .shared
-            .pairing_pin
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| {
-                let fresh = generate_pin_6();
-                *self.shared.pairing_pin.lock().unwrap() = Some(fresh.clone());
-                fresh
-            });
+        let pin = {
+            let mut state = self.shared.pin_state.lock().unwrap();
+            match state.pin.clone() {
+                Some(existing) => existing,
+                None => {
+                    let fresh = generate_pin_6();
+                    state.pin = Some(fresh.clone());
+                    state.failed_attempts = 0;
+                    state.locked_until = None;
+                    fresh
+                }
+            }
+        };
         Ok(build_qr_payload(
             ips,
             self.local_port,
@@ -2814,6 +3143,7 @@ impl LanV2Node {
         let (reader, writer) = tokio::io::split(tls);
         let (sess_sd_tx, sess_sd_rx) = watch::channel(*self.shutdown_tx.borrow());
         let session = Arc::new(PeerSession {
+            conn_id: None,
             peer_info: peer_info.clone(),
             writer: Arc::new(AsyncMutex::new(writer)),
             shutdown_tx: sess_sd_tx,
@@ -2846,7 +3176,16 @@ impl LanV2Node {
             return Err("配对码必须为 6 位数字".to_string());
         }
         let mut peer_info = self.connect(ips, port, expected_fp16).await?;
-        let session = self.get_session(&peer_info.device_id)?;
+        let was_trusted = peer_info.trusted;
+        let session = match self.get_session(&peer_info.device_id) {
+            Ok(s) => s,
+            Err(err) => {
+                if !was_trusted {
+                    self.disconnect_peer(&peer_info.device_id).await;
+                }
+                return Err(err);
+            }
+        };
         let (tx, rx) = oneshot::channel();
         *session.pair_ack_tx.lock().unwrap() = Some(tx);
 
@@ -2858,14 +3197,32 @@ impl LanV2Node {
             .await
         {
             session.pair_ack_tx.lock().unwrap().take();
+            if !was_trusted {
+                self.disconnect_peer(&peer_info.device_id).await;
+            }
             return Err(err);
         }
 
-        let ack = tokio::time::timeout(HANDSHAKE_TIMEOUT, rx)
-            .await
-            .map_err(|_| "等待配对确认超时".to_string())?
-            .map_err(|_| "配对通道已关闭".to_string())?;
+        let ack = match tokio::time::timeout(HANDSHAKE_TIMEOUT, rx).await {
+            Ok(Ok(a)) => a,
+            Ok(Err(_)) => {
+                if !was_trusted {
+                    self.disconnect_peer(&peer_info.device_id).await;
+                }
+                return Err("配对通道已关闭".to_string());
+            }
+            Err(_) => {
+                session.pair_ack_tx.lock().unwrap().take();
+                if !was_trusted {
+                    self.disconnect_peer(&peer_info.device_id).await;
+                }
+                return Err("等待配对确认超时".to_string());
+            }
+        };
         if !ack.paired {
+            if !was_trusted {
+                self.disconnect_peer(&peer_info.device_id).await;
+            }
             return Err(ack.error.unwrap_or_else(|| "配对失败".to_string()));
         }
 
@@ -2877,8 +3234,15 @@ impl LanV2Node {
             hello_nonce_hex: String::new(),
             caps: peer_info.caps.clone(),
         };
-        self.shared
-            .record_trusted_peer(&hello, &peer_info.cert_sha256)?;
+        if let Err(err) = self
+            .shared
+            .record_trusted_peer(&hello, &peer_info.cert_sha256)
+        {
+            if !was_trusted {
+                self.disconnect_peer(&peer_info.device_id).await;
+            }
+            return Err(err);
+        }
         peer_info.trusted = true;
         Ok(peer_info)
     }
@@ -2942,7 +3306,11 @@ impl LanV2Node {
         transfer_id: String,
     ) -> Result<String, String> {
         let session = self.get_session(device_id)?;
-        let (root_name, items) = collect_transfer_entries(paths)?;
+        let paths_owned = paths.to_vec();
+        let (root_name, items) =
+            tokio::task::spawn_blocking(move || collect_transfer_entries(&paths_owned))
+                .await
+                .map_err(|_| "扫描待发送文件线程异常退出".to_string())??;
         let total_bytes: u64 = items
             .iter()
             .filter(|i| !i.entry.is_dir)
@@ -2972,6 +3340,7 @@ impl LanV2Node {
                 &items,
                 total_bytes,
                 block_size,
+                &transfer.cancel_flag,
                 &mut cancel_rx,
             )
             .await;
@@ -2982,11 +3351,15 @@ impl LanV2Node {
             .unwrap()
             .remove(&transfer_id);
         if result.is_ok() {
+            let shared_rm = Arc::clone(&self.shared);
             let send_key = format!("{SEND_LEDGER_PREFIX}{transfer_id}");
-            let mut ledger = self.shared.resume_ledger.lock().unwrap();
-            for fid in file_ids {
-                let _ = ledger.remove_entry(&send_key, fid);
-            }
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut ledger = shared_rm.resume_ledger.lock().unwrap();
+                for fid in file_ids {
+                    let _ = ledger.remove_entry(&send_key, fid);
+                }
+            })
+            .await;
         }
         result
     }
@@ -3000,6 +3373,7 @@ impl LanV2Node {
         items: &[SendFileItem],
         total_bytes: u64,
         block_size: u64,
+        cancel_flag: &Arc<AtomicBool>,
         cancel_rx: &mut watch::Receiver<Option<CancelReason>>,
     ) -> Result<String, String> {
         let (resp_tx, resp_rx) = oneshot::channel();
@@ -3063,8 +3437,16 @@ impl LanV2Node {
             saved_path: None,
         });
 
+        enum SenderChunk {
+            Data { offset: u64, data: Vec<u8> },
+            BlockHash { block_index: u32, sha256: [u8; 32] },
+            Done {
+                merkle_root_sha256: String,
+                whole_sha256: Option<String>,
+            },
+        }
+
         let send_key = format!("{SEND_LEDGER_PREFIX}{transfer_id}");
-        let mut read_buf = vec![0u8; MAX_DATA_CHUNK_BYTES];
 
         for item in items.iter().filter(|i| !i.entry.is_dir) {
             if let Some(reason) = *cancel_rx.borrow() {
@@ -3082,47 +3464,186 @@ impl LanV2Node {
                 return Err("对端返回的续传偏移未对齐到校验块边界".to_string());
             }
 
-            let resume_blocks = (resume_offset / block_size) as usize;
-            let mut block_hashes: Vec<[u8; 32]> = if resume_blocks == 0 {
-                Vec::new()
-            } else {
-                // Zero-reread: reuse sender's checkpointed block hashes if present.
-                let cached = {
-                    let ledger = self.shared.resume_ledger.lock().unwrap();
-                    ledger
-                        .get_entry(&send_key, file_id)
-                        .filter(|e| {
-                            e.expected_size == file_size
-                                && e.rel_path == item.entry.rel_path
-                                && e.block_hashes.len() >= resume_blocks
-                        })
-                        .map(|e| e.block_hashes[..resume_blocks].to_vec())
-                };
-                match cached {
-                    Some(hashes) => hashes,
-                    None => hash_file_prefix_blocks(&item.abs_path, block_size, resume_blocks)?,
-                }
-            };
-
             let (ack_tx, ack_rx) = oneshot::channel();
             session.file_ack_tx.lock().unwrap().insert(file_id, ack_tx);
 
-            let mut whole_hasher = (resume_offset == 0).then(Sha256::new);
-            let mut block_hasher = Sha256::new();
-            let mut block_bytes = 0u64;
-            let mut offset = resume_offset;
+            // Offload prefix hashing, file reads, and sender checkpoint writes to a blocking
+            // thread feeding a bounded 4-slot channel (max 1 MiB in-flight).
+            let (chunk_tx, mut chunk_rx) =
+                mpsc::channel::<Result<SenderChunk, String>>(DATA_CHANNEL_CAPACITY);
+            let shared_prod = Arc::clone(&self.shared);
+            let abs_path = item.abs_path.clone();
+            let rel_path = item.entry.rel_path.clone();
+            let send_key_prod = send_key.clone();
+            let cancel_flag_prod = Arc::clone(cancel_flag);
+            let producer = tokio::task::spawn_blocking(move || {
+                let resume_blocks = (resume_offset / block_size) as usize;
+                let mut block_hashes: Vec<[u8; 32]> = if resume_blocks == 0 {
+                    Vec::new()
+                } else {
+                    let cached = {
+                        let ledger = shared_prod.resume_ledger.lock().unwrap();
+                        ledger
+                            .get_entry(&send_key_prod, file_id)
+                            .filter(|e| {
+                                e.expected_size == file_size
+                                    && e.rel_path == rel_path
+                                    && e.block_hashes.len() >= resume_blocks
+                            })
+                            .map(|e| e.block_hashes[..resume_blocks].to_vec())
+                    };
+                    match cached {
+                        Some(hashes) => {
+                            #[cfg(test)]
+                            shared_prod
+                                .sender_resume_cache_hits
+                                .fetch_add(1, Ordering::SeqCst);
+                            hashes
+                        }
+                        None => match hash_file_prefix_blocks(&abs_path, block_size, resume_blocks)
+                        {
+                            Ok(hashes) => hashes,
+                            Err(err) => {
+                                let _ = chunk_tx.blocking_send(Err(err));
+                                return;
+                            }
+                        },
+                    }
+                };
 
-            if resume_offset < file_size {
-                let mut f = File::open(to_windows_extended_path(&item.abs_path)).map_err(|err| {
-                    format!("打开待发送文件失败 ({}): {err}", item.abs_path.display())
-                })?;
-                if resume_offset > 0 {
-                    f.seek(SeekFrom::Start(resume_offset))
-                        .map_err(|err| format!("定位续传偏移失败：{err}"))?;
+                let mut whole_hasher = (resume_offset == 0).then(Sha256::new);
+                let mut block_hasher = Sha256::new();
+                let mut block_bytes = 0u64;
+                let mut offset = resume_offset;
+
+                if resume_offset < file_size {
+                    let mut f = match File::open(to_windows_extended_path(&abs_path)) {
+                        Ok(f) => f,
+                        Err(err) => {
+                            let _ = chunk_tx.blocking_send(Err(format!(
+                                "打开待发送文件失败 ({}): {err}",
+                                abs_path.display()
+                            )));
+                            return;
+                        }
+                    };
+                    if resume_offset > 0 {
+                        if let Err(err) = f.seek(SeekFrom::Start(resume_offset)) {
+                            let _ = chunk_tx
+                                .blocking_send(Err(format!("定位续传偏移失败：{err}")));
+                            return;
+                        }
+                    }
+
+                    let mut read_buf = vec![0u8; MAX_DATA_CHUNK_BYTES];
+                    while offset < file_size {
+                        if cancel_flag_prod.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let block_rem = block_size - block_bytes;
+                        let file_rem = file_size - offset;
+                        let take =
+                            (read_buf.len() as u64).min(block_rem).min(file_rem) as usize;
+                        let n = match f.read(&mut read_buf[..take]) {
+                            Ok(n) => n,
+                            Err(err) => {
+                                let _ = chunk_tx
+                                    .blocking_send(Err(format!("读取待发送文件失败：{err}")));
+                                return;
+                            }
+                        };
+                        if n == 0 {
+                            let _ = chunk_tx
+                                .blocking_send(Err("源文件读取提前结束".to_string()));
+                            return;
+                        }
+
+                        let chunk = &read_buf[..n];
+                        block_hasher.update(chunk);
+                        block_bytes += n as u64;
+                        if let Some(ref mut wh) = whole_hasher {
+                            wh.update(chunk);
+                        }
+
+                        if chunk_tx
+                            .blocking_send(Ok(SenderChunk::Data {
+                                offset,
+                                data: chunk.to_vec(),
+                            }))
+                            .is_err()
+                        {
+                            return;
+                        }
+                        offset += n as u64;
+
+                        if block_bytes == block_size {
+                            let block_index = block_hashes.len() as u32;
+                            let digest: [u8; 32] =
+                                std::mem::take(&mut block_hasher).finalize().into();
+                            block_bytes = 0;
+                            block_hashes.push(digest);
+
+                            let _ = shared_prod.resume_ledger.lock().unwrap().record_checkpoint(
+                                ResumeEntry {
+                                    transfer_id: send_key_prod.clone(),
+                                    file_id,
+                                    rel_path: rel_path.clone(),
+                                    part_path: abs_path.clone(),
+                                    expected_size: file_size,
+                                    verified_bytes: (block_index as u64 + 1) * block_size,
+                                    block_hashes: block_hashes.clone(),
+                                    updated_at_ms: now_ms(),
+                                },
+                            );
+
+                            if chunk_tx
+                                .blocking_send(Ok(SenderChunk::BlockHash {
+                                    block_index,
+                                    sha256: digest,
+                                }))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
                 }
 
-                while offset < file_size {
-                    if let Some(reason) = *cancel_rx.borrow() {
+                if block_bytes > 0 || block_hashes.is_empty() {
+                    let tail_hash: [u8; 32] = std::mem::take(&mut block_hasher).finalize().into();
+                    block_hashes.push(tail_hash);
+                }
+                let merkle_root_sha256 = compute_merkle_root(&block_hashes);
+                let whole_sha256 = whole_hasher.map(|wh| hex::encode(wh.finalize()));
+                let _ = chunk_tx.blocking_send(Ok(SenderChunk::Done {
+                    merkle_root_sha256,
+                    whole_sha256,
+                }));
+            });
+
+            let end_payload = loop {
+                // Check cancellation strictly BETWEEN complete <= 256 KiB frames so no frame
+                // is ever truncated mid-write on the persistent TLS stream.
+                if let Some(reason) = *cancel_rx.borrow() {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    drop(chunk_rx);
+                    let _ = producer.await;
+                    session.file_ack_tx.lock().unwrap().remove(&file_id);
+                    self.emit_terminal_send(
+                        transfer_id,
+                        root_name,
+                        bytes_done,
+                        total_bytes,
+                        reason,
+                    );
+                    return Err(cancel_message(reason));
+                }
+
+                let next = tokio::select! {
+                    reason = wait_for_cancel(cancel_rx) => {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                        drop(chunk_rx);
+                        let _ = producer.await;
                         session.file_ack_tx.lock().unwrap().remove(&file_id);
                         self.emit_terminal_send(
                             transfer_id,
@@ -3133,114 +3654,97 @@ impl LanV2Node {
                         );
                         return Err(cancel_message(reason));
                     }
+                    item = chunk_rx.recv() => item,
+                };
 
-                    let block_rem = block_size - block_bytes;
-                    let file_rem = file_size - offset;
-                    let take = (read_buf.len() as u64).min(block_rem).min(file_rem) as usize;
-                    let n = f
-                        .read(&mut read_buf[..take])
-                        .map_err(|err| format!("读取待发送文件失败：{err}"))?;
-                    if n == 0 {
-                        session.file_ack_tx.lock().unwrap().remove(&file_id);
-                        return Err("源文件读取提前结束".to_string());
-                    }
-
-                    let chunk = &read_buf[..n];
-                    block_hasher.update(chunk);
-                    block_bytes += n as u64;
-                    if let Some(ref mut wh) = whole_hasher {
-                        wh.update(chunk);
-                    }
-
-                    let frame = Frame::FileData {
-                        file_id,
-                        offset,
-                        data: chunk.to_vec(),
-                    };
-                    let send_res = tokio::select! {
-                        reason = wait_for_cancel(cancel_rx) => {
+                match next {
+                    Some(Ok(SenderChunk::Data { offset, data })) => {
+                        let chunk_len = data.len() as u64;
+                        let frame = Frame::FileData {
+                            file_id,
+                            offset,
+                            data,
+                        };
+                        if let Err(err) = session.send_frame(&frame).await {
+                            cancel_flag.store(true, Ordering::SeqCst);
+                            drop(chunk_rx);
+                            let _ = producer.await;
                             session.file_ack_tx.lock().unwrap().remove(&file_id);
-                            self.emit_terminal_send(
-                                transfer_id,
-                                root_name,
+                            return Err(err);
+                        }
+                        bytes_done = bytes_done.saturating_add(chunk_len);
+
+                        if let Some(delay) = self.shared.chunk_delay {
+                            tokio::time::sleep(delay).await;
+                        }
+
+                        if last_emit.elapsed() >= PROGRESS_INTERVAL {
+                            let (speed_bps, eta_secs) =
+                                compute_speed_and_eta(bytes_done, total_bytes, started_at);
+                            last_emit = Instant::now();
+                            self.shared.emit_progress(TransferProgress {
+                                transfer_id: transfer_id.to_string(),
+                                file_name: root_name.to_string(),
+                                direction: "send".to_string(),
                                 bytes_done,
                                 total_bytes,
-                                reason,
-                            );
-                            return Err(cancel_message(reason));
+                                speed_bps,
+                                eta_secs,
+                                status: "transferring".to_string(),
+                                error: None,
+                                saved_path: None,
+                            });
                         }
-                        res = session.send_frame(&frame) => res,
-                    };
-                    if let Err(err) = send_res {
-                        session.file_ack_tx.lock().unwrap().remove(&file_id);
-                        return Err(err);
                     }
-
-                    offset += n as u64;
-                    bytes_done = bytes_done.saturating_add(n as u64);
-
-                    if block_bytes == block_size {
-                        let block_index = block_hashes.len() as u32;
-                        let digest: [u8; 32] = std::mem::take(&mut block_hasher).finalize().into();
-                        block_bytes = 0;
-                        block_hashes.push(digest);
-
-                        let _ = self.shared.resume_ledger.lock().unwrap().record_checkpoint(
-                            ResumeEntry {
-                                transfer_id: send_key.clone(),
-                                file_id,
-                                rel_path: item.entry.rel_path.clone(),
-                                part_path: item.abs_path.clone(),
-                                expected_size: file_size,
-                                verified_bytes: (block_index as u64 + 1) * block_size,
-                                block_hashes: block_hashes.clone(),
-                                updated_at_ms: now_ms(),
-                            },
-                        );
-
-                        session
+                    Some(Ok(SenderChunk::BlockHash {
+                        block_index,
+                        sha256,
+                    })) => {
+                        if let Err(err) = session
                             .send_frame(&Frame::BlockHash {
                                 file_id,
                                 block_index,
-                                sha256: digest,
+                                sha256,
                             })
-                            .await?;
+                            .await
+                        {
+                            cancel_flag.store(true, Ordering::SeqCst);
+                            drop(chunk_rx);
+                            let _ = producer.await;
+                            session.file_ack_tx.lock().unwrap().remove(&file_id);
+                            return Err(err);
+                        }
                     }
-
-                    if last_emit.elapsed() >= PROGRESS_INTERVAL {
-                        let (speed_bps, eta_secs) =
-                            compute_speed_and_eta(bytes_done, total_bytes, started_at);
-                        last_emit = Instant::now();
-                        self.shared.emit_progress(TransferProgress {
-                            transfer_id: transfer_id.to_string(),
-                            file_name: root_name.to_string(),
-                            direction: "send".to_string(),
-                            bytes_done,
-                            total_bytes,
-                            speed_bps,
-                            eta_secs,
-                            status: "transferring".to_string(),
-                            error: None,
-                            saved_path: None,
-                        });
+                    Some(Ok(SenderChunk::Done {
+                        merkle_root_sha256,
+                        whole_sha256,
+                    })) => {
+                        break FileEndPayload {
+                            file_id,
+                            merkle_root_sha256,
+                            whole_sha256,
+                        };
+                    }
+                    Some(Err(err)) => {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                        drop(chunk_rx);
+                        let _ = producer.await;
+                        session.file_ack_tx.lock().unwrap().remove(&file_id);
+                        return Err(err);
+                    }
+                    None => {
+                        let _ = producer.await;
+                        session.file_ack_tx.lock().unwrap().remove(&file_id);
+                        return Err("读取源文件线程意外退出".to_string());
                     }
                 }
-            }
+            };
 
-            if block_bytes > 0 || block_hashes.is_empty() {
-                let tail_hash: [u8; 32] = std::mem::take(&mut block_hasher).finalize().into();
-                block_hashes.push(tail_hash);
+            let _ = producer.await;
+            if let Err(err) = session.send_frame(&Frame::FileEnd(end_payload)).await {
+                session.file_ack_tx.lock().unwrap().remove(&file_id);
+                return Err(err);
             }
-            let merkle_root_sha256 = compute_merkle_root(&block_hashes);
-            let whole_sha256 = whole_hasher.map(|wh| hex::encode(wh.finalize()));
-
-            session
-                .send_frame(&Frame::FileEnd(FileEndPayload {
-                    file_id,
-                    merkle_root_sha256,
-                    whole_sha256,
-                }))
-                .await?;
 
             let ack = tokio::select! {
                 reason = wait_for_cancel(cancel_rx) => {
@@ -3401,10 +3905,14 @@ impl LanV2Node {
             // blocking writer drops the Windows file handle (avoiding sharing violations).
             let file_ids: Vec<u32> = active.file_ids.lock().unwrap().clone();
             let send_key = format!("{SEND_LEDGER_PREFIX}{transfer_id}");
-            let mut ledger = self.shared.resume_ledger.lock().unwrap();
-            for fid in file_ids {
-                let _ = ledger.remove_entry(&send_key, fid);
-            }
+            let shared_rm = Arc::clone(&self.shared);
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut ledger = shared_rm.resume_ledger.lock().unwrap();
+                for fid in file_ids {
+                    let _ = ledger.remove_entry(&send_key, fid);
+                }
+            })
+            .await;
         }
         Ok(())
     }
@@ -3414,9 +3922,12 @@ impl LanV2Node {
         if let Some(s) = session {
             s.fail_all_waiters("已主动断开连接");
             s.request_shutdown();
-            let task = s.task.lock().unwrap().take();
+            let task = s.task.lock().unwrap().take().or_else(|| {
+                s.conn_id
+                    .and_then(|id| self.shared.inbound_tasks.lock().unwrap().remove(&id))
+            });
             if let Some(h) = task {
-                let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
+                let _ = tokio::time::timeout(Duration::from_millis(2000), h).await;
             }
             self.shared
                 .emit_peer_state(&s.peer_info.device_id, &s.peer_info.name, false, None);
@@ -3437,20 +3948,43 @@ impl LanV2Node {
             t.trigger(CancelReason::Paused);
         }
 
-        let sessions: Vec<Arc<PeerSession>> =
-            self.shared.sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
+        let accept = self.accept_task.lock().unwrap().take();
+        if let Some(h) = accept {
+            let _ = tokio::time::timeout(Duration::from_millis(1000), h).await;
+        }
+
+        let sessions: Vec<Arc<PeerSession>> = self
+            .shared
+            .sessions
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, s)| s)
+            .collect();
         for s in sessions {
             s.fail_all_waiters("节点已关闭");
             s.request_shutdown();
-            let task = s.task.lock().unwrap().take();
+            let task = s.task.lock().unwrap().take().or_else(|| {
+                s.conn_id
+                    .and_then(|id| self.shared.inbound_tasks.lock().unwrap().remove(&id))
+            });
             if let Some(h) = task {
-                let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
+                let _ = tokio::time::timeout(Duration::from_millis(2000), h).await;
             }
         }
 
-        let accept = self.accept_task.lock().unwrap().take();
-        if let Some(h) = accept {
-            let _ = tokio::time::timeout(Duration::from_millis(500), h).await;
+        // Wait for any remaining inbound handshake/session tasks so SleepGuard and
+        // SsdPartWriter handles are fully dropped before shutdown() returns.
+        let remaining: Vec<JoinHandle<()>> = self
+            .shared
+            .inbound_tasks
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, h)| h)
+            .collect();
+        for h in remaining {
+            let _ = tokio::time::timeout(Duration::from_millis(2000), h).await;
         }
     }
 
@@ -3921,7 +4455,7 @@ mod tests {
         let root_b = TempDirGuard::new("resume-b");
 
         let src_file = root_src.path().join("big.bin");
-        let data = make_pattern_bytes((3 * block_size + 123_456) as usize, 0x77);
+        let data = make_pattern_bytes((4 * block_size + 123_456) as usize, 0x77);
         fs::write(&src_file, &data).expect("write source file");
         let expected_sha = sha256_file_hex(&src_file);
 
@@ -3934,39 +4468,18 @@ mod tests {
         let trust_a = Arc::new(Mutex::new(TrustStore::load_or_default(&data_a).0));
         let trust_b = Arc::new(Mutex::new(TrustStore::load_or_default(&data_b).0));
 
-        // Seed receiver's .liuxia.part and ResumeLedger with verified block 0 (1 MiB)
-        // plus an unverified partial tail to simulate an abrupt mid-transfer interruption.
-        let tx_id = "tx-resume-001".to_string();
-        let part_path = save_b.join("big.bin.liuxia.part");
-        let mut partial_file = vec![0u8; data.len()];
-        partial_file[..block_size as usize].copy_from_slice(&data[..block_size as usize]);
-        // Corrupt the unverified tail beyond 1 MiB to prove receiver discards and re-writes it.
-        partial_file[block_size as usize..block_size as usize + 4096].fill(0xEE);
-        fs::write(&part_path, &partial_file).expect("write partial .part");
-
-        let block0_hash: [u8; 32] = Sha256::digest(&data[..block_size as usize]).into();
-        {
-            let mut ledger = ResumeLedger::load_or_default(&data_b);
-            ledger
-                .record_checkpoint(crate::storage::resume_ledger::ResumeEntry {
-                    transfer_id: tx_id.clone(),
-                    file_id: 1,
-                    rel_path: "big.bin".to_string(),
-                    part_path: part_path.clone(),
-                    expected_size: data.len() as u64,
-                    verified_bytes: block_size,
-                    block_hashes: vec![block0_hash],
-                    updated_at_ms: 1_767_000_000_000,
-                })
-                .expect("seed receiver ledger");
-        }
-
+        let tx_id = "tx-resume-live".to_string();
         let resume_first_bytes = Arc::new(Mutex::new(None::<u64>));
         let resume_first_cb = Arc::clone(&resume_first_bytes);
+        let track_resume = Arc::new(AtomicBool::new(false));
+        let track_resume_cb = Arc::clone(&track_resume);
         let tx_id_for_cb = tx_id.clone();
         let cb_a = LanV2Callbacks {
             on_progress: Some(Arc::new(move |p| {
-                if p.transfer_id == tx_id_for_cb && p.direction == "send" {
+                if track_resume_cb.load(Ordering::SeqCst)
+                    && p.transfer_id == tx_id_for_cb
+                    && p.direction == "send"
+                {
                     let mut slot = resume_first_cb.lock().unwrap();
                     if slot.is_none() {
                         *slot = Some(p.bytes_done);
@@ -3975,14 +4488,26 @@ mod tests {
             })),
             ..Default::default()
         };
-        let node_a = LanV2Node::start(id_a.clone(), trust_a, cfg_a, cb_a)
-            .await
-            .expect("start sender");
-        let node_b = LanV2Node::start(
+
+        // Throttle sender chunks slightly so live pause deterministically triggers right
+        // after block 0 commits to the receiver's real ResumeLedger.
+        let node_a = LanV2Node::start_for_test(
+            id_a.clone(),
+            trust_a,
+            cfg_a,
+            cb_a,
+            PING_INTERVAL,
+            Some(Duration::from_millis(8)),
+        )
+        .await
+        .expect("start sender");
+        let node_b = LanV2Node::start_for_test(
             id_b.clone(),
             trust_b,
             cfg_b,
             auto_accept_callbacks(),
+            PING_INTERVAL,
+            None,
         )
         .await
         .expect("start receiver");
@@ -3997,45 +4522,478 @@ mod tests {
             .await
             .expect("pair");
 
-        // Also test pausing a live transfer cleanly retains checkpoint and stops fast.
-        let cancel_file = root_src.path().join("pause_me.bin");
-        fs::write(&cancel_file, make_pattern_bytes((4 * block_size) as usize, 0x31))
-            .expect("write pause file");
-        let cancel_paths = [cancel_file];
-        let pause_tx_id = "tx-pause-check".to_string();
-        let pause_start = std::time::Instant::now();
+        // Phase 1: Start a REAL live transfer and pause as soon as receiver commits >= 1 block.
+        let src_paths = [src_file.clone()];
         let node_a_ref = &node_a;
-        let send_fut = node_a_ref.send_paths_with_id(&id_b.device_id, &cancel_paths, pause_tx_id.clone());
+        let data_b_poll = data_b.clone();
+        let tx_poll = tx_id.clone();
+        let mut pause_elapsed = Duration::ZERO;
+        let send_fut =
+            node_a_ref.send_paths_with_id(&id_b.device_id, &src_paths, tx_id.clone());
         let pause_fut = async {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-            let _ = node_a_ref.pause_transfer(&pause_tx_id).await;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let committed = ResumeLedger::load_or_default(&data_b_poll)
+                    .get_entry(&tx_poll, 1)
+                    .map(|e| e.verified_bytes)
+                    .unwrap_or(0);
+                if committed >= block_size {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for block 0 checkpoint commit"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let t0 = Instant::now();
+            node_a_ref
+                .pause_transfer(&tx_poll)
+                .await
+                .expect("pause active transfer");
+            pause_elapsed = t0.elapsed();
         };
-        let (send_pause_res, _) = tokio::join!(send_fut, pause_fut);
-        assert!(send_pause_res.is_err() || pause_start.elapsed() < Duration::from_secs(5));
+        let (pause_send_res, _) = tokio::join!(send_fut, pause_fut);
+        let pause_err = pause_send_res.expect_err("paused live transfer must return Err");
+        assert!(
+            pause_err.contains("暂停"),
+            "expected pause error message, got: {pause_err}"
+        );
+        assert!(
+            pause_elapsed < Duration::from_millis(500),
+            "pause took too long: {pause_elapsed:?}"
+        );
 
-        // Now resume tx-resume-001 from block 0 (1 MiB offset) and verify final SHA-256 & clean ledger.
+        let part_path = save_b.join("big.bin.liuxia.part");
+        assert!(part_path.exists(), "paused .liuxia.part must be kept");
+        let saved_verified = ResumeLedger::load_or_default(&data_b)
+            .get_entry(&tx_id, 1)
+            .expect("receiver must keep checkpoint after pause")
+            .verified_bytes;
+        assert!(saved_verified >= block_size);
+        assert_eq!(saved_verified % block_size, 0);
+        assert!(saved_verified < data.len() as u64);
+
+        // Phase 2: Disconnect, reconnect, and resume from the real receiver checkpoint.
+        node_a.disconnect_peer(&id_b.device_id).await;
+        node_a
+            .connect(&[Ipv4Addr::LOCALHOST], node_b.local_port(), None)
+            .await
+            .expect("reconnect for resume");
+
+        track_resume.store(true, Ordering::SeqCst);
         let resumed_id = node_a
-            .send_paths_with_id(&id_b.device_id, &[src_file], tx_id.clone())
+            .send_paths_with_id(&id_b.device_id, &src_paths, tx_id.clone())
             .await
             .expect("resume transfer");
         assert_eq!(resumed_id, tx_id);
         assert_eq!(
             *resume_first_bytes.lock().unwrap(),
-            Some(block_size),
-            "sender must resume from exact 1 MiB verified block boundary"
+            Some(saved_verified),
+            "sender must resume from exact verified block boundary"
+        );
+        assert!(
+            node_a.sender_resume_cache_hits() >= 1,
+            "sender must reuse persisted block hashes with zero disk reread"
         );
 
         let recv_file = save_b.join("big.bin");
         assert!(recv_file.exists(), "missing resumed file");
         assert_eq!(sha256_file_hex(&recv_file), expected_sha);
         assert!(!part_path.exists(), "resumed .part file should be committed");
-
-        let ledger_after = ResumeLedger::load_or_default(&data_b);
         assert!(
-            ledger_after.get_entry(&tx_id, 1).is_none(),
-            "resume ledger entry should be removed after commit"
+            ResumeLedger::load_or_default(&data_b)
+                .get_entry(&tx_id, 1)
+                .is_none(),
+            "receiver resume ledger entry should be removed after commit"
+        );
+        assert!(
+            ResumeLedger::load_or_default(&data_a)
+                .get_entry(&format!("send:{tx_id}"), 1)
+                .is_none(),
+            "sender resume ledger entry should be removed after commit"
         );
 
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_cancel_transfer_removes_part_and_blocks_cross_peer_cancel() {
+        let _sleep_barrier = crate::storage::ssd_writer::sleep_guard_test_shared_lock();
+        let block_size = 1024 * 1024u64;
+        let root_src = TempDirGuard::new("cancel-src");
+        let root_a = TempDirGuard::new("cancel-a");
+        let root_b = TempDirGuard::new("cancel-b");
+        let root_c = TempDirGuard::new("cancel-c");
+
+        let src_file = root_src.path().join("cancel_me.bin");
+        fs::write(&src_file, make_pattern_bytes((4 * block_size) as usize, 0x55))
+            .expect("write cancel file");
+
+        let (data_a, _, cfg_a) = make_node_config("取消发送", root_a.path(), block_size);
+        let (data_b, save_b, mut cfg_b) = make_node_config("取消接收", root_b.path(), block_size);
+        let (data_c, _, cfg_c) = make_node_config("第三方", root_c.path(), block_size);
+        cfg_b.pairing_pin = Some("135790".to_string());
+
+        let id_a = load_or_create_identity(&data_a).expect("id a");
+        let id_b = load_or_create_identity(&data_b).expect("id b");
+        let id_c = load_or_create_identity(&data_c).expect("id c");
+        let trust_a = Arc::new(Mutex::new(TrustStore::load_or_default(&data_a).0));
+        let trust_b = Arc::new(Mutex::new(TrustStore::load_or_default(&data_b).0));
+        let trust_c = Arc::new(Mutex::new(TrustStore::load_or_default(&data_c).0));
+
+        let node_a = LanV2Node::start_for_test(
+            id_a.clone(),
+            trust_a,
+            cfg_a,
+            LanV2Callbacks::default(),
+            PING_INTERVAL,
+            Some(Duration::from_millis(12)),
+        )
+        .await
+        .expect("start a");
+        let node_b = LanV2Node::start_for_test(
+            id_b.clone(),
+            trust_b,
+            cfg_b,
+            auto_accept_callbacks(),
+            PING_INTERVAL,
+            None,
+        )
+        .await
+        .expect("start b");
+        let node_c = LanV2Node::start(id_c.clone(), trust_c, cfg_c, LanV2Callbacks::default())
+            .await
+            .expect("start c");
+
+        node_a
+            .connect_and_pair_pin(
+                &[Ipv4Addr::LOCALHOST],
+                node_b.local_port(),
+                Some(&id_b.cert_fp16),
+                "135790",
+            )
+            .await
+            .expect("pair a -> b");
+        node_c
+            .connect(&[Ipv4Addr::LOCALHOST], node_b.local_port(), None)
+            .await
+            .expect("connect c -> b");
+
+        let tx_id = "tx-cancel-strict".to_string();
+        let paths = [src_file];
+        let node_a_ref = &node_a;
+        let node_c_ref = &node_c;
+        let data_b_poll = data_b.clone();
+        let tx_poll = tx_id.clone();
+        let b_id_for_c = id_b.device_id.clone();
+        let send_fut = node_a_ref.send_paths_with_id(&id_b.device_id, &paths, tx_id.clone());
+        let act_fut = async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let committed = ResumeLedger::load_or_default(&data_b_poll)
+                    .get_entry(&tx_poll, 1)
+                    .map(|e| e.verified_bytes)
+                    .unwrap_or(0);
+                if committed >= block_size {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "block 0 checkpoint never arrived");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Peer C tries to forge a TransferCancel for A->B's active transfer; must be ignored.
+            if let Ok(sess_cb) = node_c_ref.get_session(&b_id_for_c) {
+                let _ = sess_cb
+                    .send_frame(&Frame::TransferCancel(TransferErrorPayload {
+                        transfer_id: tx_poll.clone(),
+                        reason_code: REASON_CANCELLED.to_string(),
+                        message: "伪造取消".to_string(),
+                    }))
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(
+                node_b
+                    .shared
+                    .active_transfers
+                    .lock()
+                    .unwrap()
+                    .contains_key(&tx_poll),
+                "peer C must not be allowed to cancel peer A's active transfer"
+            );
+
+            let t0 = Instant::now();
+            node_a_ref
+                .cancel_transfer(&tx_poll)
+                .await
+                .expect("cancel active transfer");
+            assert!(
+                t0.elapsed() < Duration::from_millis(500),
+                "cancel took too long"
+            );
+        };
+        let (send_res, _) = tokio::join!(send_fut, act_fut);
+        let cancel_err = send_res.expect_err("cancelled transfer must return Err");
+        assert!(cancel_err.contains("取消"), "unexpected error: {cancel_err}");
+
+        // Wait briefly for receiver's abort_active_receive to remove ledger entry and .part file.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (has_any_part_file(&save_b)
+            || ResumeLedger::load_or_default(&data_b)
+                .get_entry(&tx_id, 1)
+                .is_some())
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !has_any_part_file(&save_b),
+            "cancelled .liuxia.part must be removed"
+        );
+        assert!(
+            ResumeLedger::load_or_default(&data_b)
+                .get_entry(&tx_id, 1)
+                .is_none(),
+            "cancelled receiver resume ledger entry must be removed"
+        );
+
+        node_c.shutdown().await;
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_ping_during_throttled_transfer_keeps_stream_intact() {
+        let _sleep_barrier = crate::storage::ssd_writer::sleep_guard_test_shared_lock();
+        let root_src = TempDirGuard::new("ping-src");
+        let root_a = TempDirGuard::new("ping-a");
+        let root_b = TempDirGuard::new("ping-b");
+
+        let src_file = root_src.path().join("stream.bin");
+        let payload = make_pattern_bytes(2 * 1024 * 1024 + 55, 0x99);
+        fs::write(&src_file, &payload).expect("write stream file");
+        let expected_sha = sha256_file_hex(&src_file);
+
+        let (data_a, _, cfg_a) = make_node_config("心跳发送", root_a.path(), 1024 * 1024);
+        let (data_b, save_b, mut cfg_b) = make_node_config("心跳接收", root_b.path(), 1024 * 1024);
+        cfg_b.pairing_pin = Some("246810".to_string());
+
+        let id_a = load_or_create_identity(&data_a).expect("id a");
+        let id_b = load_or_create_identity(&data_b).expect("id b");
+        let trust_a = Arc::new(Mutex::new(TrustStore::load_or_default(&data_a).0));
+        let trust_b = Arc::new(Mutex::new(TrustStore::load_or_default(&data_b).0));
+
+        let rtt_events_a = Arc::new(AtomicUsize::new(0));
+        let rtt_a_cb = Arc::clone(&rtt_events_a);
+        let cb_a = LanV2Callbacks {
+            on_peer_state: Some(Arc::new(move |_id, _name, _connected, rtt| {
+                if rtt.is_some() {
+                    rtt_a_cb.fetch_add(1, Ordering::SeqCst);
+                }
+            })),
+            ..Default::default()
+        };
+
+        let rtt_events_b = Arc::new(AtomicUsize::new(0));
+        let rtt_b_cb = Arc::clone(&rtt_events_b);
+        let cb_b = LanV2Callbacks {
+            on_incoming_offer: Some(Arc::new(|_ev, tx| {
+                let _ = tx.send(true);
+            })),
+            on_peer_state: Some(Arc::new(move |_id, _name, _connected, rtt| {
+                if rtt.is_some() {
+                    rtt_b_cb.fetch_add(1, Ordering::SeqCst);
+                }
+            })),
+            ..Default::default()
+        };
+
+        let node_a = LanV2Node::start_for_test(
+            id_a.clone(),
+            trust_a,
+            cfg_a,
+            cb_a,
+            Duration::from_millis(15),
+            Some(Duration::from_millis(10)),
+        )
+        .await
+        .expect("start a");
+        let node_b = LanV2Node::start_for_test(
+            id_b.clone(),
+            trust_b,
+            cfg_b,
+            cb_b,
+            Duration::from_millis(15),
+            None,
+        )
+        .await
+        .expect("start b");
+
+        node_a
+            .connect_and_pair_pin(
+                &[Ipv4Addr::LOCALHOST],
+                node_b.local_port(),
+                Some(&id_b.cert_fp16),
+                "246810",
+            )
+            .await
+            .expect("pair");
+
+        node_a
+            .send_paths(&id_b.device_id, &[src_file])
+            .await
+            .expect("transfer must survive concurrent PING ticks");
+
+        let recv_file = save_b.join("stream.bin");
+        assert!(recv_file.exists());
+        assert_eq!(sha256_file_hex(&recv_file), expected_sha);
+        assert!(
+            rtt_events_a.load(Ordering::SeqCst) >= 1
+                && rtt_events_b.load(Ordering::SeqCst) >= 1,
+            "expected concurrent PING/PONG RTT events on both peers during transfer"
+        );
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_pair_with_sas_pin_lockout_and_nonblocking_offer_ui() {
+        let _sleep_barrier = crate::storage::ssd_writer::sleep_guard_test_shared_lock();
+        let root_src = TempDirGuard::new("sas-src");
+        let root_a = TempDirGuard::new("sas-a");
+        let root_b = TempDirGuard::new("sas-b");
+        let root_c = TempDirGuard::new("sas-c");
+
+        let src_file = root_src.path().join("note.txt");
+        fs::write(&src_file, b"hello sas").expect("write note");
+
+        let (data_a, _, mut cfg_a) = make_node_config("SAS主机A", root_a.path(), DEFAULT_BLOCK_SIZE);
+        let (data_b, save_b, cfg_b) = make_node_config("SAS主机B", root_b.path(), DEFAULT_BLOCK_SIZE);
+        let (data_c, _, cfg_c) = make_node_config("爆破测试C", root_c.path(), DEFAULT_BLOCK_SIZE);
+        cfg_a.pairing_pin = Some("123456".to_string());
+
+        let id_a = load_or_create_identity(&data_a).expect("id a");
+        let id_b = load_or_create_identity(&data_b).expect("id b");
+        let id_c = load_or_create_identity(&data_c).expect("id c");
+        let trust_a = Arc::new(Mutex::new(TrustStore::load_or_default(&data_a).0));
+        let trust_b = Arc::new(Mutex::new(TrustStore::load_or_default(&data_b).0));
+        let trust_c = Arc::new(Mutex::new(TrustStore::load_or_default(&data_c).0));
+
+        let seen_sas_a = Arc::new(Mutex::new(None::<String>));
+        let seen_sas_cb = Arc::clone(&seen_sas_a);
+        let cb_a = LanV2Callbacks {
+            on_sas_confirm: Some(Arc::new(move |_id, _name, sas, tx| {
+                *seen_sas_cb.lock().unwrap() = Some(sas);
+                let _ = tx.send(true);
+            })),
+            ..Default::default()
+        };
+
+        let (offer_started_tx, offer_started_rx) = oneshot::channel::<()>();
+        let offer_started_slot = Arc::new(Mutex::new(Some(offer_started_tx)));
+        let (offer_approve_tx, offer_approve_rx) = oneshot::channel::<bool>();
+        let offer_approve_slot = Arc::new(Mutex::new(Some(offer_approve_rx)));
+        let (clip_tx, clip_rx) = oneshot::channel::<String>();
+        let clip_slot = Arc::new(Mutex::new(Some(clip_tx)));
+        let cb_b = LanV2Callbacks {
+            on_incoming_offer: Some(Arc::new(move |_ev, tx| {
+                if let Some(started) = offer_started_slot.lock().unwrap().take() {
+                    let _ = started.send(());
+                }
+                if let Some(approve_rx) = offer_approve_slot.lock().unwrap().take() {
+                    tokio::spawn(async move {
+                        let decision = approve_rx.await.unwrap_or(false);
+                        let _ = tx.send(decision);
+                    });
+                } else {
+                    let _ = tx.send(false);
+                }
+            })),
+            on_clipboard: Some(Arc::new(move |_peer, text, _ts| {
+                if let Some(sender) = clip_slot.lock().unwrap().take() {
+                    let _ = sender.send(text);
+                }
+            })),
+            ..Default::default()
+        };
+
+        let node_a = LanV2Node::start(id_a.clone(), Arc::clone(&trust_a), cfg_a, cb_a)
+            .await
+            .expect("start a");
+        let node_b = LanV2Node::start(id_b.clone(), Arc::clone(&trust_b), cfg_b, cb_b)
+            .await
+            .expect("start b");
+        let node_c = LanV2Node::start(id_c.clone(), trust_c, cfg_c, LanV2Callbacks::default())
+            .await
+            .expect("start c");
+
+        // 1. Failed PIN pairing cleans up stale untrusted session & 5 failures trigger lockout + rotation.
+        for attempt in 1..=5 {
+            let res = node_c
+                .connect_and_pair_pin(&[Ipv4Addr::LOCALHOST], node_a.local_port(), None, "000000")
+                .await;
+            assert!(res.is_err(), "wrong PIN attempt {attempt} must fail");
+            assert!(
+                node_c.connected_peer_ids().is_empty(),
+                "stale untrusted session must be removed on failed PIN pairing"
+            );
+        }
+        let locked_res = node_c
+            .connect_and_pair_pin(&[Ipv4Addr::LOCALHOST], node_a.local_port(), None, "123456")
+            .await;
+        let locked_err = locked_res.expect_err("old PIN must be rejected during lockout");
+        assert!(
+            locked_err.contains("锁定") || locked_err.contains("更换"),
+            "unexpected lockout error: {locked_err}"
+        );
+
+        // 2. Pair A <-> B via HKDF 6-digit SAS confirmation.
+        node_b
+            .connect(&[Ipv4Addr::LOCALHOST], node_a.local_port(), None)
+            .await
+            .expect("connect b -> a");
+        let sas_b = node_b
+            .pair_with_sas(&id_a.device_id)
+            .await
+            .expect("pair with sas");
+        assert_eq!(sas_b.len(), 6);
+        assert_eq!(seen_sas_a.lock().unwrap().as_deref(), Some(sas_b.as_str()));
+        assert!(trust_a
+            .lock()
+            .unwrap()
+            .verify_fingerprint(&id_b.device_id, &id_b.cert_sha256));
+        assert!(trust_b
+            .lock()
+            .unwrap()
+            .verify_fingerprint(&id_a.device_id, &id_a.cert_sha256));
+
+        // 3. While node_b's incoming offer callback is waiting on user decision, clipboard stays live.
+        let node_a_ref = &node_a;
+        let send_paths_arr = [src_file];
+        let send_fut = node_a_ref.send_paths(&id_b.device_id, &send_paths_arr);
+        let ui_fut = async {
+            tokio::time::timeout(Duration::from_secs(3), offer_started_rx)
+                .await
+                .expect("offer callback timeout")
+                .expect("offer started dropped");
+            node_a_ref
+                .send_clipboard(&id_b.device_id, "等待确认时剪贴板仍响应")
+                .await
+                .expect("send clipboard while offer pending");
+            let got_clip = tokio::time::timeout(Duration::from_secs(3), clip_rx)
+                .await
+                .expect("session loop blocked by pending offer approval!")
+                .expect("clip channel dropped");
+            assert_eq!(got_clip, "等待确认时剪贴板仍响应");
+            let _ = offer_approve_tx.send(true);
+        };
+        let (send_res, _) = tokio::join!(send_fut, ui_fut);
+        send_res.expect("offer accepted after clipboard check");
+        assert_eq!(fs::read(save_b.join("note.txt")).expect("read note"), b"hello sas");
+
+        node_c.shutdown().await;
         node_a.shutdown().await;
         node_b.shutdown().await;
     }
