@@ -1,6 +1,7 @@
 pub mod config;
 pub mod crypto;
 pub mod net;
+pub mod protocol;
 pub mod storage;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

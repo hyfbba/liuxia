@@ -17,9 +17,18 @@ static SLEEP_GUARD_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 type SleepCallRecord = (thread::ThreadId, Option<String>, bool);
 #[cfg(test)]
-static SLEEP_TEST_LOCK: Mutex<()> = Mutex::new(());
+static SLEEP_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 #[cfg(test)]
 static SLEEP_CALL_LOG: Mutex<Vec<SleepCallRecord>> = Mutex::new(Vec::new());
+
+/// Holds a shared barrier so async transfer tests that exercise `SleepGuard` do not
+/// race against the exclusive global-counter assertions in `test_sleep_guard_*`.
+#[cfg(test)]
+pub(crate) fn sleep_guard_test_shared_lock() -> std::sync::RwLockReadGuard<'static, ()> {
+    SLEEP_TEST_LOCK
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub fn sanitize_rel_path(rel: &str) -> Result<PathBuf, String> {
     if rel.is_empty() {
@@ -1148,7 +1157,7 @@ mod tests {
     #[test]
     fn test_sleep_guard_refcount_balances_cleanly() {
         let _serial = SLEEP_TEST_LOCK
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let start_len = SLEEP_CALL_LOG
             .lock()
@@ -1173,7 +1182,7 @@ mod tests {
     #[test]
     fn test_sleep_guard_cross_thread_acquire_and_drop_is_safe() {
         let _serial = SLEEP_TEST_LOCK
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(SleepGuard::active_count(), 0);
         let start_len = SLEEP_CALL_LOG
