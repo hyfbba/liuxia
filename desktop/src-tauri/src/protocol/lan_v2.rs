@@ -3624,7 +3624,8 @@ impl LanV2Node {
             let end_payload = loop {
                 // Check cancellation strictly BETWEEN complete <= 256 KiB frames so no frame
                 // is ever truncated mid-write on the persistent TLS stream.
-                if let Some(reason) = *cancel_rx.borrow() {
+                let cancelled_now = *cancel_rx.borrow();
+                if let Some(reason) = cancelled_now {
                     cancel_flag.store(true, Ordering::SeqCst);
                     drop(chunk_rx);
                     let _ = producer.await;
@@ -3882,14 +3883,14 @@ impl LanV2Node {
             CancelReason::Cancelled => (REASON_CANCELLED, "传输已取消"),
         };
 
-        if let Some(session) = self
+        let maybe_session = self
             .shared
             .sessions
             .lock()
             .unwrap()
             .get(&active.device_id)
-            .cloned()
-        {
+            .cloned();
+        if let Some(session) = maybe_session {
             let _ = session
                 .send_frame(&Frame::TransferCancel(TransferErrorPayload {
                     transfer_id: transfer_id.to_string(),
