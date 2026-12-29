@@ -3,7 +3,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 pub const PART_SUFFIX: &str = ".liuxia.part";
@@ -12,6 +13,13 @@ const EXTENDED_PATH_THRESHOLD: usize = 240;
 
 static SLEEP_GUARD_STATE: Mutex<usize> = Mutex::new(0);
 static SLEEP_GUARD_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+type SleepCallRecord = (thread::ThreadId, Option<String>, bool);
+#[cfg(test)]
+static SLEEP_TEST_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+static SLEEP_CALL_LOG: Mutex<Vec<SleepCallRecord>> = Mutex::new(Vec::new());
 
 pub fn sanitize_rel_path(rel: &str) -> Result<PathBuf, String> {
     if rel.is_empty() {
@@ -663,6 +671,24 @@ impl SsdPartWriter {
     }
 }
 
+fn sleep_guard_sender() -> Option<&'static mpsc::Sender<bool>> {
+    static SENDER: OnceLock<Option<mpsc::Sender<bool>>> = OnceLock::new();
+    SENDER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<bool>();
+            thread::Builder::new()
+                .name("liuxia-sleep-guard".to_string())
+                .spawn(move || {
+                    while let Ok(inhibit) = rx.recv() {
+                        set_system_sleep_inhibited(inhibit);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
 pub struct SleepGuard {
     _private: (),
 }
@@ -676,7 +702,9 @@ impl SleepGuard {
         *count = prev.saturating_add(1);
         SLEEP_GUARD_COUNT.store(*count, Ordering::SeqCst);
         if prev == 0 {
-            set_system_sleep_inhibited(true);
+            if let Some(tx) = sleep_guard_sender() {
+                let _ = tx.send(true);
+            }
         }
         Self { _private: () }
     }
@@ -698,7 +726,9 @@ impl Drop for SleepGuard {
         let next = *count;
         SLEEP_GUARD_COUNT.store(next, Ordering::SeqCst);
         if next == 0 {
-            set_system_sleep_inhibited(false);
+            if let Some(tx) = sleep_guard_sender() {
+                let _ = tx.send(false);
+            }
         }
     }
 }
@@ -718,10 +748,26 @@ fn set_system_sleep_inhibited(inhibit: bool) {
     unsafe {
         let _ = SetThreadExecutionState(flags);
     }
+    #[cfg(test)]
+    record_sleep_call_for_test(inhibit);
 }
 
 #[cfg(not(windows))]
-fn set_system_sleep_inhibited(_inhibit: bool) {}
+fn set_system_sleep_inhibited(inhibit: bool) {
+    #[cfg(test)]
+    record_sleep_call_for_test(inhibit);
+    #[cfg(not(test))]
+    let _ = inhibit;
+}
+
+#[cfg(test)]
+fn record_sleep_call_for_test(inhibit: bool) {
+    let mut log = SLEEP_CALL_LOG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = thread::current();
+    log.push((current.id(), current.name().map(str::to_owned), inhibit));
+}
 
 #[cfg(test)]
 mod tests {
@@ -1081,8 +1127,33 @@ mod tests {
         assert_eq!(fs::read(&final_path).expect("read resumed output"), payload);
     }
 
+    #[cfg(test)]
+    fn wait_for_sleep_calls(expected_len: usize) -> Vec<SleepCallRecord> {
+        for _ in 0..200 {
+            let log = SLEEP_CALL_LOG
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if log.len() >= expected_len {
+                return log[..expected_len].to_vec();
+            }
+            drop(log);
+            thread::sleep(Duration::from_millis(5));
+        }
+        SLEEP_CALL_LOG
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     #[test]
     fn test_sleep_guard_refcount_balances_cleanly() {
+        let _serial = SLEEP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let start_len = SLEEP_CALL_LOG
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
         let baseline = SleepGuard::active_count();
         let g1 = SleepGuard::acquire();
         assert_eq!(SleepGuard::active_count(), baseline + 1);
@@ -1092,5 +1163,54 @@ mod tests {
         assert_eq!(SleepGuard::active_count(), baseline + 1);
         drop(g1);
         assert_eq!(SleepGuard::active_count(), baseline);
+        // Drain this test's queued transitions before releasing _serial.
+        let calls = wait_for_sleep_calls(start_len + 2);
+        assert_eq!(calls.len(), start_len + 2);
+        assert!(calls[start_len].2);
+        assert!(!calls[start_len + 1].2);
+    }
+
+    #[test]
+    fn test_sleep_guard_cross_thread_acquire_and_drop_is_safe() {
+        let _serial = SLEEP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(SleepGuard::active_count(), 0);
+        let start_len = SLEEP_CALL_LOG
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+
+        let caller_tid = thread::current().id();
+        let guard = SleepGuard::acquire();
+        assert_eq!(SleepGuard::active_count(), 1);
+
+        let drop_tid = thread::spawn(move || {
+            let tid = thread::current().id();
+            drop(guard);
+            tid
+        })
+        .join()
+        .expect("join sleep guard dropper thread");
+
+        assert_eq!(SleepGuard::active_count(), 0);
+        assert_ne!(caller_tid, drop_tid);
+
+        let all_calls = wait_for_sleep_calls(start_len + 2);
+        let captured = &all_calls[start_len..];
+        assert_eq!(
+            captured.len(),
+            2,
+            "expected acquire(true) and release(false) calls on dedicated thread"
+        );
+        let (acq_tid, ref acq_name, acq_inhibit) = captured[0];
+        let (rel_tid, ref rel_name, rel_inhibit) = captured[1];
+        assert!(acq_inhibit);
+        assert!(!rel_inhibit);
+        assert_eq!(acq_tid, rel_tid, "acquire and release must run on same OS thread");
+        assert_ne!(acq_tid, caller_tid);
+        assert_ne!(rel_tid, drop_tid);
+        assert_eq!(acq_name.as_deref(), Some("liuxia-sleep-guard"));
+        assert_eq!(rel_name.as_deref(), Some("liuxia-sleep-guard"));
     }
 }
