@@ -72,11 +72,31 @@ pub fn run() {
                         let _ = tx.send(false);
                     }
                 })),
-                on_clipboard: Some(Arc::new(move |sender, text, _ts| {
+                on_clipboard: Some(Arc::new(move |sender_id, text, _ts| {
                     if let Some(st) = cb_clip_cell.get() {
-                        if st.clipboard.on_remote_clip(sender, text).is_some() {
-                            st.emit_if_ui_open(EVENT_CLIPBOARD_UPDATED, st.clipboard.list_history());
-                        }
+                        let display_name = st
+                            .peer_meta
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&sender_id).map(|(n, _, _)| n.clone()))
+                            .or_else(|| {
+                                st.trust_store.lock().ok().and_then(|ts| {
+                                    ts.list_peers()
+                                        .into_iter()
+                                        .find(|p| p.device_id == sender_id)
+                                        .map(|p| p.display_name)
+                                })
+                            })
+                            .unwrap_or(sender_id);
+                        let st_bg = Arc::clone(st);
+                        tauri::async_runtime::spawn_blocking(move || {
+                            if st_bg.clipboard.on_remote_clip(display_name, text).is_some() {
+                                st_bg.emit_if_ui_open(
+                                    EVENT_CLIPBOARD_UPDATED,
+                                    st_bg.clipboard.list_history(),
+                                );
+                            }
+                        });
                     }
                 })),
                 on_peer_state: Some(Arc::new(move |device_id, name, connected, rtt_ms| {
@@ -160,7 +180,9 @@ pub fn run() {
                 transfers: Mutex::new(HashMap::new()),
                 throttler: Mutex::new(ProgressThrottler::new()),
                 pending_offers: Mutex::new(HashMap::new()),
+                pending_offer_events: Mutex::new(HashMap::new()),
                 pending_sas: Mutex::new(HashMap::new()),
+                pending_sas_events: Mutex::new(HashMap::new()),
                 current_pin: Mutex::new(initial_pin),
                 app_handle: app_handle.clone(),
             });

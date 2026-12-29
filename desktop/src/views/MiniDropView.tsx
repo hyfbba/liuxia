@@ -10,12 +10,14 @@ import {
 interface MiniDropViewProps {
   activeSession: ActiveSessionSummary;
   latestTransfer: TransferProgress | null;
+  notice?: string | null;
   onSendPaths: (paths: string[]) => void;
 }
 
 export function MiniDropView({
   activeSession,
   latestTransfer,
+  notice,
   onSendPaths,
 }: MiniDropViewProps) {
   const pickQuickFile = async () => {
@@ -83,10 +85,21 @@ export function MiniDropView({
         <div className="lx-progress-track" style={{ height: 4 }}>
           <div className="lx-progress-fill" style={{ width: `${pct}%` }} />
         </div>
-        <div className="tabular" style={{ fontSize: 10.5, color: 'var(--lx-ink-3)' }}>
-          {latestTransfer && latestTransfer.status === 'transferring'
-            ? `${formatSpeedBps(latestTransfer.speedBps)} · ${pct}%`
-            : '千兆局域网直写 · 零云流量'}
+        <div
+          className="tabular"
+          style={{
+            fontSize: 10.5,
+            color: notice ? 'var(--lx-ink)' : 'var(--lx-ink-3)',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {notice
+            ? notice
+            : latestTransfer && latestTransfer.status === 'transferring'
+              ? `${formatSpeedBps(latestTransfer.speedBps)} · ${pct}%`
+              : '千兆局域网直写 · 零云流量'}
         </div>
       </div>
     </div>

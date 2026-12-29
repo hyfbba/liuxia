@@ -1,6 +1,5 @@
 use crate::net::discovery::DISCOVERY_UDP_PORT;
 use crate::net::nic::{enumerate_physical_lan_nics, LanNic, NicKind};
-use crate::protocol::lan_v2::DEFAULT_TCP_PORT;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
@@ -37,29 +36,58 @@ pub fn parse_firewall_rule_output(stdout: &str) -> bool {
     if lower.contains("no rules match") || stdout.contains("没有与指定标准相匹配的规则") {
         return false;
     }
-    let has_name = stdout.contains("LiuXia Desktop LAN");
-    let enabled = lower.contains("enabled:")
-        && (lower.contains("yes") || stdout.contains("是"))
-        || (stdout.contains("已启用") && stdout.contains("是"));
-    has_name && enabled
+    let mut has_name = false;
+    let mut enabled_yes = false;
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.contains("LiuXia Desktop LAN") {
+            has_name = true;
+        }
+        if let Some((key, val)) = line.split_once(':').or_else(|| line.split_once('：')) {
+            let k = key.trim().to_ascii_lowercase();
+            let v = val.trim().to_ascii_lowercase();
+            if k == "enabled" || k == "已启用" {
+                enabled_yes = v == "yes" || v == "是";
+            }
+        }
+    }
+    has_name && enabled_yes
 }
 
-pub fn build_firewall_netsh_args(exe_path: &Path) -> String {
+pub fn build_firewall_netsh_args(exe_path: &Path, tcp_port: u16) -> String {
     let exe_str = exe_path.to_string_lossy().replace('"', "");
     format!(
         "advfirewall firewall delete rule name=\"{FIREWALL_RULE_TCP_NAME}\"\n\
          advfirewall firewall delete rule name=\"{FIREWALL_RULE_UDP_NAME}\"\n\
-         advfirewall firewall add rule name=\"{FIREWALL_RULE_TCP_NAME}\" dir=in action=allow protocol=TCP localport={DEFAULT_TCP_PORT} remoteip=localsubnet program=\"{exe_str}\" enable=yes\n\
+         advfirewall firewall add rule name=\"{FIREWALL_RULE_TCP_NAME}\" dir=in action=allow protocol=TCP localport={tcp_port} remoteip=localsubnet program=\"{exe_str}\" enable=yes\n\
          advfirewall firewall add rule name=\"{FIREWALL_RULE_UDP_NAME}\" dir=in action=allow protocol=UDP localport={DISCOVERY_UDP_PORT} remoteip=localsubnet program=\"{exe_str}\" enable=yes\n"
     )
 }
 
 fn run_netsh_readonly(args: &[&str]) -> String {
-    let mut cmd = Command::new("netsh");
-    cmd.args(args);
+    // Force UTF-8 codepage on zh-CN Windows so localized netsh output never garbles CP936 GBK bytes.
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    match cmd.output() {
+    let out_res = {
+        let mut cmd = Command::new("cmd.exe");
+        let joined = args
+            .iter()
+            .map(|a| {
+                if a.contains(' ') {
+                    format!("\"{a}\"")
+                } else {
+                    (*a).to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        cmd.args(["/C", &format!("chcp 65001 >nul && netsh {joined}")]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.output()
+    };
+    #[cfg(not(windows))]
+    let out_res = Command::new("netsh").args(args).output();
+
+    match out_res {
         Ok(out) => {
             let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
             if text.trim().is_empty() {
@@ -165,12 +193,12 @@ pub fn run_lan_diagnostics(tcp_port: u16) -> LanDiagnosticsReport {
     }
 }
 
-pub fn request_add_firewall_rule_elevated(exe_path: &Path) -> Result<(), String> {
+pub fn request_add_firewall_rule_elevated(exe_path: &Path, tcp_port: u16) -> Result<(), String> {
     let path_str = exe_path.to_string_lossy();
     if path_str.contains('"') || path_str.contains('\n') || path_str.contains('\r') {
         return Err("程序路径包含非法字符，已拒绝写入防火墙规则".to_string());
     }
-    let script_body = build_firewall_netsh_args(exe_path);
+    let script_body = build_firewall_netsh_args(exe_path, tcp_port);
     let script_path = std::env::temp_dir().join(format!(
         "liuxia-fw-{}.nsh",
         uuid::Uuid::new_v4().simple()
@@ -237,8 +265,11 @@ mod tests {
         assert!(!parse_firewall_rule_output(
             "No rules match the specified criteria."
         ));
+        assert!(!parse_firewall_rule_output(
+            "规则名称: LiuXia Desktop LAN TCP\r\n已启用: 否\r\n边缘遍历: 是"
+        ));
 
-        let args = build_firewall_netsh_args(Path::new(r"C:\Apps\LiuXia\liuxia-desktop.exe"));
+        let args = build_firewall_netsh_args(Path::new(r"C:\Apps\LiuXia\liuxia-desktop.exe"), 45881);
         assert!(args.contains("remoteip=localsubnet"));
         assert!(args.contains("45881"));
         assert!(args.contains("45880"));

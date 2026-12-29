@@ -27,6 +27,7 @@ pub enum NicKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LanNic {
     pub name: String,
     pub description: String,

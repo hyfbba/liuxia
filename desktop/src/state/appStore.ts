@@ -179,6 +179,8 @@ export interface BootstrapState {
   activeSession: ActiveSessionSummary;
   transfers: TransferProgress[];
   clipboard: ClipEntry[];
+  pendingOffers?: IncomingOfferEvent[];
+  pendingSas?: SasPromptEvent[];
   memoryMb: number;
   appVersion: string;
 }

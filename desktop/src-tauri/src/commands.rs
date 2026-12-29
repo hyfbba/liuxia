@@ -254,6 +254,9 @@ pub fn confirm_pair_sas(
     device_id: String,
     accept: bool,
 ) -> Result<(), String> {
+    if let Ok(mut evs) = state.pending_sas_events.lock() {
+        evs.remove(&device_id);
+    }
     let tx = state
         .pending_sas
         .lock()
@@ -294,6 +297,11 @@ pub async fn connect_legacy_android(
     let target = parse_legacy_url(raw_url.trim())?;
     let client = LegacyHttpClient::new(target.clone())?;
     let files = client.list_files().await?;
+    // Disconnect any prior LAN v2 active peer so session state stays unambiguous
+    let prev_peer = state.active_peer_id.lock().ok().and_then(|mut g| g.take());
+    if let Some(id) = prev_peer {
+        state.lan_v2.disconnect_peer(&id).await;
+    }
     let summary = ActiveSessionSummary {
         mode: "legacy_http".to_string(),
         peer_device_id: None,
@@ -514,6 +522,9 @@ pub fn accept_incoming_transfer(
     state: State<'_, Arc<AppState>>,
     transfer_id: String,
 ) -> Result<(), String> {
+    if let Ok(mut evs) = state.pending_offer_events.lock() {
+        evs.remove(&transfer_id);
+    }
     let tx = state
         .pending_offers
         .lock()
@@ -529,6 +540,9 @@ pub fn reject_incoming_transfer(
     state: State<'_, Arc<AppState>>,
     transfer_id: String,
 ) -> Result<(), String> {
+    if let Ok(mut evs) = state.pending_offer_events.lock() {
+        evs.remove(&transfer_id);
+    }
     let tx = state
         .pending_offers
         .lock()
@@ -859,16 +873,32 @@ pub async fn scan_orphan_parts_cmd(
 }
 
 #[tauri::command]
-pub async fn cleanup_orphan_parts(paths: Vec<String>) -> Result<usize, String> {
+pub async fn cleanup_orphan_parts(
+    state: State<'_, Arc<AppState>>,
+    paths: Vec<String>,
+) -> Result<usize, String> {
+    let save_dir = state
+        .config
+        .lock()
+        .map(|c| c.save_dir.clone())
+        .unwrap_or_else(|_| AppConfig::default().save_dir);
     tokio::task::spawn_blocking(move || {
+        let canonical_root = std::fs::canonicalize(&save_dir).ok();
         let mut removed = 0usize;
         for raw in paths {
             let p = PathBuf::from(&raw);
             let is_part = p
                 .file_name()
-                .map(|n| n.to_string_lossy().ends_with(".liuxia.part"))
+                .map(|n| n.to_string_lossy().to_ascii_lowercase().ends_with(".liuxia.part"))
                 .unwrap_or(false);
-            if is_part && std::fs::remove_file(&p).is_ok() {
+            if !is_part {
+                continue;
+            }
+            let in_scope = match (&canonical_root, std::fs::canonicalize(&p)) {
+                (Some(root), Ok(target)) => target.starts_with(root),
+                _ => false,
+            };
+            if in_scope && std::fs::remove_file(&p).is_ok() {
                 removed += 1;
             }
         }
@@ -890,7 +920,7 @@ pub async fn run_lan_diagnostics_cmd(
 
 #[tauri::command]
 pub fn add_firewall_rule_elevated(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    request_add_firewall_rule_elevated(&state.exe_path)
+    request_add_firewall_rule_elevated(&state.exe_path, state.lan_v2.local_port())
 }
 
 #[tauri::command]

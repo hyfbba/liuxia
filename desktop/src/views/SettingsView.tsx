@@ -373,6 +373,22 @@ export function SettingsView({
                   />
                   免确认接收
                 </label>
+                <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <input
+                    type="checkbox"
+                    checked={peer.syncClipboard}
+                    onChange={(e) =>
+                      void tauriInvoke<TrustedPeer[]>('update_trusted_peer', {
+                        deviceId: peer.deviceId,
+                        autoAccept: peer.autoAccept,
+                        syncClipboard: e.target.checked,
+                      })
+                        .then(onTrustedUpdated)
+                        .catch((err) => onNotify(String(err)))
+                    }
+                  />
+                  同步剪贴板
+                </label>
                 <button
                   type="button"
                   className="lx-btn sm danger"
@@ -401,9 +417,24 @@ export function SettingsView({
             {releaseInfo ? releaseInfo.summary : '平时 0 后台外网请求，仅在你手动点击时检查新版本'}
           </div>
         </div>
-        <button type="button" className="lx-btn sm" disabled={releaseBusy} onClick={() => void checkRelease()}>
-          {releaseBusy ? '检查中…' : '检查桌面端新版本'}
-        </button>
+        <div style={{ display: 'flex', gap: 8 }}>
+          {releaseInfo?.hasUpdate && (
+            <button
+              type="button"
+              className="lx-btn sm primary"
+              onClick={() => {
+                void import('@tauri-apps/plugin-opener')
+                  .then(({ openUrl }) => openUrl(releaseInfo.releaseUrl))
+                  .catch(() => window.open(releaseInfo.releaseUrl, '_blank', 'noopener,noreferrer'));
+              }}
+            >
+              前往下载新版
+            </button>
+          )}
+          <button type="button" className="lx-btn sm" disabled={releaseBusy} onClick={() => void checkRelease()}>
+            {releaseBusy ? '检查中…' : '检查桌面端新版本'}
+          </button>
+        </div>
       </section>
     </div>
   );

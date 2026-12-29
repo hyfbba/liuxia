@@ -32,6 +32,7 @@ const SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(250);
 const UDP_RECV_BUF_BYTES: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiscoveredPeer {
     pub device_id: String,
     pub name: String,

@@ -34,13 +34,20 @@ struct PersistedIdentity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TrustedPeer {
+    #[serde(alias = "device_id")]
     pub device_id: String,
+    #[serde(alias = "display_name")]
     pub display_name: String,
     pub platform: String,
+    #[serde(alias = "cert_sha256")]
     pub cert_sha256: String,
+    #[serde(alias = "auto_accept")]
     pub auto_accept: bool,
+    #[serde(alias = "sync_clipboard")]
     pub sync_clipboard: bool,
+    #[serde(alias = "last_seen_ms")]
     pub last_seen_ms: i64,
 }
 
@@ -54,35 +61,46 @@ pub fn load_or_create_identity(data_dir: &Path) -> Result<DeviceIdentity, String
     let path = data_dir.join(IDENTITY_FILE_NAME);
     match fs::read_to_string(&path) {
         Ok(raw) => {
-            let persisted: PersistedIdentity = serde_json::from_str(&raw)
-                .map_err(|err| format!("解析设备身份文件失败 ({}): {err}", path.display()))?;
-            let device_id = persisted.device_id.trim().to_string();
-            if device_id.is_empty() {
-                return Err("设备身份文件中的 device_id 为空".to_string());
-            }
-            let cert_der = hex::decode(persisted.cert_der_hex.trim())
-                .map_err(|err| format!("解析设备证书十六进制失败: {err}"))?;
-            let key_der = hex::decode(persisted.key_der_hex.trim())
-                .map_err(|err| format!("解析设备私钥十六进制失败: {err}"))?;
-            if cert_der.is_empty() || key_der.is_empty() {
-                return Err("设备证书或私钥为空".to_string());
-            }
-            // Verify key_der parses cleanly as a PKCS#8 private key before accepting it.
-            let _ = KeyPair::try_from(key_der.as_slice())
-                .map_err(|err| format!("校验设备私钥失败: {err}"))?;
+            let parsed = (|| -> Result<DeviceIdentity, String> {
+                let persisted: PersistedIdentity = serde_json::from_str(&raw)
+                    .map_err(|err| format!("解析设备身份文件失败 ({}): {err}", path.display()))?;
+                let device_id = persisted.device_id.trim().to_string();
+                if device_id.is_empty() {
+                    return Err("设备身份文件中的 device_id 为空".to_string());
+                }
+                let cert_der = hex::decode(persisted.cert_der_hex.trim())
+                    .map_err(|err| format!("解析设备证书十六进制失败: {err}"))?;
+                let key_der = hex::decode(persisted.key_der_hex.trim())
+                    .map_err(|err| format!("解析设备私钥十六进制失败: {err}"))?;
+                if cert_der.is_empty() || key_der.is_empty() {
+                    return Err("设备证书或私钥为空".to_string());
+                }
+                let _ = KeyPair::try_from(key_der.as_slice())
+                    .map_err(|err| format!("校验设备私钥失败: {err}"))?;
 
-            let cert_sha256 = sha256_hex(&cert_der);
-            let cert_fp16 = cert_sha256[..16].to_string();
-            Ok(DeviceIdentity {
-                device_id,
-                cert_der,
-                key_der,
-                cert_sha256,
-                cert_fp16,
-            })
+                let cert_sha256 = sha256_hex(&cert_der);
+                let cert_fp16 = cert_sha256[..16].to_string();
+                Ok(DeviceIdentity {
+                    device_id,
+                    cert_der,
+                    key_der,
+                    cert_sha256,
+                    cert_fp16,
+                })
+            })();
+            match parsed {
+                Ok(id) => Ok(id),
+                Err(_) => {
+                    let _ = backup_corrupt(&path);
+                    create_and_save_identity(&path)
+                }
+            }
         }
         Err(err) if err.kind() == ErrorKind::NotFound => create_and_save_identity(&path),
-        Err(err) => Err(format!("读取设备身份文件失败 ({}): {err}", path.display())),
+        Err(_) => {
+            let _ = backup_corrupt(&path);
+            create_and_save_identity(&path)
+        }
     }
 }
 
@@ -464,5 +482,20 @@ mod tests {
             fs::read_to_string(&bak_file).expect("read trust bak"),
             "{bad-json"
         );
+    }
+
+    #[test]
+    fn test_corrupted_identity_recovers_and_backs_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "liuxia-id-corrupt-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let id_file = dir.join(IDENTITY_FILE_NAME);
+        fs::write(&id_file, "{corrupt-identity").expect("write corrupt identity");
+        let id = load_or_create_identity(&dir).expect("corrupt identity regenerates");
+        assert_eq!(id.cert_sha256.len(), 64);
+        assert!(dir.join("identity.json.bak").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -223,6 +223,8 @@ pub struct BootstrapState {
     pub active_session: ActiveSessionSummary,
     pub transfers: Vec<TransferProgress>,
     pub clipboard: Vec<ClipEntry>,
+    pub pending_offers: Vec<IncomingOfferEvent>,
+    pub pending_sas: Vec<SasPromptEvent>,
     pub memory_mb: f64,
     pub app_version: String,
 }
@@ -244,7 +246,9 @@ pub struct AppState {
     pub transfers: Mutex<HashMap<String, TransferProgress>>,
     pub throttler: Mutex<ProgressThrottler>,
     pub pending_offers: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    pub pending_offer_events: Mutex<HashMap<String, IncomingOfferEvent>>,
     pub pending_sas: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    pub pending_sas_events: Mutex<HashMap<String, SasPromptEvent>>,
     pub current_pin: Mutex<String>,
     pub app_handle: AppHandle,
 }
@@ -366,6 +370,16 @@ impl AppState {
             active_session: self.active_session_summary(),
             transfers,
             clipboard: self.clipboard.list_history(),
+            pending_offers: self
+                .pending_offer_events
+                .lock()
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default(),
+            pending_sas: self
+                .pending_sas_events
+                .lock()
+                .map(|m| m.values().cloned().collect())
+                .unwrap_or_default(),
             memory_mb: get_process_memory_mb(),
             app_version: APP_VERSION.to_string(),
         }
@@ -384,7 +398,10 @@ impl AppState {
         if let Ok(mut pending) = self.pending_offers.lock() {
             pending.insert(offer.transfer_id.clone(), tx);
         }
-        // Wake main window if hidden in tray so user can approve incoming transfer from untrusted/manual peer
+        if let Ok(mut events) = self.pending_offer_events.lock() {
+            events.insert(offer.transfer_id.clone(), offer.clone());
+        }
+        // Wake main window if hidden in tray; BootstrapState also hydrates pending offers once mounted.
         if self.app_handle.get_webview_window("main").is_none() {
             let _ = show_or_create_main_window(&self.app_handle);
         }
@@ -398,20 +415,21 @@ impl AppState {
         sas_6: String,
         tx: oneshot::Sender<bool>,
     ) {
+        let prompt = SasPromptEvent {
+            device_id: device_id.clone(),
+            peer_name,
+            sas_6,
+        };
         if let Ok(mut pending) = self.pending_sas.lock() {
             pending.insert(device_id.clone(), tx);
+        }
+        if let Ok(mut events) = self.pending_sas_events.lock() {
+            events.insert(device_id, prompt.clone());
         }
         if self.app_handle.get_webview_window("main").is_none() {
             let _ = show_or_create_main_window(&self.app_handle);
         }
-        let _ = self.app_handle.emit(
-            EVENT_SAS_PROMPT,
-            SasPromptEvent {
-                device_id,
-                peer_name,
-                sas_6,
-            },
-        );
+        let _ = self.app_handle.emit(EVENT_SAS_PROMPT, prompt);
     }
 
     pub fn shutdown_all(&self) {
@@ -729,5 +747,75 @@ mod tests {
         )
         .expect("parse");
         assert!(!same.has_update);
+    }
+
+    #[test]
+    fn test_ipc_json_uses_camel_case_for_all_bootstrap_structs() {
+        let cfg = AppConfig::default();
+        let cfg_val = serde_json::to_value(&cfg).expect("serialize config");
+        assert!(cfg_val.get("themePreset").is_some(), "AppConfig must serialize camelCase: {cfg_val}");
+        assert!(cfg_val.get("saveDir").is_some());
+        assert!(cfg_val.get("closeToTray").is_some());
+        assert!(cfg_val.get("clipboardAutoSync").is_some());
+
+        let parsed: AppConfig = serde_json::from_str(
+            r##"{"deviceName":"测试机","saveDir":"D:\\Recv","themePreset":"pine","customAccentHex":"#1A5D47","colorMode":"dark","micaEnabled":false,"writeBufferMb":2,"conflictPolicy":"ask","closeToTray":false,"miniWindowEnabled":true,"autostart":false,"clipboardAutoSync":true}"##
+        ).expect("deserialize camelCase AppConfig");
+        assert_eq!(parsed.theme_preset, "pine");
+        assert_eq!(parsed.write_buffer_mb, 2);
+        assert!(!parsed.close_to_tray);
+        assert!(parsed.clipboard_auto_sync);
+
+        let peer = DiscoveredPeer {
+            device_id: "d1".into(),
+            name: "PC".into(),
+            platform: "windows".into(),
+            tcp_port: 45881,
+            cert_fp16: "0123456789abcdef".into(),
+            lan_ips: vec![std::net::Ipv4Addr::new(192, 168, 1, 10)],
+            caps: vec!["tls13".into()],
+            last_seen_ms: 1,
+        };
+        let peer_val = serde_json::to_value(&peer).unwrap();
+        assert!(peer_val.get("deviceId").is_some());
+        assert!(peer_val.get("lanIps").is_some());
+        assert!(peer_val.get("tcpPort").is_some());
+        assert!(peer_val.get("certFp16").is_some());
+
+        let trusted = TrustedPeer {
+            device_id: "d1".into(),
+            display_name: "Phone".into(),
+            platform: "android".into(),
+            cert_sha256: "a".repeat(64),
+            auto_accept: true,
+            sync_clipboard: true,
+            last_seen_ms: 1,
+        };
+        let trusted_val = serde_json::to_value(&trusted).unwrap();
+        assert!(trusted_val.get("displayName").is_some());
+        assert!(trusted_val.get("certSha256").is_some());
+        assert!(trusted_val.get("autoAccept").is_some());
+        assert!(trusted_val.get("syncClipboard").is_some());
+
+        let nic = crate::net::nic::LanNic {
+            name: "以太网".into(),
+            description: "Realtek".into(),
+            ip: std::net::Ipv4Addr::new(192, 168, 1, 2),
+            netmask: std::net::Ipv4Addr::new(255, 255, 255, 0),
+            broadcast: std::net::Ipv4Addr::new(192, 168, 1, 255),
+            link_speed_mbps: 1000,
+            kind: crate::net::nic::NicKind::Ethernet,
+        };
+        let nic_val = serde_json::to_value(&nic).unwrap();
+        assert!(nic_val.get("linkSpeedMbps").is_some());
+
+        let orphan = crate::storage::resume_ledger::OrphanPart {
+            path: PathBuf::from("a.liuxia.part"),
+            size_bytes: 123,
+            age_days: 9,
+        };
+        let orphan_val = serde_json::to_value(&orphan).unwrap();
+        assert!(orphan_val.get("sizeBytes").is_some());
+        assert!(orphan_val.get("ageDays").is_some());
     }
 }

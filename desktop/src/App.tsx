@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import './styles/global.css';
 import {
   applyThemeToDocument,
@@ -41,6 +41,8 @@ export function App() {
 
   const [boot, setBoot] = useState<BootstrapState>(FALLBACK_BOOTSTRAP);
   const [activeTab, setActiveTab] = useState<NavTab>('transfer');
+  const activeTabRef = useRef<NavTab>('transfer');
+  activeTabRef.current = activeTab;
   const [pairOpen, setPairOpen] = useState(false);
   const [legacyFiles, setLegacyFiles] = useState<LegacyFileItem[]>([]);
   const [incomingOffer, setIncomingOffer] = useState<IncomingOfferEvent | null>(null);
@@ -89,7 +91,14 @@ export function App() {
     let alive = true;
     void tauriInvoke<BootstrapState>('get_bootstrap_state')
       .then((state) => {
-        if (alive) setBoot(state);
+        if (!alive) return;
+        setBoot(state);
+        if (state.pendingOffers && state.pendingOffers.length > 0) {
+          setIncomingOffer(state.pendingOffers[0]);
+        }
+        if (state.pendingSas && state.pendingSas.length > 0) {
+          setSasPrompt(state.pendingSas[0]);
+        }
       })
       .catch(() => {});
 
@@ -127,7 +136,7 @@ export function App() {
         if (ev.paths.length === 0) return;
         const myLabel = miniMode ? 'mini' : 'main';
         if (ev.windowLabel !== myLabel) return;
-        if (!miniMode && activeTab === 'vault') {
+        if (!miniMode && activeTabRef.current === 'vault') {
           setDroppedVaultPath(ev.paths[0]);
           return;
         }
@@ -142,16 +151,24 @@ export function App() {
       window.clearInterval(memTimer);
       unsubs.forEach((p) => void p.then((fn) => fn()));
     };
-  }, [miniMode, activeTab, notify]);
+  }, [miniMode, notify]);
 
   const handleSaveConfig = useCallback(
     async (next: AppConfig) => {
-      setBoot((prev) => ({ ...prev, config: next }));
+      let previous: AppConfig | null = null;
+      setBoot((prev) => {
+        previous = prev.config;
+        return { ...prev, config: next };
+      });
       if (!isTauriRuntime()) return;
       try {
         const saved = await tauriInvoke<AppConfig>('update_config', { next });
         setBoot((prev) => ({ ...prev, config: saved }));
       } catch (e) {
+        if (previous) {
+          const rollback = previous;
+          setBoot((prev) => ({ ...prev, config: rollback }));
+        }
         notify(String(e));
       }
     },
@@ -221,6 +238,7 @@ export function App() {
       <MiniDropView
         activeSession={boot.activeSession}
         latestTransfer={boot.transfers[0] ?? null}
+        notice={toast}
         onSendPaths={handleSendPaths}
       />
     );
@@ -357,11 +375,15 @@ export function App() {
       <PairModal
         open={pairOpen}
         onClose={() => setPairOpen(false)}
-        onConnected={(msg) => {
+        onConnected={(msg, mode) => {
           notify(msg);
-          void tauriInvoke<LegacyFileItem[]>('list_legacy_files')
-            .then(setLegacyFiles)
-            .catch(() => {});
+          if (mode === 'legacy_http') {
+            void tauriInvoke<LegacyFileItem[]>('list_legacy_files')
+              .then(setLegacyFiles)
+              .catch(() => {});
+          } else {
+            setLegacyFiles([]);
+          }
         }}
       />
 

@@ -6,7 +6,7 @@ import { tauriInvoke, type LocalQrInfo } from '../state/appStore';
 interface PairModalProps {
   open: boolean;
   onClose: () => void;
-  onConnected: (message: string) => void;
+  onConnected: (message: string, mode: 'lan_v2' | 'legacy_http') => void;
 }
 
 export function PairModal({ open, onClose, onConnected }: PairModalProps) {
@@ -56,14 +56,20 @@ export function PairModal({ open, onClose, onConnected }: PairModalProps) {
     setBusy(true);
     setError('');
     try {
-      await tauriInvoke('connect_lan_v2_peer', {
-        ips: [manualIp.trim()],
-        port: Number(manualPort) || 45881,
-        expectedFp16: null,
-        pin: manualPin.trim() || null,
-        qrUri: null,
-      });
-      onConnected('已建立 LAN v2 千兆加密直连');
+      const info = await tauriInvoke<{ deviceId: string; trusted: boolean; name: string }>(
+        'connect_lan_v2_peer',
+        {
+          ips: [manualIp.trim()],
+          port: Number(manualPort) || 45881,
+          expectedFp16: null,
+          pin: manualPin.trim() || null,
+          qrUri: null,
+        }
+      );
+      if (!info.trusted && !manualPin.trim()) {
+        await tauriInvoke('start_sas_pairing', { deviceId: info.deviceId });
+      }
+      onConnected(`已建立 LAN v2 千兆加密直连（${info.name}）`, 'lan_v2');
       onClose();
     } catch (e) {
       setError(String(e));
@@ -77,7 +83,7 @@ export function PairModal({ open, onClose, onConnected }: PairModalProps) {
     setError('');
     try {
       await tauriInvoke('connect_legacy_android', { rawUrl: legacyUrl.trim() });
-      onConnected('已连接手机纯内网高速通道（v1.3.x 兼容模式）');
+      onConnected('已连接手机纯内网高速通道（v1.3.x 兼容模式）', 'legacy_http');
       onClose();
     } catch (e) {
       setError(String(e));

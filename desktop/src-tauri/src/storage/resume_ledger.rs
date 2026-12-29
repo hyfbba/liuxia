@@ -24,6 +24,7 @@ pub struct ResumeEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OrphanPart {
     pub path: PathBuf,
     pub size_bytes: u64,

@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -177,6 +177,8 @@ impl ClipboardPolicyEngine {
 pub struct ClipboardService {
     engine: Arc<Mutex<ClipboardPolicyEngine>>,
     hwnd: Arc<AtomicIsize>,
+    shutdown_requested: Arc<AtomicBool>,
+    ready_signal: Arc<(Mutex<bool>, Condvar)>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -185,6 +187,8 @@ impl ClipboardService {
         Self {
             engine: Arc::new(Mutex::new(ClipboardPolicyEngine::new(auto_sync))),
             hwnd: Arc::new(AtomicIsize::new(0)),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            ready_signal: Arc::new((Mutex::new(false), Condvar::new())),
             worker: Mutex::new(None),
         }
     }
@@ -263,12 +267,24 @@ impl ClipboardService {
             if slot.is_some() {
                 return;
             }
+            self.shutdown_requested.store(false, Ordering::SeqCst);
+            if let Ok(mut ready) = self.ready_signal.0.lock() {
+                *ready = false;
+            }
             let engine = Arc::clone(&self.engine);
             let hwnd_holder = Arc::clone(&self.hwnd);
+            let shutdown_req = Arc::clone(&self.shutdown_requested);
+            let ready_sig = Arc::clone(&self.ready_signal);
             if let Ok(handle) = std::thread::Builder::new()
                 .name("liuxia-clipboard-monitor".to_string())
                 .spawn(move || {
-                    win32_impl::run_message_loop(engine, hwnd_holder, on_local_send);
+                    win32_impl::run_message_loop(
+                        engine,
+                        hwnd_holder,
+                        shutdown_req,
+                        ready_sig,
+                        on_local_send,
+                    );
                 })
             {
                 *slot = Some(handle);
@@ -281,8 +297,28 @@ impl ClipboardService {
     }
 
     pub fn shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         {
+            // Wait until message loop thread either initialized HWND or aborted on shutdown_requested
+            let (lock, cvar) = &*self.ready_signal;
+            if let Ok(mut ready) = lock.lock() {
+                let has_worker = self.worker.lock().map(|w| w.is_some()).unwrap_or(false);
+                if has_worker {
+                    while !*ready {
+                        let res = cvar.wait_timeout(ready, std::time::Duration::from_millis(500));
+                        match res {
+                            Ok((guard, timeout)) => {
+                                ready = guard;
+                                if timeout.timed_out() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
             let raw_hwnd = self.hwnd.swap(0, Ordering::SeqCst);
             if raw_hwnd != 0 {
                 win32_impl::post_quit(raw_hwnd);
@@ -375,14 +411,18 @@ mod win32_impl {
         if fmt_exclude != 0 && unsafe { IsClipboardFormatAvailable(fmt_exclude) } != 0 {
             return true;
         }
-        // SAFETY: Check CanIncludeInClipboardHistory DWORD == 0 (Windows 10/11 password manager hint).
+        // SAFETY: Check CanIncludeInClipboardHistory DWORD == 0 (fail-closed if undersized).
         let fmt_history = unsafe { RegisterClipboardFormatW(history_name.as_ptr()) };
         if fmt_history != 0 && unsafe { IsClipboardFormatAvailable(fmt_history) } != 0 {
             let handle = unsafe { GetClipboardData(fmt_history) };
             if !handle.is_null() {
+                let size = unsafe { GlobalSize(handle) };
+                if size < std::mem::size_of::<u32>() {
+                    return true;
+                }
                 let ptr = unsafe { GlobalLock(handle) };
                 if !ptr.is_null() {
-                    let allow = unsafe { *(ptr as *const u32) };
+                    let allow = unsafe { std::ptr::read_unaligned(ptr as *const u32) };
                     unsafe { GlobalUnlock(handle) };
                     if allow == 0 {
                         return true;
@@ -516,8 +556,22 @@ mod win32_impl {
     pub fn run_message_loop(
         engine: Arc<Mutex<ClipboardPolicyEngine>>,
         hwnd_holder: Arc<AtomicIsize>,
+        shutdown_requested: Arc<AtomicBool>,
+        ready_signal: Arc<(Mutex<bool>, Condvar)>,
         on_local_send: Arc<dyn Fn(ClipEntry) + Send + Sync>,
     ) {
+        let signal_ready = || {
+            let (lock, cvar) = &*ready_signal;
+            if let Ok(mut ready) = lock.lock() {
+                *ready = true;
+                cvar.notify_all();
+            }
+        };
+
+        if shutdown_requested.load(Ordering::SeqCst) {
+            signal_ready();
+            return;
+        }
         let class_name = wide_null("LiuXiaClipboardMonitorClass");
         let wc = WNDCLASSW {
             style: 0,
@@ -551,6 +605,7 @@ mod win32_impl {
             )
         };
         if hwnd.is_null() {
+            signal_ready();
             return;
         }
         let boxed = Box::new(HookContext {
@@ -563,12 +618,18 @@ mod win32_impl {
             AddClipboardFormatListener(hwnd);
         }
         hwnd_holder.store(hwnd as isize, Ordering::SeqCst);
+        signal_ready();
 
-        let mut msg: MSG = unsafe { std::mem::zeroed() };
-        while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {
-            unsafe {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+        if !shutdown_requested.load(Ordering::SeqCst) {
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {
+                if shutdown_requested.load(Ordering::SeqCst) {
+                    break;
+                }
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
         }
 
@@ -632,5 +693,14 @@ mod tests {
             .on_local_capture("SuperSecretPassword!".into(), true, 10_000)
             .is_none());
         assert!(engine.list_history().is_empty());
+    }
+
+    #[test]
+    fn test_clipboard_service_start_and_immediate_shutdown_never_deadlocks() {
+        for _ in 0..5 {
+            let svc = ClipboardService::new(false);
+            svc.start_win32_listener(Arc::new(|_| {}));
+            svc.shutdown();
+        }
     }
 }

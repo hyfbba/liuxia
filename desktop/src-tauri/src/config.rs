@@ -39,19 +39,30 @@ pub enum ColorMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct AppConfig {
+    #[serde(alias = "device_name")]
     pub device_name: String,
+    #[serde(alias = "save_dir")]
     pub save_dir: PathBuf,
+    #[serde(alias = "theme_preset")]
     pub theme_preset: String,
+    #[serde(alias = "custom_accent_hex")]
     pub custom_accent_hex: String,
+    #[serde(alias = "color_mode")]
     pub color_mode: ColorMode,
+    #[serde(alias = "mica_enabled")]
     pub mica_enabled: bool,
+    #[serde(alias = "write_buffer_mb")]
     pub write_buffer_mb: u8,
+    #[serde(alias = "conflict_policy")]
     pub conflict_policy: ConflictPolicy,
+    #[serde(alias = "close_to_tray")]
     pub close_to_tray: bool,
+    #[serde(alias = "mini_window_enabled")]
     pub mini_window_enabled: bool,
     pub autostart: bool,
+    #[serde(alias = "clipboard_auto_sync")]
     pub clipboard_auto_sync: bool,
 }
 

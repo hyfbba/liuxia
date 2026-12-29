@@ -419,12 +419,13 @@ impl LegacyHttpClient {
         let safe_name = sanitize_single_filename(&item.name)?;
         let url = self.endpoint_url("/download", &[("id", &item.id)])?;
 
-        let initial_resp = self
-            .client
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(|err| format!("发起文件下载失败：{err}"))?;
+        let initial_resp = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.client.get(url.clone()).send(),
+        )
+        .await
+        .map_err(|_| "发起文件下载超时（手机端未响应）".to_string())?
+        .map_err(|err| format!("发起文件下载失败：{err}"))?;
 
         let initial_status = initial_resp.status();
         if initial_status != StatusCode::OK {
