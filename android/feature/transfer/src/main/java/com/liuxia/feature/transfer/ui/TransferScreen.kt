@@ -199,7 +199,8 @@ fun TransferScreen(
         }
     }
 
-    val isConnected = state.channelMode == AndroidChannelMode.LAN_WEBRTC ||
+    val isConnected = state.channelMode == AndroidChannelMode.LAN_V2_DIRECT ||
+        state.channelMode == AndroidChannelMode.LAN_WEBRTC ||
         state.channelMode == AndroidChannelMode.RELAY_ZERO_DISK
 
     LazyColumn(
@@ -219,6 +220,7 @@ fun TransferScreen(
                 trailing = {
                     LiuxiaStatusPill(
                         text = when (state.channelMode) {
+                            AndroidChannelMode.LAN_V2_DIRECT -> "桌面端千兆直连 · 0 流量"
                             AndroidChannelMode.LAN_WEBRTC -> "局域网直连 · 0 流量"
                             AndroidChannelMode.RELAY_ZERO_DISK -> "跨网转发（${SafeFileNames.formatBytes(state.serverRelayBytes)}）"
                             AndroidChannelMode.LAN_FAILED -> "已拦截服务器流量"
@@ -230,13 +232,13 @@ fun TransferScreen(
                             }
                         },
                         containerColor = when (state.channelMode) {
-                            AndroidChannelMode.LAN_WEBRTC -> MaterialTheme.colorScheme.secondaryContainer
+                            AndroidChannelMode.LAN_V2_DIRECT, AndroidChannelMode.LAN_WEBRTC -> MaterialTheme.colorScheme.secondaryContainer
                             AndroidChannelMode.RELAY_ZERO_DISK -> MaterialTheme.colorScheme.secondaryContainer
                             AndroidChannelMode.LAN_FAILED, AndroidChannelMode.CONNECTING -> LiuxiaColors.WarningTint
                             AndroidChannelMode.IDLE -> if (state.offlineLanUrl != null) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant
                         },
                         contentColor = when (state.channelMode) {
-                            AndroidChannelMode.LAN_WEBRTC -> MaterialTheme.colorScheme.onSecondaryContainer
+                            AndroidChannelMode.LAN_V2_DIRECT, AndroidChannelMode.LAN_WEBRTC -> MaterialTheme.colorScheme.onSecondaryContainer
                             AndroidChannelMode.RELAY_ZERO_DISK -> MaterialTheme.colorScheme.onSecondaryContainer
                             AndroidChannelMode.LAN_FAILED, AndroidChannelMode.CONNECTING -> warningInk
                             AndroidChannelMode.IDLE -> if (state.offlineLanUrl != null) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
@@ -311,6 +313,62 @@ fun TransferScreen(
                             onClick = coordinator::enableCrossNetworkRelayForSession,
                             modifier = Modifier.weight(1f)
                         )
+                    }
+                }
+            }
+        }
+
+        // Incoming / Outbound LAN v2 6-Digit SAS Security Verification Card
+        state.pendingLan2Sas?.let { sas ->
+            item {
+                LiuxiaSectionCard(
+                    title = if (sas.isInbound) "电脑桌面端请求千兆直连" else "正在等待电脑端确认配对",
+                    subtitle = if (sas.isInbound) {
+                        "请核对「${sas.peerName}」屏幕上显示的 6 位安全核验码是否一致"
+                    } else {
+                        "请在「${sas.peerName}」桌面端弹窗中点击确认，核验码如下"
+                    },
+                    leadingIcon = Icons.Rounded.Shield
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = sas.sas6.chunked(3).joinToString(" "),
+                                fontSize = 26.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 4.sp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (sas.isInbound) {
+                            LiuxiaOutlineButton(
+                                text = "拒绝",
+                                onClick = { coordinator.respondLan2Sas(false) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            LiuxiaPrimaryButton(
+                                text = "核验码一致，允许",
+                                onClick = { coordinator.respondLan2Sas(true) },
+                                modifier = Modifier.weight(1.2f)
+                            )
+                        } else {
+                            LiuxiaOutlineButton(
+                                text = "取消等待",
+                                onClick = { coordinator.respondLan2Sas(false) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                     }
                 }
             }
@@ -424,7 +482,22 @@ fun TransferScreen(
 
                 // Primary hero actions on dark obsidian surface
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (isConnected) {
+                    if (state.channelMode == AndroidChannelMode.LAN_V2_DIRECT) {
+                        LiuxiaPrimaryButton(
+                            text = "发送文件给电脑",
+                            icon = Icons.Rounded.UploadFile,
+                            onClick = { multiFileLauncher.launch(arrayOf("*/*")) },
+                            onDarkSurface = true,
+                            modifier = Modifier.weight(1.15f)
+                        )
+                        LiuxiaOutlineButton(
+                            text = "重新扫码",
+                            icon = Icons.Rounded.QrCodeScanner,
+                            onClick = onOpenQrScanner,
+                            onDarkSurface = true,
+                            modifier = Modifier.weight(0.95f)
+                        )
+                    } else if (isConnected) {
                         LiuxiaPrimaryButton(
                             text = "推送千兆极速直连",
                             icon = Icons.Rounded.WifiTethering,
@@ -523,9 +596,63 @@ fun TransferScreen(
             item {
                 LiuxiaSectionCard(
                     title = "配对码或附近同网设备",
-                    subtitle = "输入电脑或另一台手机网页上的 6 位配对码，或点击同局域网设备",
+                    subtitle = "扫码或直点附近流匣桌面端实现千兆直传，也可输入网页 6 位配对码",
                     leadingIcon = Icons.Rounded.Devices
                 ) {
+                    if (state.lan2Peers.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "附近同网桌面端（千兆直连 · 0 服务器流量）",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.secondary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            state.lan2Peers.forEach { desktop ->
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainer
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    desktop.name,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                if (desktop.trusted) {
+                                                    LiuxiaStatusPill(
+                                                        text = "已信任电脑",
+                                                        containerColor = LiuxiaColors.Success.copy(alpha = 0.14f),
+                                                        contentColor = LiuxiaColors.Success
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                "${if (desktop.platform == "windows") "流匣桌面端" else desktop.platform} · ${desktop.lanIps.firstOrNull().orEmpty()}:${desktop.tcpPort}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        LiuxiaPrimaryButton(
+                                            text = if (desktop.trusted) "千兆直连" else "配对直连",
+                                            onClick = { coordinator.connectLan2Peer(desktop) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically

@@ -22,6 +22,15 @@ import com.liuxia.core.network.RealtimePushParser
 import com.liuxia.core.network.RemoteDeviceCommand
 import com.liuxia.core.network.SignalListener
 import com.liuxia.core.network.SignalWsClient
+import com.liuxia.feature.transfer.lan2.LanV2DiscoveredPeer
+import com.liuxia.feature.transfer.lan2.LanV2FrameCodec
+import com.liuxia.feature.transfer.lan2.LanV2IdentityStore
+import com.liuxia.feature.transfer.lan2.LanV2NodeEngine
+import com.liuxia.feature.transfer.lan2.LanV2PeerSessionInfo
+import com.liuxia.feature.transfer.lan2.LanV2SasPrompt
+import com.liuxia.feature.transfer.lan2.LanV2SendItem
+import com.liuxia.feature.transfer.lan2.LanV2SessionListener
+import com.liuxia.feature.transfer.lan2.LanV2DiscoveryManager
 import com.liuxia.feature.transfer.picker.PickerCategory
 import com.liuxia.feature.transfer.picker.SelectableDeviceItem
 import com.liuxia.feature.transfer.picker.SplitApkZipStreamer
@@ -66,6 +75,7 @@ import java.util.concurrent.atomic.AtomicLong
 enum class AndroidChannelMode(val label: String) {
     IDLE("等待设备配对连接"),
     CONNECTING("正在协商局域网点对点直连..."),
+    LAN_V2_DIRECT("桌面端千兆原生直连 · mTLS 1.3 · 0 流量"),
     LAN_WEBRTC("局域网加密直连 · 0 字节服务器流量"),
     LAN_FAILED("未打通局域网直连 · 已拦截服务器流量"),
     RELAY_ZERO_DISK("已手动开启跨网加密转发（0 落盘）")
@@ -97,6 +107,8 @@ data class TransferRecord(
 data class TransferUiState(
     val myPairCode: String = "",
     val peers: List<PeerItem> = emptyList(),
+    val lan2Peers: List<LanV2DiscoveredPeer> = emptyList(),
+    val pendingLan2Sas: LanV2SasPrompt? = null,
     val incomingPairRequest: PairRequestBanner? = null,
     val channelMode: AndroidChannelMode = AndroidChannelMode.IDLE,
     val remotePeerName: String = "",
@@ -150,6 +162,209 @@ class TransferCoordinator(
     private val peersById = ConcurrentHashMap<String, PeerItem>()
     private val queuedShareLock = Any()
     private val queuedExternalShares = mutableListOf<SelectableDeviceItem>()
+    private val lan2IdentityStore = LanV2IdentityStore(File(context.applicationContext.filesDir, "lan2"))
+    @Volatile
+    private var pendingLan2OfferId: String? = null
+    @Volatile
+    private var lan2TransferActive: Boolean = false
+    private val lan2Node: LanV2NodeEngine = LanV2NodeEngine(
+        identityStore = lan2IdentityStore,
+        deviceNameProvider = ::resolveDeviceName,
+        openReceiveSink = { fileName, _ ->
+            val safe = SafeFileNameResolver.resolveUnique(fileName, existingTargetNames())
+            openTargetOutputStream(safe, LocalMediaSaver.inferMimeType(safe))
+        },
+        finalizeReceiveSink = { ref, commit ->
+            if (commit) {
+                finalizePendingMediaStoreUri(ref, commit = true)
+            } else {
+                if (ref.startsWith("content://")) {
+                    if (!finalizePendingMediaStoreUri(ref, commit = false)) {
+                        deleteContentUri(ref)
+                    }
+                } else if (ref.startsWith("/")) {
+                    runCatching { File(ref).delete() }
+                }
+            }
+        },
+        listener = object : LanV2SessionListener {
+            override fun onPeerConnected(info: LanV2PeerSessionInfo) {
+                lan2Discovery.refreshTrustBadges()
+                _uiState.update {
+                    it.copy(
+                        channelMode = AndroidChannelMode.LAN_V2_DIRECT,
+                        remotePeerName = info.name,
+                        pendingLan2Sas = null,
+                        serverRelayBytes = 0L,
+                        statusMessage = "已与「${info.name}」建立千兆 mTLS 1.3 加密直连（0 服务器流量）"
+                    )
+                }
+                flushQueuedExternalSharesIfReady()
+            }
+
+            override fun onPeerDisconnected(reason: String) {
+                lan2TransferActive = false
+                val clearedOfferId = pendingLan2OfferId
+                pendingLan2OfferId = null
+                _uiState.update { s ->
+                    if (s.channelMode == AndroidChannelMode.LAN_V2_DIRECT || s.pendingLan2Sas != null) {
+                        s.copy(
+                            channelMode = AndroidChannelMode.IDLE,
+                            remotePeerName = "",
+                            pendingLan2Sas = null,
+                            pendingIncomingOffer = if (clearedOfferId != null && s.pendingIncomingOffer?.transferId == clearedOfferId) null else s.pendingIncomingOffer,
+                            activeLabel = "",
+                            activeProgress = 0f,
+                            activeSpeedBps = 0L,
+                            statusMessage = reason
+                        )
+                    } else {
+                        s
+                    }
+                }
+                refreshForegroundService()
+            }
+
+            override fun onSasConfirmRequired(prompt: LanV2SasPrompt) {
+                _uiState.update {
+                    it.copy(
+                        pendingLan2Sas = prompt,
+                        statusMessage = if (prompt.isInbound) {
+                            "收到「${prompt.peerName}」直连配对请求，请核对 6 位安全核验码：${prompt.sas6}"
+                        } else {
+                            "请在电脑「${prompt.peerName}」上确认 6 位安全核验码：${prompt.sas6}"
+                        }
+                    )
+                }
+            }
+
+            override fun onIncomingOffer(offer: LanV2FrameCodec.TransferOfferPayload) {
+                val fileEntries = offer.entries.filter { !it.isDir }
+                if (fileEntries.isEmpty()) {
+                    lan2Node.respondIncomingOffer(offer.transferId, accept = true)
+                    return
+                }
+                pendingLan2OfferId = offer.transferId
+                val uiOffer = TransferProtocol.Control.FileOffer(
+                    transferId = offer.transferId,
+                    senderName = lan2Node.currentPeer()?.name ?: "电脑桌面端",
+                    items = fileEntries.map { e ->
+                        val baseName = e.relPath.substringAfterLast('/').ifBlank { e.relPath }
+                        OfferFileItem(
+                            fileId = e.fileId,
+                            name = baseName,
+                            size = e.size,
+                            mime = LocalMediaSaver.inferMimeType(baseName),
+                            category = "desktop"
+                        )
+                    },
+                    totalSize = offer.totalBytes
+                )
+                _uiState.update {
+                    it.copy(
+                        pendingIncomingOffer = uiOffer,
+                        statusMessage = "电脑端请求发送 ${fileEntries.size} 个文件（${SafeFileNames.formatBytes(offer.totalBytes)}），请确认保存"
+                    )
+                }
+            }
+
+            override fun onClipboardReceived(senderName: String, text: String, tsMs: Long) {
+                _uiState.update { s ->
+                    s.copy(
+                        receivedTextMessages = listOf("$senderName（桌面端）" to text) + s.receivedTextMessages,
+                        statusMessage = "收到来自「$senderName」的剪贴板文字，轻点即可复制"
+                    )
+                }
+            }
+
+            override fun onTransferProgress(
+                transferId: String,
+                label: String,
+                bytesDone: Long,
+                totalBytes: Long,
+                speedBps: Long,
+                isSend: Boolean
+            ) {
+                lan2TransferActive = true
+                val ratio = if (totalBytes > 0L) (bytesDone.toFloat() / totalBytes).coerceIn(0f, 1f) else 1f
+                _uiState.update {
+                    it.copy(
+                        activeProgress = ratio,
+                        activeLabel = label,
+                        activeSpeedBps = speedBps
+                    )
+                }
+                TransferForegroundService.update(context, label, (ratio * 100).toInt())
+            }
+
+            override fun onFileReceived(
+                transferId: String,
+                fileId: Int,
+                fileName: String,
+                sizeBytes: Long,
+                verified: Boolean,
+                locationRef: String
+            ) {
+                _uiState.update { s ->
+                    s.copy(
+                        records = listOf(
+                            TransferRecord(
+                                id = "lan2_rx_${recordSeq.incrementAndGet()}",
+                                name = fileName,
+                                sizeBytes = sizeBytes,
+                                direction = "千兆接收",
+                                verified = verified,
+                                savedLocation = s.saveLocationLabel,
+                                localFilePath = locationRef.takeIf { verified && it.startsWith("/") },
+                                documentUri = locationRef.takeIf { verified && it.startsWith("content://") }
+                            )
+                        ) + s.records
+                    )
+                }
+            }
+
+            override fun onTransferCompleted(transferId: String, isSend: Boolean, summary: String) {
+                lan2TransferActive = false
+                if (pendingLan2OfferId == transferId) pendingLan2OfferId = null
+                _uiState.update {
+                    it.copy(
+                        activeLabel = "",
+                        activeProgress = 1f,
+                        activeSpeedBps = 0L,
+                        statusMessage = if (isSend) {
+                            "千兆直传完成：$summary（电脑端完整校验通过 · 0 服务器流量）"
+                        } else {
+                            "千兆接收完成：$summary（SHA-256 校验通过 · 0 服务器流量）"
+                        }
+                    )
+                }
+                refreshForegroundService()
+                if (endpointStore.isAutoCleanTempEnabled()) {
+                    cleanTransferOwnedTempFiles(keepOfflineShares = _uiState.value.offlineLanUrl != null)
+                }
+            }
+
+            override fun onTransferFailed(transferId: String, isSend: Boolean, reason: String) {
+                lan2TransferActive = false
+                if (pendingLan2OfferId == transferId) pendingLan2OfferId = null
+                _uiState.update {
+                    it.copy(
+                        activeLabel = "",
+                        activeProgress = 0f,
+                        activeSpeedBps = 0L,
+                        statusMessage = reason
+                    )
+                }
+                refreshForegroundService()
+            }
+        }
+    )
+    private val lan2Discovery: LanV2DiscoveryManager = LanV2DiscoveryManager(
+        context = context.applicationContext,
+        identityStore = lan2IdentityStore,
+        deviceNameProvider = ::resolveDeviceName,
+        tcpPortProvider = { lan2Node.localPort() }
+    )
     private val offlineServer: OfflineLanHttpServer = OfflineLanHttpServer(
         context = context.applicationContext,
         uploadSinkFactory = { fileName, _ ->
@@ -290,7 +505,7 @@ class TransferCoordinator(
         val hasOffline = _uiState.value.offlineLanUrl != null
         val hasSend = activeSendJob?.isActive == true
         val hasRecv = synchronized(rxWriteLock) { rxStreams.isNotEmpty() }
-        return hasOffline || hasSend || hasRecv
+        return hasOffline || hasSend || hasRecv || lan2TransferActive || lan2Node.isConnected()
     }
 
     /**
@@ -305,6 +520,7 @@ class TransferCoordinator(
         val curMode = _uiState.value.channelMode
         if (hasActiveBackgroundTransfer() ||
             curMode == AndroidChannelMode.CONNECTING ||
+            curMode == AndroidChannelMode.LAN_V2_DIRECT ||
             curMode == AndroidChannelMode.LAN_WEBRTC ||
             curMode == AndroidChannelMode.RELAY_ZERO_DISK
         ) {
@@ -326,6 +542,13 @@ class TransferCoordinator(
             val label = resolveSaveLocationLabel()
             _uiState.update { it.copy(saveLocationLabel = label) }
         }
+        scope.launch {
+            lan2Node.startListener()
+            lan2Discovery.start()
+            lan2Discovery.peers.collect { list ->
+                _uiState.update { it.copy(lan2Peers = list) }
+            }
+        }
     }
 
     fun resolveDeviceName(): String {
@@ -339,10 +562,18 @@ class TransferCoordinator(
         if (!active) {
             autoReconnectJob?.cancel()
             autoReconnectJob = null
+            if (!lan2Node.isConnected() && !lan2TransferActive) {
+                scope.launch { lan2Discovery.stop() }
+            }
         } else {
             reconnectBackoffMs = 2_000L
             ensureSignalingConnected()
             refreshPendingNewPhotoCount()
+            scope.launch {
+                lan2Node.startListener()
+                lan2Discovery.start()
+                lan2Discovery.triggerImmediateAnnounce()
+            }
         }
     }
 
@@ -366,7 +597,10 @@ class TransferCoordinator(
                 return@launch
             }
             val mode = _uiState.value.channelMode
-            if (mode != AndroidChannelMode.LAN_WEBRTC && mode != AndroidChannelMode.RELAY_ZERO_DISK) {
+            if (mode != AndroidChannelMode.LAN_V2_DIRECT &&
+                mode != AndroidChannelMode.LAN_WEBRTC &&
+                mode != AndroidChannelMode.RELAY_ZERO_DISK
+            ) {
                 _uiState.update { it.copy(statusMessage = "请先扫码或配对电脑，再一键增量同步 ${items.size} 张新增照片") }
                 return@launch
             }
@@ -530,7 +764,12 @@ class TransferCoordinator(
     }
 
     fun handleScannedQr(rawPayload: String) {
-        val parsed = endpointStore.trustBoundary.parseTransferQr(rawPayload)
+        val trimmed = rawPayload.trim()
+        if (LanV2FrameCodec.isLan2Qr(trimmed)) {
+            connectLan2Qr(trimmed)
+            return
+        }
+        val parsed = endpointStore.trustBoundary.parseTransferQr(trimmed)
         parsed.onFailure { err ->
             _uiState.update { it.copy(statusMessage = err.message ?: "无效的配对二维码") }
         }.onSuccess { target ->
@@ -544,6 +783,60 @@ class TransferCoordinator(
                     _uiState.update { it.copy(statusMessage = "连接信令失败或超时，请检查网络或使用纯内网直连") }
                 }
             }
+        }
+    }
+
+    fun connectLan2Qr(rawQr: String) {
+        scope.launch {
+            _uiState.update {
+                it.copy(
+                    channelMode = AndroidChannelMode.CONNECTING,
+                    pendingLan2Sas = null,
+                    statusMessage = "正在通过二维码直连电脑桌面端（mTLS 1.3 · 0 服务器流量）..."
+                )
+            }
+            lan2Node.connectQr(rawQr).onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        channelMode = if (lan2Node.isConnected()) AndroidChannelMode.LAN_V2_DIRECT else AndroidChannelMode.IDLE,
+                        pendingLan2Sas = null,
+                        statusMessage = err.message ?: "连接电脑桌面端失败，请确认手机与电脑同网并放行防火墙"
+                    )
+                }
+            }
+        }
+    }
+
+    fun connectLan2Peer(peer: LanV2DiscoveredPeer) {
+        scope.launch {
+            _uiState.update {
+                it.copy(
+                    channelMode = AndroidChannelMode.CONNECTING,
+                    remotePeerName = peer.name,
+                    pendingLan2Sas = null,
+                    statusMessage = "正在千兆直连「${peer.name}」（${peer.lanIps.firstOrNull().orEmpty()}）..."
+                )
+            }
+            lan2Node.connectDiscoveredPeer(peer).onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        channelMode = if (lan2Node.isConnected()) AndroidChannelMode.LAN_V2_DIRECT else AndroidChannelMode.IDLE,
+                        remotePeerName = lan2Node.currentPeer()?.name.orEmpty(),
+                        pendingLan2Sas = null,
+                        statusMessage = err.message ?: "连接「${peer.name}」失败，请确认电脑防火墙放行或使用扫码连接"
+                    )
+                }
+            }
+        }
+    }
+
+    fun respondLan2Sas(approved: Boolean) {
+        val prompt = _uiState.value.pendingLan2Sas ?: return
+        _uiState.update { it.copy(pendingLan2Sas = null) }
+        if (prompt.isInbound) {
+            lan2Node.respondInboundSas(approved)
+        } else if (!approved) {
+            scope.launch { lan2Node.disconnect("已取消核验码配对") }
         }
     }
 
@@ -615,6 +908,10 @@ class TransferCoordinator(
 
     fun cancelActiveTransfer() {
         scope.launch {
+            if (_uiState.value.channelMode == AndroidChannelMode.LAN_V2_DIRECT) {
+                lan2Node.cancelActiveTransfer()
+                lan2TransferActive = false
+            }
             val sendTid = activeSendTransferId
             val recvTid = rxTransferId
             activeSendJob?.cancel()
@@ -697,7 +994,8 @@ class TransferCoordinator(
                 }
             }
             val mode = _uiState.value.channelMode
-            val ready = mode == AndroidChannelMode.LAN_WEBRTC ||
+            val ready = mode == AndroidChannelMode.LAN_V2_DIRECT ||
+                mode == AndroidChannelMode.LAN_WEBRTC ||
                 mode == AndroidChannelMode.RELAY_ZERO_DISK ||
                 _uiState.value.offlineLanUrl != null
             if (!ready) {
@@ -730,6 +1028,10 @@ class TransferCoordinator(
     fun sendSelectableItems(items: List<SelectableDeviceItem>): Boolean {
         if (items.isEmpty()) return false
         val mode = _uiState.value.channelMode
+        if (mode == AndroidChannelMode.LAN_V2_DIRECT) {
+            sendItemsOverLan2(items)
+            return true
+        }
         if (mode != AndroidChannelMode.LAN_WEBRTC && mode != AndroidChannelMode.RELAY_ZERO_DISK) {
             if (_uiState.value.offlineLanUrl != null) {
                 scope.launch {
@@ -739,7 +1041,7 @@ class TransferCoordinator(
                 }
                 return true
             }
-            _uiState.update { it.copy(statusMessage = "请先配对电脑网页，或开启「纯内网双向直连」后再发送文件") }
+            _uiState.update { it.copy(statusMessage = "请先扫码连电脑桌面端、配对网页，或开启「纯内网双向直连」后再发送文件") }
             return false
         }
 
@@ -860,8 +1162,87 @@ class TransferCoordinator(
         return mountedId
     }
 
+    private fun sendItemsOverLan2(items: List<SelectableDeviceItem>) {
+        activeSendJob?.cancel()
+        activeSendJob = scope.launch {
+            lan2TransferActive = true
+            _uiState.update { it.copy(statusMessage = "已向电脑桌面端发送接收请求，等待电脑端确认保存...") }
+            val preparedItems = items.map { item ->
+                if (item.splitFilePaths.size > 1) {
+                    val plan = runCatching { SplitApkZipStreamer.buildPlan(item.splitFilePaths.map(::File)) }.getOrNull()
+                    if (plan != null) {
+                        pendingSplitPlans[item.id] = plan
+                        item.copy(sizeBytes = plan.totalBytes)
+                    } else item
+                } else item
+            }
+
+            val byFileId = HashMap<Int, SelectableDeviceItem>()
+            val lan2Items = preparedItems.mapIndexed { idx, item ->
+                val fid = idx + 1
+                byFileId[fid] = item
+                val safeName = SafeFileNameResolver.sanitize(item.name)
+                LanV2SendItem(
+                    fileId = fid,
+                    relPath = safeName,
+                    sizeBytes = item.sizeBytes.coerceAtLeast(0L),
+                    mtimeMs = System.currentTimeMillis(),
+                    openInputStream = { openSourceStream(item) }
+                )
+            }
+
+            try {
+                TransferForegroundService.update(context, "流匣正在千兆发送 ${lan2Items.size} 个文件", 1)
+                lan2Node.sendFiles(lan2Items) { tid, fid, verified, savedRel ->
+                    val sentItem = byFileId[fid] ?: return@sendFiles
+                    val recId = "lan2_tx_${recordSeq.incrementAndGet()}"
+                    _uiState.update { s ->
+                        s.copy(
+                            records = listOf(
+                                TransferRecord(
+                                    id = recId,
+                                    name = sentItem.name,
+                                    sizeBytes = sentItem.sizeBytes,
+                                    direction = "千兆发出",
+                                    verified = verified,
+                                    savedLocation = if (verified) {
+                                        "电脑已校验落盘：$savedRel"
+                                    } else {
+                                        "电脑校验未通过"
+                                    }
+                                )
+                            ) + s.records
+                        )
+                    }
+                    if (verified && endpointStore.isDeleteSourceAfterSendEnabled() &&
+                        sentItem.category != PickerCategory.APPS && sentItem.uri != null
+                    ) {
+                        val key = "${tid}_$fid"
+                        pendingDeleteAfterAck[key] = sentItem.uri
+                        handleVerifiedFileAck(tid, fid, true)
+                    }
+                }
+            } finally {
+                preparedItems.forEach { pendingSplitPlans.remove(it.id) }
+                lan2TransferActive = false
+                refreshForegroundService()
+            }
+        }
+    }
+
     fun acceptIncomingOffer() {
         val offer = _uiState.value.pendingIncomingOffer ?: return
+        if (pendingLan2OfferId == offer.transferId) {
+            _uiState.update {
+                it.copy(
+                    pendingIncomingOffer = null,
+                    activeLabel = "正在千兆接收 ${offer.items.size} 个文件..."
+                )
+            }
+            TransferForegroundService.update(context, "流匣正在千兆接收文件", 5)
+            lan2Node.respondIncomingOffer(offer.transferId, accept = true)
+            return
+        }
         _uiState.update { it.copy(pendingIncomingOffer = null, activeLabel = "正在准备接收 ${offer.items.size} 个文件...") }
 
         scope.launch {
@@ -922,6 +1303,11 @@ class TransferCoordinator(
     fun rejectIncomingOffer() {
         val offer = _uiState.value.pendingIncomingOffer ?: return
         _uiState.update { it.copy(pendingIncomingOffer = null) }
+        if (pendingLan2OfferId == offer.transferId) {
+            pendingLan2OfferId = null
+            lan2Node.respondIncomingOffer(offer.transferId, accept = false)
+            return
+        }
         sendControlText(TransferProtocol.encodeFileReject(offer.transferId, "手机端已拒绝接收"))
     }
 
@@ -929,6 +1315,22 @@ class TransferCoordinator(
         val clean = text.trim()
         if (clean.isEmpty()) return false
         val mode = _uiState.value.channelMode
+        if (mode == AndroidChannelMode.LAN_V2_DIRECT) {
+            scope.launch {
+                val ok = lan2Node.sendClipboard(clean)
+                _uiState.update {
+                    if (ok) {
+                        it.copy(
+                            receivedTextMessages = listOf("我发出（桌面端）" to clean) + it.receivedTextMessages,
+                            statusMessage = "已千兆直传同步到电脑桌面端剪贴板"
+                        )
+                    } else {
+                        it.copy(statusMessage = "发送失败：电脑桌面端连接已断开")
+                    }
+                }
+            }
+            return true
+        }
         if (mode == AndroidChannelMode.LAN_WEBRTC || mode == AndroidChannelMode.RELAY_ZERO_DISK) {
             val json = TransferProtocol.encodeTextMessage("txt_${System.currentTimeMillis()}", clean, System.currentTimeMillis())
             return if (sendControlText(json)) {
@@ -1101,13 +1503,13 @@ class TransferCoordinator(
         val hasOffline = _uiState.value.offlineLanUrl != null
         val hasSend = activeSendJob?.isActive == true
         val hasRecv = synchronized(rxWriteLock) { rxStreams.isNotEmpty() }
-        if (!hasOffline && !hasSend && !hasRecv) {
+        if (!hasOffline && !hasSend && !hasRecv && !lan2TransferActive) {
             TransferForegroundService.stop(context)
             // If a background transfer just finished while app is not in foreground, release WS so Admin shows offline immediately
-            if (!foregroundActive.get() && signalingConnected.get()) {
+            if (!foregroundActive.get() && signalingConnected.get() && !lan2Node.isConnected()) {
                 sendOfflineAndPauseSignaling()
             }
-        } else if (hasOffline && !hasSend && !hasRecv) {
+        } else if (hasOffline && !hasSend && !hasRecv && !lan2TransferActive) {
             TransferForegroundService.update(context, "流匣纯内网直连保活中（0 流量）", 0)
         }
     }
@@ -1138,6 +1540,11 @@ class TransferCoordinator(
         if (stopOfflineLan) {
             offlineServer.stop()
         }
+        pendingLan2OfferId = null
+        lan2TransferActive = false
+        if (lan2Node.isConnected()) {
+            lan2Node.disconnect(statusHint ?: "已断开电脑桌面端连接")
+        }
         pendingSendItems.clear()
         pendingSplitPlans.clear()
         pendingDeleteAfterAck.clear()
@@ -1149,6 +1556,7 @@ class TransferCoordinator(
             it.copy(
                 channelMode = AndroidChannelMode.IDLE,
                 remotePeerName = "",
+                pendingLan2Sas = null,
                 pendingIncomingOffer = null,
                 offlineLanUrl = if (stopOfflineLan) null else it.offlineLanUrl,
                 offlineSharedName = if (stopOfflineLan) null else it.offlineSharedName,
@@ -1164,6 +1572,8 @@ class TransferCoordinator(
     }
 
     fun close() {
+        lan2Discovery.stop()
+        lan2Node.shutdown()
         signalClient.disconnect()
         CoroutineScope(Dispatchers.IO).launch {
             disconnectSessionInternal(stopOfflineLan = true, statusHint = null)

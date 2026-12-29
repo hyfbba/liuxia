@@ -434,7 +434,9 @@ fun LiuxiaAppShell(
             }
             if (!decoded.isNullOrBlank()) {
                 val trimmed = decoded.trim()
-                if (trimmed.startsWith("{") && trimmed.contains("\"code\"")) {
+                val isTransferQr = (trimmed.startsWith("{") && trimmed.contains("\"code\"")) ||
+                    trimmed.startsWith("liuxia://lan2", ignoreCase = true)
+                if (isTransferQr) {
                     coordinator.handleScannedQr(trimmed)
                     requestedTab = 0
                     pagerScrollJob?.cancel()
@@ -709,7 +711,9 @@ fun LiuxiaAppShell(
                 onResult = { rawQr ->
                     showLiveQrScanner = false
                     val trimmed = rawQr.trim()
-                    if (trimmed.startsWith("{") && trimmed.contains("\"code\"")) {
+                    val isTransferQr = (trimmed.startsWith("{") && trimmed.contains("\"code\"")) ||
+                        trimmed.startsWith("liuxia://lan2", ignoreCase = true)
+                    if (isTransferQr) {
                         coordinator.handleScannedQr(trimmed)
                         switchToTab(0)
                     } else {

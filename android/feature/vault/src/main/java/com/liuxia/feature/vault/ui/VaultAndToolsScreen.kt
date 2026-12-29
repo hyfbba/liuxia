@@ -426,8 +426,11 @@ fun VaultAndToolsScreen(
             }
             val text = result.getOrNull()
             if (text != null) {
-                if (text.trim().startsWith("{") && text.contains("\"code\"")) {
-                    onTransferQrScanned(text)
+                val trimmed = text.trim()
+                if ((trimmed.startsWith("{") && trimmed.contains("\"code\"")) ||
+                    trimmed.startsWith("liuxia://lan2", ignoreCase = true)
+                ) {
+                    onTransferQrScanned(trimmed)
                 } else {
                     qrInput = text
                     statusText = "已从图片识别出二维码内容"
