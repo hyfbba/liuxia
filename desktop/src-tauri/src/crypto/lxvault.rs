@@ -344,6 +344,40 @@ fn create_unique_part_file(dir: &Path, base_name: &str) -> Result<(File, PathBuf
     Err("创建临时文件失败：重试次数过多".to_string())
 }
 
+#[cfg(windows)]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let from_wide: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_wide: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+
+    // SAFETY: both slices are NUL-terminated UTF-16 buffers valid for the duration of the call.
+    // Passing flags = 0 omits MOVEFILE_REPLACE_EXISTING so MoveFileExW fails atomically on
+    // collision across NTFS, FAT32, and exFAT without leaving dangling hard links.
+    let ok = unsafe { MoveFileExW(from_wide.as_ptr(), to_wide.as_ptr(), 0) };
+    if ok != 0 {
+        return Ok(());
+    }
+
+    let err = std::io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(code) if code == ERROR_ALREADY_EXISTS as i32 || code == ERROR_FILE_EXISTS as i32
+    ) {
+        return Err(std::io::Error::new(ErrorKind::AlreadyExists, err));
+    }
+    Err(err)
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::hard_link(from, to)?;
+    let _ = fs::remove_file(from);
+    Ok(())
+}
+
 fn commit_part_no_overwrite(
     part_path: &Path,
     dst_dir: &Path,
@@ -356,16 +390,9 @@ fn commit_part_no_overwrite(
         if candidate.parent() != Some(dst_dir) {
             return Err("目标文件路径越界，已拒绝保存".to_string());
         }
-        if candidate.symlink_metadata().is_ok() {
-            attempt = attempt
-                .checked_add(1)
-                .ok_or_else(|| "目标目录同名文件过多，无法保存".to_string())?;
-            continue;
-        }
-        match fs::hard_link(part_path, &candidate) {
+        match rename_no_replace(part_path, &candidate) {
             Ok(()) => {
                 guard.disarm();
-                let _ = fs::remove_file(part_path);
                 return Ok(candidate);
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
@@ -374,18 +401,7 @@ fn commit_part_no_overwrite(
                     .ok_or_else(|| "目标目录同名文件过多，无法保存".to_string())?;
                 continue;
             }
-            Err(_) => {
-                if candidate.symlink_metadata().is_ok() {
-                    attempt = attempt
-                        .checked_add(1)
-                        .ok_or_else(|| "目标目录同名文件过多，无法保存".to_string())?;
-                    continue;
-                }
-                fs::rename(part_path, &candidate)
-                    .map_err(|err| format!("保存解密文件失败：{err}"))?;
-                guard.disarm();
-                return Ok(candidate);
-            }
+            Err(err) => return Err(format!("保存解密文件失败：{err}")),
         }
     }
 }
@@ -617,6 +633,9 @@ pub fn encrypt_file_stream(
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
+    if dst.symlink_metadata().is_ok() {
+        return Err("目标加密包已存在，已拒绝覆盖".to_string());
+    }
     fs::create_dir_all(parent_dir).map_err(|err| format!("创建目标目录失败：{err}"))?;
     let dst_name = dst
         .file_name()
@@ -707,9 +726,16 @@ pub fn encrypt_file_stream(
         .map_err(|err| format!("同步加密包落盘失败：{err}"))?;
     drop(inner);
 
-    fs::rename(&part_path, dst).map_err(|err| format!("提交加密包文件失败：{err}"))?;
-    guard.disarm();
-    Ok(written_bytes)
+    match rename_no_replace(&part_path, dst) {
+        Ok(()) => {
+            guard.disarm();
+            Ok(written_bytes)
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            Err("目标加密包已存在，已拒绝覆盖".to_string())
+        }
+        Err(err) => Err(format!("提交加密包文件失败：{err}")),
+    }
 }
 
 pub fn decrypt_file_stream(
@@ -1255,5 +1281,61 @@ mod tests {
         assert_eq!(src_sha, expected_sha);
         assert_eq!(dec_sha, expected_sha);
         assert_no_part_files(&out_dir);
+    }
+
+    #[test]
+    fn test_encrypt_file_stream_refuses_to_overwrite_existing_dst() {
+        let tmp = TempDirGuard::new("no-overwrite-enc");
+        let src = tmp.path().join("source.txt");
+        let dst = tmp.path().join("target.lxvault");
+        fs::write(&src, b"new plaintext payload").expect("write src");
+        fs::write(&dst, b"existing-vault-sentinel").expect("write existing dst");
+
+        let err = encrypt_file_stream(&src, &dst, "NoOverwrite!1", |_, _| {})
+            .expect_err("must refuse to overwrite existing dst");
+        assert_contains_cjk(&err);
+        assert!(err.contains("已存在"), "unexpected error message: {err}");
+        assert_eq!(
+            fs::read(&dst).expect("read existing dst"),
+            b"existing-vault-sentinel"
+        );
+        assert_no_part_files(tmp.path());
+    }
+
+    #[test]
+    fn test_commit_part_no_overwrite_disambiguates_existing_targets() {
+        let tmp = TempDirGuard::new("atomic-commit");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(&dst_dir).expect("create dst dir");
+
+        let existing_0 = dst_dir.join("report.txt");
+        let existing_1 = dst_dir.join("report (1).txt");
+        fs::write(&existing_0, b"v0").expect("write v0");
+        fs::write(&existing_1, b"v1").expect("write v1");
+
+        let (mut part_file, part_path) =
+            create_unique_part_file(&dst_dir, "report.txt").expect("create part file");
+        part_file.write_all(b"v2-new").expect("write part data");
+        part_file.flush().expect("flush part");
+        drop(part_file);
+
+        // Direct atomic no-replace collision check must fail with AlreadyExists without altering files.
+        let collide_err =
+            rename_no_replace(&part_path, &existing_0).expect_err("atomic collision must fail");
+        assert_eq!(collide_err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&existing_0).expect("read v0 after collide"), b"v0");
+        assert_eq!(fs::read(&part_path).expect("part intact after collide"), b"v2-new");
+
+        // commit_part_no_overwrite skips existing report.txt and report (1).txt atomically.
+        let mut guard = PartFileGuard::new(part_path.clone());
+        let saved = commit_part_no_overwrite(&part_path, &dst_dir, "report.txt", &mut guard)
+            .expect("atomic disambiguating commit");
+        assert!(!guard.armed);
+        assert_eq!(saved, dst_dir.join("report (2).txt"));
+        assert!(!part_path.exists());
+        assert_eq!(fs::read(&existing_0).expect("read v0"), b"v0");
+        assert_eq!(fs::read(&existing_1).expect("read v1"), b"v1");
+        assert_eq!(fs::read(&saved).expect("read v2"), b"v2-new");
+        assert_no_part_files(&dst_dir);
     }
 }
