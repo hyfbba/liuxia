@@ -1,4 +1,5 @@
 pub mod config;
+pub mod crypto;
 pub mod net;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
