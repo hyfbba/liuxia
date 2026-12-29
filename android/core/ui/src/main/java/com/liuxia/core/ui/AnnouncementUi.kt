@@ -2,20 +2,14 @@ package com.liuxia.core.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -45,6 +39,9 @@ import androidx.compose.ui.window.DialogProperties
 import com.kyant.shapes.Capsule
 import com.kyant.shapes.RoundedCornerStyle
 import com.kyant.shapes.RoundedRectangle
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 data class LiuxiaAnnouncementItem(
     val id: Long,
@@ -55,9 +52,10 @@ data class LiuxiaAnnouncementItem(
     val updatedAt: String = ""
 )
 
-private val AnnouncementCardShape = RoundedRectangle(20.dp, RoundedCornerStyle.Continuous)
+private val AnnouncementCardShape = RoundedRectangle(18.dp, RoundedCornerStyle.Continuous)
 private val AnnouncementModalShape = RoundedRectangle(26.dp, RoundedCornerStyle.Continuous)
 private val AnnouncementPillShape = Capsule(RoundedCornerStyle.Continuous)
+private val LocalNoticeTimeFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 
 @Composable
 private fun announcementLevelStyle(level: String): Triple<String, Color, Color> {
@@ -84,12 +82,16 @@ private fun announcementLevelStyle(level: String): Triple<String, Color, Color> 
 private fun formatAnnouncementTime(raw: String): String {
     val clean = raw.trim()
     if (clean.isEmpty()) return "刚刚实时送达"
-    return clean.replace('T', ' ').removeSuffix("Z").take(16)
+    return runCatching {
+        Instant.parse(clean).atZone(ZoneId.systemDefault()).format(LocalNoticeTimeFmt)
+    }.getOrElse {
+        clean.replace('T', ' ').removeSuffix("Z").take(16)
+    }
 }
 
 /**
- * Compact Warm-Porcelain / Obsidian editorial announcement banner card with left accent rail,
- * urgency pill, unread count badge, and tap-to-open rich announcement reader sheet.
+ * Clean Warm-Porcelain / Obsidian editorial announcement banner card (zero clipped left vertical stripes),
+ * featuring tonal severity badge, live sync count, crisp title/excerpt, and tap-to-open rich reader sheet.
  */
 @Composable
 fun LiuxiaAnnouncementBanner(
@@ -101,88 +103,75 @@ fun LiuxiaAnnouncementBanner(
     val (levelLabel, fgColor, tintBg) = announcementLevelStyle(top.level)
 
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(AnnouncementCardShape)
-            .clickable(onClick = onClick),
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth(),
         shape = AnnouncementCardShape,
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(0.85.dp, fgColor.copy(alpha = 0.24f))
+        border = BorderStroke(0.85.dp, fgColor.copy(alpha = 0.22f))
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(IntrinsicSize.Min),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 15.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .width(4.dp)
-                    .fillMaxHeight()
-                    .background(fgColor)
-            )
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                Surface(
+                    shape = AnnouncementPillShape,
+                    color = tintBg
                 ) {
-                    Surface(
-                        shape = AnnouncementPillShape,
-                        color = tintBg
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(fgColor)
-                            )
-                            Text(
-                                text = levelLabel,
-                                color = fgColor,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-
                     Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Text(
-                            text = if (announcements.size > 1) "共 ${announcements.size} 条 · 查看" else "查看全文",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 11.5.sp
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(fgColor)
                         )
-                        Icon(
-                            imageVector = Icons.Rounded.ChevronRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp)
+                        Text(
+                            text = levelLabel,
+                            color = fgColor,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
 
-                Text(
-                    text = top.title.ifBlank { levelLabel },
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = if (announcements.size > 1) "共 ${announcements.size} 条 · 查看" else "查看全文",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 11.5.sp
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
 
+            Text(
+                text = top.title.ifBlank { levelLabel },
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            if (top.content.isNotBlank()) {
                 Text(
                     text = top.content,
                     style = MaterialTheme.typography.bodyMedium,

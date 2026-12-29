@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <cache-path name="processing_work" path="." />
-    <files-path name="app_files" path="." />
-    <external-files-path name="ext_downloads" path="Download" />
+    <cache-path name="processing_work" path="processing_work/" />
+    <cache-path name="transfer_temp" path="transfer_temp/" />
+    <external-files-path name="ext_downloads" path="Download/流匣/" />
 </paths>

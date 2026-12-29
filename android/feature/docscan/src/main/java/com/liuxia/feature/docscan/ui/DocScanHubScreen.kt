@@ -829,7 +829,11 @@ fun DocScanHubScreen(
                                     res.onSuccess { saved ->
                                         savedLocalInfo = saved.displayPath
                                         savedLocalUriStr = saved.uri?.toString()
-                                            ?: saved.file?.let { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it).toString() }
+                                            ?: saved.file?.let { f ->
+                                                runCatching {
+                                                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f).toString()
+                                                }.getOrNull()
+                                            }
                                         savedLocalMime = LocalMediaSaver.inferMimeType(file.name)
                                         statusText = "已永久保存到本地：${saved.displayPath}"
                                         Toast.makeText(context, "已保存到：${saved.displayPath}", Toast.LENGTH_LONG).show()
@@ -1063,7 +1067,7 @@ fun DocScanHubScreen(
                     if (wmStyle == WatermarkStyle.TILED) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("平铺间距", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("${wmSpacing.toInt()} px", style = MaterialTheme.typography.labelMedium)
+                            Text("${wmSpacing.toInt()} 像素", style = MaterialTheme.typography.labelMedium)
                         }
                         Slider(
                             value = wmSpacing,

@@ -26,6 +26,8 @@ const (
 	pairReqMaxPerMin = 10
 	wsPongWait       = 15 * time.Second
 	wsPingPeriod     = 6 * time.Second
+	maxPeersPerIP    = 24
+	maxTotalPeers    = 1024
 )
 
 type peerConn struct {
@@ -289,6 +291,21 @@ func NewHub(salt []byte, trustProxy bool) *Hub {
 }
 
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
+	clientIP := h.extractIP(r)
+	h.mu.RLock()
+	totalCount := len(h.peers)
+	ipCount := 0
+	for _, existing := range h.peers {
+		if existing.clientIP == clientIP {
+			ipCount++
+		}
+	}
+	h.mu.RUnlock()
+	if totalCount >= maxTotalPeers || ipCount >= maxPeersPerIP {
+		http.Error(w, `{"error":"当前网络信令连接数已达上限，请关闭多余窗口后重试"}`, http.StatusTooManyRequests)
+		return
+	}
+
 	conn, err := h.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -334,7 +351,6 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		osName = osName[:48]
 	}
 
-	clientIP := h.extractIP(r)
 	lanGroup := h.hashLAN(clientIP)
 
 	peer := &peerConn{

@@ -160,7 +160,12 @@ class OfflineLanHttpServer(
         pinCode = "%06d".format(SecureRandom().nextInt(1_000_000))
         val ss = ServerSocket()
         runCatching { ss.receiveBufferSize = SOCKET_BUF_BYTES }
-        ss.bind(null)
+        // Bind strictly to the resolved Wi-Fi LAN IPv4 address (never expose cleartext server on cellular/VPN interfaces)
+        runCatching {
+            ss.bind(java.net.InetSocketAddress(java.net.InetAddress.getByName(ip), 0))
+        }.onFailure {
+            ss.bind(null)
+        }
         serverSocket = ss
         // Elastic 4..32 worker pool prevents Chrome's speculative preconnect sockets from starving transfers
         val pool = ThreadPoolExecutor(

@@ -280,28 +280,39 @@ fun LiuxiaAppShell(
 
     val presenceGen = remember { java.util.concurrent.atomic.AtomicLong(0L) }
     val bgPresenceJob = remember { mutableStateOf<Job?>(null) }
+    var pendingRemoteDiagCmd by remember { mutableStateOf<RemoteDeviceCommand?>(null) }
+
+    suspend fun uploadRemoteDiagnosticBundle(cmd: RemoteDeviceCommand) {
+        val bundle = withContext(Dispatchers.IO) {
+            CrashLogStore.buildDiagnosticBundle(context, includeBreadcrumbs = true)
+        }
+        apiClient.submitOptInTelemetry(
+            appVersion = BuildConfig.VERSION_NAME,
+            versionCode = BuildConfig.VERSION_CODE,
+            brand = android.os.Build.BRAND,
+            model = android.os.Build.MODEL,
+            sdk = android.os.Build.VERSION.SDK_INT,
+            module = "remote_diag",
+            errorType = "AdminRequestedDiag",
+            rawStackTrace = bundle,
+            durationMs = 0L,
+            severity = "info",
+            userNote = cmd.message.ifBlank { "响应管理控制台远程诊断拉取" },
+            deviceHash = endpointStore.getDeviceHash()
+        )
+    }
 
     suspend fun handleRemoteCommands(commands: List<RemoteDeviceCommand>) {
         for (cmd in commands) {
             when (cmd.type) {
                 "request_diag" -> {
-                    val bundle = withContext(Dispatchers.IO) {
-                        CrashLogStore.buildDiagnosticBundle(context, includeBreadcrumbs = true)
+                    if (endpointStore.isTelemetryOptIn()) {
+                        uploadRemoteDiagnosticBundle(cmd)
+                    } else {
+                        withContext(Dispatchers.Main) {
+                            pendingRemoteDiagCmd = cmd
+                        }
                     }
-                    apiClient.submitOptInTelemetry(
-                        appVersion = BuildConfig.VERSION_NAME,
-                        versionCode = BuildConfig.VERSION_CODE,
-                        brand = android.os.Build.BRAND,
-                        model = android.os.Build.MODEL,
-                        sdk = android.os.Build.VERSION.SDK_INT,
-                        module = "remote_diag",
-                        errorType = "AdminRequestedDiag",
-                        rawStackTrace = bundle,
-                        durationMs = 0L,
-                        severity = "info",
-                        userNote = cmd.message.ifBlank { "响应管理控制台远程诊断拉取" },
-                        deviceHash = endpointStore.getDeviceHash()
-                    )
                 }
                 "toast_notice" -> {
                     if (cmd.message.isNotBlank()) {
@@ -353,16 +364,22 @@ fun LiuxiaAppShell(
     }
 
     // CRITICAL: Instant offline when user exits/closes/backgrounds the app (zero 120s ghost device!)
+    // Uses application-scoped coroutine so Activity ON_DESTROY never cancels the outgoing HTTP offline beacon,
+    // and skips teardown during configuration changes (rotation / theme switch).
     DisposableEffect(lifecycleOwner) {
+        val appScope = (context.applicationContext as? LiuxiaApplication)?.appScope
+            ?: kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
+                if ((context as? android.app.Activity)?.isChangingConfigurations == true) {
+                    return@LifecycleEventObserver
+                }
                 val stopGen = presenceGen.incrementAndGet()
                 bgPresenceJob.value?.cancel()
                 val disconnected = coordinator.sendOfflineAndPauseSignaling()
-                bgPresenceJob.value = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                bgPresenceJob.value = appScope.launch {
                     if (presenceGen.get() != stopGen) return@launch
                     if (disconnected) {
-                        // Belt-and-suspenders HTTP offline notification in case WS was not open yet
                         val offPayload = DevicePresenceCollector.collect(
                             context = context,
                             endpointStore = endpointStore,
@@ -371,7 +388,6 @@ fun LiuxiaAppShell(
                         )
                         apiClient.sendDevicePresence(offPayload)
                     } else {
-                        // Active background LAN/relay transfer genuinely running: reflect accurate state
                         val txPayload = DevicePresenceCollector.collect(
                             context = context,
                             endpointStore = endpointStore,
@@ -387,7 +403,7 @@ fun LiuxiaAppShell(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            bgPresenceJob.value?.cancel()
+            // Do NOT cancel bgPresenceJob here — Activity finish/destroy fires onDispose immediately after ON_STOP!
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
@@ -838,6 +854,39 @@ fun LiuxiaAppShell(
                     }
                     popupAnnouncement = null
                     manualAnnouncementSheetOpen = false
+                }
+            )
+        }
+
+        // Explicit user consent dialog when Admin requests remote diagnostic log while opt-in is off
+        pendingRemoteDiagCmd?.let { cmd ->
+            AlertDialog(
+                onDismissRequest = { pendingRemoteDiagCmd = null },
+                shape = LiuxiaCardDefaults.CardShape,
+                containerColor = MaterialTheme.colorScheme.surface,
+                title = { Text("收到诊断日志协助请求") },
+                text = {
+                    Text(
+                        text = "站点管理员请求拉取本机脱敏运行日志（仅含异常轨迹与设备型号，绝不含任何本地文件或隐私内容）。是否同意上传本次诊断日志？",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingRemoteDiagCmd = null }) { Text("拒绝") }
+                },
+                confirmButton = {
+                    LiuxiaPrimaryButton(
+                        text = "同意上传",
+                        onClick = {
+                            val target = cmd
+                            pendingRemoteDiagCmd = null
+                            scope.launch {
+                                uploadRemoteDiagnosticBundle(target)
+                                Toast.makeText(context, "已上传脱敏诊断日志", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    )
                 }
             )
         }

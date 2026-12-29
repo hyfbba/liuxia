@@ -357,7 +357,7 @@ fun ProfileScreen(
 
             LiuxiaSectionCard(
                 title = "主题风格、自定义配色与液态玻璃",
-                subtitle = "告别千篇一律的 AI 蓝，6 套质感主题 + 自由色相调色盘实时生效",
+                subtitle = "精选多套质感主题与自由色相调色盘，浅深模式实时切换",
                 leadingIcon = Icons.Rounded.Palette
             ) {
                 Text("浅色 / 深色模式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -484,7 +484,7 @@ fun ProfileScreen(
 
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text("色相（Hue）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("色相", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     Text("${customHue.toInt()}°", style = MaterialTheme.typography.labelMedium)
                                 }
                                 Box(
@@ -1204,9 +1204,16 @@ fun ProfileScreen(
     if (showUserFeedbackDialog) {
         AlertDialog(
             onDismissRequest = { if (!sendingFeedback) showUserFeedbackDialog = false },
+            shape = LiuxiaCardDefaults.CardShape,
+            containerColor = MaterialTheme.colorScheme.surface,
             title = { Text("提交产品建议与问题反馈") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Text(
                         "直达开发者管理控制台工单系统，帮助流匣持续打磨细节。",
                         style = MaterialTheme.typography.bodyMedium,
@@ -1224,7 +1231,8 @@ fun ProfileScreen(
                     LiuxiaTextField(
                         value = feedbackContent,
                         onValueChange = { feedbackContent = it.take(1000) },
-                        placeholder = "请描述遇到的问题或想要的新功能..."
+                        placeholder = "请描述遇到的问题或想要的新功能...",
+                        singleLine = false
                     )
                     LiuxiaTextField(
                         value = feedbackContact,

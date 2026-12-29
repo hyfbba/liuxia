@@ -1558,8 +1558,7 @@
   padding: 16px 18px;
   border-radius: var(--radius-sm);
   background: var(--surface-console);
-  border: 1px solid var(--border-hairline);
-  border-inline-start: 3px solid var(--ink-primary);
+  border: 1px solid var(--border-strong);
   display: grid;
   gap: 8px;
 }
@@ -3132,7 +3131,6 @@ dialog.native-modal-dialog {
   margin: auto;
   max-inline-size: calc(100vw - 24px);
   overflow: hidden;
-  opacity: 1;
 }
 
 dialog.native-modal-dialog[open] {
@@ -3144,14 +3142,20 @@ dialog.native-modal-dialog:modal {
   overscroll-behavior: contain;
 }
 
-dialog.native-modal-dialog::backdrop {
-  background: rgba(17, 18, 21, 0.56);
+dialog.native-modal-dialog[open]::backdrop {
+  background-color: rgba(17, 18, 21, 0.56);
   backdrop-filter: blur(4px);
-  overflow: hidden;
-  overscroll-behavior: contain;
+}
+
+@starting-style {
+  dialog.native-modal-dialog[open]::backdrop {
+    background-color: rgba(17, 18, 21, 0);
+    backdrop-filter: blur(0px);
+  }
 }
 
 .native-modal-shell {
+  inline-size: 100%;
   display: flex;
   flex-direction: column;
   max-block-size: 90dvh;

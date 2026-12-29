@@ -443,3 +443,64 @@ func TestTaiwanHKMacauOverseasCleaningAndBatchAndTrajectory(t *testing.T) {
 		t.Fatalf("expected 2 rows batch deleted, got %d", delCount)
 	}
 }
+
+func TestBotCrawlerFilteringAndTraditionalChinaNormalization(t *testing.T) {
+	botUAs := []string{
+		"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+		"Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+		"Mozilla/5.0 (Linux; Android 5.0) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36 (compatible; Bytespider)",
+		"curl/7.76.1",
+		"python-requests/2.31.0",
+		"Go-http-client/1.1",
+		"Mozilla/5.0 zgrab/0.x",
+		"CensysInspect/1.1",
+		"Mozilla/5.0 (compatible; GPTBot/1.0)",
+		"HeadlessChrome/124.0.0.0",
+	}
+	for _, ua := range botUAs {
+		if !IsAutomatedClient(ua) {
+			t.Fatalf("expected automated client for UA %q", ua)
+		}
+	}
+
+	humanUAs := []string{
+		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+		"Mozilla/5.0 (Linux; Android 15; M332BF) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+		"OkHttp/4.12.0",
+		"liuxia-android/1.3.6 (Android 15; arm64-v8a)",
+		"",
+	}
+	for _, ua := range humanUAs {
+		if IsAutomatedClient(ua) {
+			t.Fatalf("expected human/app client (not bot) for UA %q", ua)
+		}
+	}
+
+	if got := normalizeCountry("中華人民共和國"); got != "中国" {
+		t.Fatalf("expected 中国 for 中華人民共和國, got %q", got)
+	}
+	if got := normalizeCountry("中华人民共和国"); got != "中国" {
+		t.Fatalf("expected 中国 for 中华人民共和国, got %q", got)
+	}
+
+	db, err := store.Open(filepath.Join(t.TempDir(), "bot-filter.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() {
+		_, _ = db.SQL().Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+		_, _ = db.SQL().Exec(`PRAGMA journal_mode=DELETE;`)
+		_ = db.Close()
+	}()
+	svc := NewService(db)
+	svc.DisableRemoteGeoLookup()
+
+	svc.RecordEvent("34.77.250.30", "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", "web_visit", "desktop", "", "/", "")
+	svc.RecordEvent("60.205.223.8", "curl/7.76.1", "apk_download", "desktop", "1.3.5", "/dl/latest", "")
+	svc.RecordEvent("113.108.1.2", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0", "web_visit", "desktop", "", "/", "real-u1")
+
+	sum := svc.Summary(context.Background())
+	if sum.TotalEvents != 1 || sum.TotalUniqueUsers != 1 {
+		t.Fatalf("expected only 1 real human visit recorded (bots ignored), got %+v", sum)
+	}
+}

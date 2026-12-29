@@ -15,6 +15,7 @@ Thumbs.db
 # Go / Server
 server/liuxia-server
 server/liuxia-server.exe
+server/build/
 server/data/
 *.db
 *.db-shm

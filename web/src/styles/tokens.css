@@ -256,6 +256,8 @@ dialog {
   max-inline-size: min(560px, calc(100dvw - 32px));
   inline-size: 100%;
   max-block-size: calc(100dvh - 48px);
+  flex-direction: column;
+  overflow: hidden;
   opacity: 0;
   transition-property: opacity, transform, display, overlay;
   transition-duration: 0.24s;

@@ -1,5 +1,6 @@
 package com.liuxia.app
 
+import android.content.ContentResolver
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
@@ -178,6 +179,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
             else -> emptyList()
+        }.filter { uri ->
+            ShareIntentValidator.isSafeExternalShareUri(uri.scheme, uri.authority, packageName)
         }
         if (extracted.isNotEmpty()) {
             incomingShareUrisState.value = extracted
@@ -197,5 +200,24 @@ class MainActivity : ComponentActivity() {
         const val ACTION_SCAN_TRANSFER = "com.liuxia.app.action.SCAN_TRANSFER"
         const val ACTION_DOC_STUDIO = "com.liuxia.app.action.DOC_STUDIO"
         const val ACTION_TRANSFER = "com.liuxia.app.action.TRANSFER"
+    }
+}
+
+object ShareIntentValidator {
+    /**
+     * Strictly accepts external `content://` URIs while rejecting `file://` URIs and self-owned
+     * FileProvider URIs so malicious apps cannot trick MainActivity into reading internal app data.
+     */
+    fun isSafeExternalShareUri(scheme: String?, authority: String?, ownPackageName: String): Boolean {
+        if (!scheme.equals(ContentResolver.SCHEME_CONTENT, ignoreCase = true)) {
+            return false
+        }
+        val auth = authority?.trim().orEmpty()
+        if (auth.isEmpty()) return false
+        val ownProvider = "${ownPackageName.trim()}.fileprovider"
+        if (auth.equals(ownProvider, ignoreCase = true)) {
+            return false
+        }
+        return true
     }
 }

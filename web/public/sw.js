@@ -1,4 +1,4 @@
-const CACHE_NAME = 'liuxia-static-v1';
+const CACHE_NAME = 'liuxia-static-v2';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -21,8 +21,13 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  // Never intercept API, downloads, SSE streams, or admin panel
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/dl/') || url.pathname.startsWith('/admin')) {
+  // Never intercept API, downloads, SSE streams, robots.txt, or admin panel
+  if (
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/dl/') ||
+    url.pathname.startsWith('/admin') ||
+    url.pathname === '/robots.txt'
+  ) {
     return;
   }
   // Cache-first ONLY for immutable Vite-hashed static assets

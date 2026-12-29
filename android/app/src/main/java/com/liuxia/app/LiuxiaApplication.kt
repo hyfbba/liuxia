@@ -29,7 +29,7 @@ class LiuxiaApplication : Application() {
     lateinit var ocrRootDir: File
         private set
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -73,6 +74,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -252,6 +254,7 @@ private fun Modifier.liquidInteractiveHighlight(
     isDark: Boolean,
     isRtl: Boolean,
     maxIdx: Float,
+    padPx: Float,
     tabWidthPx: Float,
     controller: LiquidDockController,
     panelOffsetProvider: () -> Float
@@ -275,7 +278,7 @@ private fun Modifier.liquidInteractiveHighlight(
             )
             if (shader != null) {
                 val visualPos = if (isRtl) (maxIdx - controller.pos) else controller.pos
-                val centerX = ((visualPos + 0.5f) * tabWidthPx + panelOffsetProvider()).fastCoerceIn(0f, size.width)
+                val centerX = (padPx + (visualPos + 0.5f) * tabWidthPx + panelOffsetProvider()).fastCoerceIn(0f, size.width)
                 val centerY = size.height * 0.5f
                 val radius = (size.minDimension * 1.55f).coerceAtLeast(1f)
                 val spotColor = Color.White.copy(alpha = (if (isDark) 0.22f else 0.16f) * p)
@@ -400,28 +403,30 @@ fun LiquidGlassBottomBar(
     }
 
     val containerColor = if (isDark) {
-        Color(0xFF18181C).copy(alpha = 0.56f)
+        Color(0xFF18181C).copy(alpha = 0.68f)
     } else {
-        Color(0xFFFCFCFD).copy(alpha = 0.58f)
+        Color(0xFFFFFFFF).copy(alpha = 0.76f)
     }
-    val baseTabInk = if (isDark) Color(0xFFE4E4E7).copy(alpha = 0.72f) else Color(0xFF18181B).copy(alpha = 0.66f)
+    val outerHairline = if (isDark) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.09f)
+    val baseTabInk = palette.glassInactiveContent
     val accentColor = palette.glassActiveContent
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 10.dp),
+            .displayCutoutPadding()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(62.dp),
+                .height(58.dp),
             contentAlignment = Alignment.CenterStart
         ) {
             val totalWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
-            val padPx = with(density) { 4.dp.toPx() }
+            val padPx = with(density) { 5.dp.toPx() }
             val innerWidthPx = (totalWidthPx - padPx * 2f).coerceAtLeast(1f)
             val tabWidthPx = (innerWidthPx / tabCount).coerceAtLeast(1f)
             val tabWidthDp = with(density) { tabWidthPx.toDp() }
@@ -432,7 +437,7 @@ fun LiquidGlassBottomBar(
                 maxPanelSwayPx * fraction.sign * EaseOut.transform(abs(fraction))
             }
 
-            // LAYER 1: Authentic iOS 26 Continuous-Curvature Frosted Liquid Glass Capsule + Clipped AGSL Sheen
+            // LAYER 1: Authentic iOS 26 Continuous-Curvature Frosted Liquid Glass Capsule + Crisp Specular Hairline Rim
             Row(
                 modifier = Modifier
                     .graphicsLayer { translationX = panelOffsetPxProvider() }
@@ -449,34 +454,39 @@ fun LiquidGlassBottomBar(
                             )
                         },
                         highlight = {
-                            Highlight.Default.copy(alpha = if (isDark) 0.34f else 0.62f)
+                            Highlight.Default.copy(alpha = if (isDark) 0.34f else 0.56f)
                         },
                         shadow = {
+                            // Explicit color alpha required because Kyant0 Shadow default color is already 10% black!
                             Shadow(
-                                radius = 18.dp,
-                                alpha = if (isDark) 0.38f else 0.12f
+                                radius = 22.dp,
+                                offset = DpOffset(0.dp, 6.dp),
+                                color = Color.Black.copy(alpha = if (isDark) 0.46f else 0.14f),
+                                alpha = 1f
                             )
                         },
                         layerBlock = {
                             val p = controller.press
-                            val scale = lerp(1f, 1f + 12f.dp.toPx() / size.width.coerceAtLeast(1f), p)
+                            val scale = lerp(1f, 1f + 10f.dp.toPx() / size.width.coerceAtLeast(1f), p)
                             scaleX = scale
                             scaleY = scale
                         },
                         onDrawSurface = { drawRect(containerColor) }
                     )
+                    .border(0.75.dp, outerHairline, ContinuousLiquidCapsule)
                     .liquidInteractiveHighlight(
                         shader = highlightShader,
                         isDark = isDark,
                         isRtl = isRtl,
                         maxIdx = maxIdx,
+                        padPx = padPx,
                         tabWidthPx = tabWidthPx,
                         controller = controller,
                         panelOffsetProvider = panelOffsetPxProvider
                     )
-                    .height(62.dp)
+                    .height(58.dp)
                     .fillMaxWidth()
-                    .padding(4.dp)
+                    .padding(5.dp)
                     .pointerInput(tabCount, tabWidthPx, touchSlop, isRtl) {
                         val dragActivationSlop = (touchSlop * 0.45f).coerceAtLeast(6f)
                         awaitEachGesture {
@@ -633,13 +643,14 @@ fun LiquidGlassBottomBar(
                             isDark = isDark,
                             isRtl = isRtl,
                             maxIdx = maxIdx,
+                            padPx = padPx,
                             tabWidthPx = tabWidthPx,
                             controller = controller,
                             panelOffsetProvider = panelOffsetPxProvider
                         )
-                        .height(62.dp)
+                        .height(58.dp)
                         .fillMaxWidth()
-                        .padding(4.dp)
+                        .padding(5.dp)
                         .graphicsLayer(colorFilter = ColorFilter.tint(accentColor)),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -654,10 +665,12 @@ fun LiquidGlassBottomBar(
                 }
             }
 
-            // LAYER 3: Floating iOS 26 Continuous-Capsule Water Droplet Lens (Crisp Resting Pill + Optical Fluid Refraction in Motion!)
+            // LAYER 3: Floating iOS 26 Continuous-Capsule Water Droplet Lens
+            // At rest (p = 0): zero muddy drop shadow, crisp theme-tinted capsule outline & clean silhouette.
+            // In motion (p > 0): blooms into crystal-clear refracting water droplet with chromatic dispersion!
             Box(
                 modifier = Modifier
-                    .padding(horizontal = 4.dp)
+                    .padding(horizontal = 5.dp)
                     .graphicsLayer {
                         val visualPos = if (isRtl) (maxIdx - controller.pos) else controller.pos
                         translationX = visualPos * tabWidthPx + panelOffsetPxProvider()
@@ -676,13 +689,18 @@ fun LiquidGlassBottomBar(
                         },
                         highlight = {
                             val p = controller.press
-                            Highlight.Default.copy(alpha = (0.38f + 0.62f * p).coerceAtMost(1f))
+                            Highlight.Default.copy(
+                                alpha = if (isDark) (0.28f + 0.72f * p) else (0.16f + 0.84f * p)
+                            )
                         },
                         shadow = {
+                            // Strictly 0 shadow at rest so NO fuzzy dark smudge spills below the active tab!
                             val p = controller.press
                             Shadow(
-                                radius = 14.dp,
-                                alpha = (0.06f + p * 0.84f).coerceAtMost(0.92f)
+                                radius = 16.dp,
+                                offset = DpOffset(0.dp, 4.dp),
+                                color = Color.Black.copy(alpha = if (isDark) 0.42f else 0.16f),
+                                alpha = p
                             )
                         },
                         innerShadow = {
@@ -698,15 +716,20 @@ fun LiquidGlassBottomBar(
                         },
                         onDrawSurface = {
                             val p = controller.press
-                            // Sleek iOS 26 frosted active capsule at rest -> crystal-clear refracting water droplet in motion!
+                            // Crisp subtle theme-coordinated tint at rest (never murky dark-grey over the icon)
                             drawRect(
-                                color = if (isDark) Color.White.copy(alpha = 0.145f) else Color.Black.copy(alpha = 0.08f),
-                                alpha = 1f - p
+                                color = palette.glassDropletTint,
+                                alpha = (1f - p).coerceIn(0f, 1f)
                             )
-                            drawRect(Color.Black.copy(alpha = 0.02f * p))
+                            drawRect(Color.Black.copy(alpha = 0.015f * p))
                         }
                     )
-                    .height(54.dp)
+                    .border(
+                        width = 0.75.dp,
+                        color = palette.glassActiveBorder.copy(alpha = (1f - controller.press).coerceIn(0f, 1f) * 0.85f),
+                        shape = ContinuousLiquidCapsule
+                    )
+                    .height(48.dp)
                     .width(tabWidthDp)
             )
         }

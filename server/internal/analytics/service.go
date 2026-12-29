@@ -179,8 +179,45 @@ func (s *Service) RecordEvent(ip, userAgent, eventType, clientType, appVersion, 
 	s.RecordEventWithMeta(ip, userAgent, eventType, clientType, appVersion, path, visitorSeed, VisitMeta{})
 }
 
+// IsAutomatedClient identifies search engines, AI crawlers, vulnerability scanners, and CLI HTTP probes
+// so they do not pollute real visitor counts, geographic heatmaps, or APK download metrics.
+// Native LiuXia Android clients (OkHttp / liuxia-android) and standard browsers always return false.
+func IsAutomatedClient(userAgent string) bool {
+	ua := strings.TrimSpace(userAgent)
+	if ua == "" {
+		return false
+	}
+	l := strings.ToLower(ua)
+	// Never filter our own Android client
+	if strings.Contains(l, "liuxia-android") || strings.Contains(l, "okhttp") {
+		return false
+	}
+	botTokens := []string{
+		"googlebot", "bingbot", "bingpreview", "baiduspider", "bytespider", "sogou",
+		"360spider", "yisouspider", "petalbot", "yandex", "duckduckbot", "applebot",
+		"gptbot", "claudebot", "anthropic-ai", "ccbot", "oai-searchbot", "perplexitybot",
+		"semrush", "ahrefs", "mj12bot", "dotbot", "screaming frog", "slurp",
+		"facebookexternalhit", "twitterbot", "linkedinbot", "slackbot", "telegrambot", "discordbot",
+		"headlesschrome", "phantomjs", "selenium", "playwright", "puppeteer",
+		"curl/", "wget/", "python-requests", "python-urllib", "aiohttp/", "httpx/",
+		"go-http-client", "java/", "apache-httpclient", "libwww-perl", "scrapy",
+		"zgrab", "masscan", "censys", "shodan", "nuclei", "nikto", "sqlmap", "nmap",
+		"postmanruntime", "insomnia/", "uptime", "statuscake", "pingdom", "google-safety",
+		"bot/", "; bot", "spider/", "crawler",
+	}
+	for _, tok := range botTokens {
+		if strings.Contains(l, tok) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) RecordEventWithMeta(ip, userAgent, eventType, clientType, appVersion, path, visitorSeed string, meta VisitMeta) {
 	if s == nil || s.db == nil {
+		return
+	}
+	if IsAutomatedClient(userAgent) {
 		return
 	}
 	cleanIP := strings.TrimSpace(ip)
@@ -1096,6 +1133,7 @@ func normalizeCountry(raw string) string {
 	l := strings.ToLower(s)
 	switch l {
 	case "china", "cn", "prc", "中国", "中国大陆", "中国台湾", "中国香港", "中国澳门",
+		"中华人民共和国", "中華人民共和國",
 		"taiwan", "台湾", "台湾省", "hong kong", "香港", "香港特别行政区", "macau", "macao", "澳门", "澳门特别行政区":
 		return "中国"
 	case "united states", "usa", "us", "united states of america":

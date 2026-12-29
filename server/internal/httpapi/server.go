@@ -440,7 +440,11 @@ func NewHandler(deps Deps) http.Handler {
 		geo := geoLookupFn(ip)
 		dev, changed := presenceHub.Upsert(in, ip, r.UserAgent(), geo)
 
-		ch, _, unsub := publicPush.Subscribe(dev.DeviceID)
+		ch, _, unsub, allowed := publicPush.TrySubscribeWithCap(dev.DeviceID, ip, 16, 512)
+		if !allowed {
+			writeError(w, http.StatusTooManyRequests, "当前网络并发实时连接数已达上限，请关闭多余标签页后重试")
+			return
+		}
 		defer func() {
 			remaining := unsub()
 			if remaining == 0 && (deps.Signaling == nil || !deps.Signaling.HasActiveDevice(dev.DeviceID)) {
@@ -537,6 +541,7 @@ func NewHandler(deps Deps) http.Handler {
 				return
 			}
 			liveHub.Publish("feedback", "收到新用户反馈", fmt.Sprintf("#%d · %s", created.ID, clipRunes(created.Content, 36)), "info")
+			liveHub.BroadcastFrame("data_invalidate", map[string]any{"scopes": []string{"feedback", "dashboard"}})
 			if deps.Alerts != nil {
 				deps.Alerts.NotifyAsync("feedback", "收到新的用户反馈工单", fmt.Sprintf("编号 #%d（%s）\n内容：%s\n来源：%s %s", created.ID, created.Category, clipRunes(created.Content, 120), created.Province, created.ClientType))
 			}
@@ -706,7 +711,7 @@ func NewHandler(deps Deps) http.Handler {
 				writeError(w, http.StatusInternalServerError, "读取安装包失败")
 				return
 			}
-			if isInitialDownloadRequest(r) {
+			if isInitialDownloadRequest(r) && !analytics.IsAutomatedClient(r.UserAgent()) {
 				recordUsage(r, "apk_download", "", rel.VersionName, "")
 				liveHub.Publish("download", "安装包拉取下载", fmt.Sprintf("v%s (%s) · %s", rel.VersionName, rel.ABI, extractClientIP(r, deps.Config.TrustProxy)), "success")
 			}
@@ -728,7 +733,7 @@ func NewHandler(deps Deps) http.Handler {
 				writeError(w, http.StatusInternalServerError, "读取安装包失败")
 				return
 			}
-			if isInitialDownloadRequest(r) {
+			if isInitialDownloadRequest(r) && !analytics.IsAutomatedClient(r.UserAgent()) {
 				recordUsage(r, "apk_download", "", rel.VersionName, "")
 				liveHub.Publish("download", "安装包拉取下载", fmt.Sprintf("v%s (%s) · %s", rel.VersionName, rel.ABI, extractClientIP(r, deps.Config.TrustProxy)), "success")
 			}
@@ -889,6 +894,7 @@ func NewHandler(deps Deps) http.Handler {
 			}
 			recordUsage(r, "diagnostic_upload", "android", rep.AppVersion, strings.TrimSpace(rep.DeviceHash))
 			liveHub.Publish("diagnostic", "收到客户端诊断上报", fmt.Sprintf("%s · %s (%s)", saved.Category, saved.ErrorType, rep.AppVersion), "warn")
+			liveHub.BroadcastFrame("data_invalidate", map[string]any{"scopes": []string{"crashes", "dashboard"}})
 			if deps.Alerts != nil && (saved.Severity == "fatal" || saved.Severity == "error") {
 				deps.Alerts.NotifyAsync("crash", "客户端上报异常诊断日志", fmt.Sprintf("版本：%s | 机型：%s %s\n分类：%s | 错误：%s\n结论：%s", rep.AppVersion, rep.DeviceBrand, rep.DeviceModel, saved.Category, saved.ErrorType, saved.DiagnosisSummary))
 			}
@@ -2448,13 +2454,13 @@ func NewHandler(deps Deps) http.Handler {
 		mux.Handle("/", spaFileServer(deps.Config.WebDir))
 	}
 
-	// Enforce IP blocklist on public API & signaling routes while never locking out /api/v1/admin/* or /api/v1/health
+	// Enforce IP blocklist on public API, signaling & APK download routes while never locking out /api/v1/admin/* or /api/v1/health
 	var root http.Handler = mux
 	if deps.Blocklist != nil {
 		prev := root
 		root = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			p := r.URL.Path
-			if !strings.HasPrefix(p, "/api/v1/admin/") && p != "/api/v1/health" && strings.HasPrefix(p, "/api/") {
+			if !strings.HasPrefix(p, "/api/v1/admin/") && p != "/api/v1/health" && (strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/dl/")) {
 				ip := extractClientIP(r, deps.Config.TrustProxy)
 				if deps.Blocklist.IsBlocked(ip) {
 					writeError(w, http.StatusForbidden, "当前网络地址已被站点管理员限制访问")
@@ -2465,7 +2471,7 @@ func NewHandler(deps Deps) http.Handler {
 		})
 	}
 
-	return securityHeaders(root)
+	return securityHeaders(csrfSameOriginGuard(root))
 }
 
 func isInitialDownloadRequest(r *http.Request) bool {
@@ -2488,7 +2494,7 @@ func serveReleaseAPK(w http.ResponseWriter, r *http.Request, svc *release.Servic
 		writeError(w, http.StatusInternalServerError, "读取安装包信息失败")
 		return
 	}
-	if isInitialDownloadRequest(r) {
+	if isInitialDownloadRequest(r) && !analytics.IsAutomatedClient(r.UserAgent()) {
 		svc.IncrementDownload(r.Context(), rel.ID)
 	}
 	dlName := fmt.Sprintf("liuxia-v%s-%s.apk", rel.VersionName, rel.ABI)

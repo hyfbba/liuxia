@@ -7,38 +7,61 @@ import (
 
 type publicSub struct {
 	deviceID string
+	ip       string
 	ch       chan SSEFrame
 }
 
 // PublicPushHub fans out sub-second live updates (announcements, release versions, remote notices)
-// to open website tabs over SSE and tracks per-device active tab counts strictly in RAM (0 disk bytes).
+// to open website tabs over SSE and tracks per-device and per-IP active stream counts strictly in RAM (0 disk bytes).
 type PublicPushHub struct {
 	mu       sync.RWMutex
 	subs     map[*publicSub]struct{}
 	byDevice map[string]map[*publicSub]struct{}
+	byIP     map[string]map[*publicSub]struct{}
 }
 
 func NewPublicPushHub() *PublicPushHub {
 	return &PublicPushHub{
 		subs:     make(map[*publicSub]struct{}),
 		byDevice: make(map[string]map[*publicSub]struct{}),
+		byIP:     make(map[string]map[*publicSub]struct{}),
 	}
 }
 
-// Subscribe registers a live public SSE stream for deviceID and returns:
-// (frame channel, active tab count for deviceID, unsubscribe callback returning remaining count).
+// Subscribe registers a live public SSE stream without IP caps (used by internal callers/tests).
 func (h *PublicPushHub) Subscribe(deviceID string) (<-chan SSEFrame, int, func() int) {
+	ch, count, unsub, _ := h.TrySubscribeWithCap(deviceID, "", 0, 0)
+	return ch, count, unsub
+}
+
+// TrySubscribeWithCap atomically enforces per-IP and global concurrent SSE limits to prevent Slowloris/FD exhaustion.
+func (h *PublicPushHub) TrySubscribeWithCap(deviceID, ip string, maxPerIP, maxGlobal int) (<-chan SSEFrame, int, func() int, bool) {
 	sub := &publicSub{
 		deviceID: deviceID,
+		ip:       ip,
 		ch:       make(chan SSEFrame, 32),
 	}
 	h.mu.Lock()
+	if maxGlobal > 0 && len(h.subs) >= maxGlobal {
+		h.mu.Unlock()
+		return nil, 0, func() int { return 0 }, false
+	}
+	if maxPerIP > 0 && ip != "" && len(h.byIP[ip]) >= maxPerIP {
+		h.mu.Unlock()
+		return nil, 0, func() int { return 0 }, false
+	}
 	h.subs[sub] = struct{}{}
 	if deviceID != "" {
 		if h.byDevice[deviceID] == nil {
 			h.byDevice[deviceID] = make(map[*publicSub]struct{})
 		}
 		h.byDevice[deviceID][sub] = struct{}{}
+	}
+	if ip != "" {
+		if h.byIP[ip] == nil {
+			h.byIP[ip] = make(map[*publicSub]struct{})
+		}
+		h.byIP[ip][sub] = struct{}{}
 	}
 	count := len(h.byDevice[deviceID])
 	h.mu.Unlock()
@@ -56,11 +79,17 @@ func (h *PublicPushHub) Subscribe(deviceID string) (<-chan SSEFrame, int, func()
 					delete(h.byDevice, deviceID)
 				}
 			}
+			if ip != "" && h.byIP[ip] != nil {
+				delete(h.byIP[ip], sub)
+				if len(h.byIP[ip]) == 0 {
+					delete(h.byIP, ip)
+				}
+			}
 			h.mu.Unlock()
 		})
 		return remaining
 	}
-	return sub.ch, count, unsub
+	return sub.ch, count, unsub, true
 }
 
 func (h *PublicPushHub) HasActiveDevice(deviceID string) bool {

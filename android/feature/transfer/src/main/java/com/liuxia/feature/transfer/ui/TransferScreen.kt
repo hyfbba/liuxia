@@ -74,6 +74,9 @@ import androidx.core.content.FileProvider
 import com.liuxia.core.common.LocalMediaSaver
 import com.liuxia.core.common.SafeFileNames
 import com.liuxia.core.network.AnnouncementDto
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import com.liuxia.core.ui.LocalLiuxiaDarkTheme
 import com.liuxia.core.ui.LiuxiaAnnouncementBanner
 import com.liuxia.core.ui.LiuxiaAnnouncementItem
 import com.liuxia.core.ui.LiuxiaCardDefaults
@@ -208,9 +211,11 @@ fun TransferScreen(
     ) {
         // Editorial Page Header
         item {
+            val isDark = LocalLiuxiaDarkTheme.current
+            val warningInk = if (isDark) Color(0xFFFBBF24) else LiuxiaColors.Warning
             LiuxiaPageHeader(
                 title = "跨端快传",
-                subtitle = "默认严格局域网点对点直连，不消耗云服务器流量",
+                subtitle = "默认局域网直连，不消耗云服务器流量",
                 trailing = {
                     LiuxiaStatusPill(
                         text = when (state.channelMode) {
@@ -218,7 +223,11 @@ fun TransferScreen(
                             AndroidChannelMode.RELAY_ZERO_DISK -> "跨网转发（${SafeFileNames.formatBytes(state.serverRelayBytes)}）"
                             AndroidChannelMode.LAN_FAILED -> "已拦截服务器流量"
                             AndroidChannelMode.CONNECTING -> "协商直连中"
-                            AndroidChannelMode.IDLE -> if (state.offlineLanUrl != null) "纯内网直连中" else "等待连接"
+                            AndroidChannelMode.IDLE -> when {
+                                state.offlineLanUrl != null -> "纯内网直连中"
+                                state.myPairCode.isBlank() -> "连接信令中"
+                                else -> "等待连接"
+                            }
                         },
                         containerColor = when (state.channelMode) {
                             AndroidChannelMode.LAN_WEBRTC -> MaterialTheme.colorScheme.secondaryContainer
@@ -229,7 +238,7 @@ fun TransferScreen(
                         contentColor = when (state.channelMode) {
                             AndroidChannelMode.LAN_WEBRTC -> MaterialTheme.colorScheme.onSecondaryContainer
                             AndroidChannelMode.RELAY_ZERO_DISK -> MaterialTheme.colorScheme.onSecondaryContainer
-                            AndroidChannelMode.LAN_FAILED, AndroidChannelMode.CONNECTING -> MaterialTheme.colorScheme.tertiary
+                            AndroidChannelMode.LAN_FAILED, AndroidChannelMode.CONNECTING -> warningInk
                             AndroidChannelMode.IDLE -> if (state.offlineLanUrl != null) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
                         },
                         showDot = isConnected || state.offlineLanUrl != null
@@ -417,7 +426,7 @@ fun TransferScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (isConnected) {
                         LiuxiaPrimaryButton(
-                            text = "推送千兆 TCP 直连",
+                            text = "推送千兆极速直连",
                             icon = Icons.Rounded.WifiTethering,
                             onClick = { coordinator.pushLanTurboToPeer() },
                             onDarkSurface = true,
@@ -525,6 +534,7 @@ fun TransferScreen(
                             value = pairCodeInput,
                             onValueChange = { pairCodeInput = it.filter(Char::isDigit).take(6) },
                             placeholder = "输入 6 位数字配对码",
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             modifier = Modifier.weight(1f)
                         )
                         LiuxiaPrimaryButton(

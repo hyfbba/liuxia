@@ -85,7 +85,7 @@ class CacheGovernance(
                 val name = f.name
                 val shouldDelete = when {
                     name.endsWith(".downloading", ignoreCase = true) || name.endsWith(".part", ignoreCase = true) -> true
-                    name == SHARE_APK_NAME -> (now - f.lastModified()) >= shareApkMaxAgeMs
+                    name == SHARE_APK_NAME || name == SHARE_APKS_NAME -> (now - f.lastModified()) >= shareApkMaxAgeMs
                     else -> {
                         val match = UPDATE_APK_REGEX.matchEntire(name)
                         val ver = match?.groupValues?.getOrNull(1)?.toIntOrNull()
@@ -183,5 +183,6 @@ class CacheGovernance(
     companion object {
         private val UPDATE_APK_REGEX = Regex("""^liuxia-update-(\d+)-.+\.apk$""", RegexOption.IGNORE_CASE)
         private const val SHARE_APK_NAME = "流匣_分享安装包.apk"
+        private const val SHARE_APKS_NAME = "流匣_完整安装包.apks"
     }
 }

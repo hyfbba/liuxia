@@ -107,8 +107,8 @@ fun VaultAndToolsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var vaultPassword by rememberSaveable { mutableStateOf("") }
-    var vaultPasswordConfirm by rememberSaveable { mutableStateOf("") }
+    var vaultPassword by remember { mutableStateOf("") }
+    var vaultPasswordConfirm by remember { mutableStateOf("") }
     var showVaultPassword by remember { mutableStateOf(false) }
     var pendingEncryptUriStr by rememberSaveable { mutableStateOf<String?>(null) }
     val pendingEncryptUri = remember(pendingEncryptUriStr) { pendingEncryptUriStr?.let(Uri::parse) }
@@ -124,7 +124,7 @@ fun VaultAndToolsScreen(
     var expectedHashInput by rememberSaveable { mutableStateOf("") }
     var qrModeWifi by rememberSaveable { mutableStateOf(false) }
     var wifiSsid by rememberSaveable { mutableStateOf("") }
-    var wifiPassword by rememberSaveable { mutableStateOf("") }
+    var wifiPassword by remember { mutableStateOf("") }
     var qrInput by rememberSaveable { mutableStateOf("") }
     var qrPreview by remember { mutableStateOf<Bitmap?>(null) }
 
@@ -770,7 +770,7 @@ fun VaultAndToolsScreen(
                     LiuxiaTextField(
                         value = wifiSsid,
                         onValueChange = { wifiSsid = it },
-                        placeholder = "输入 Wi-Fi 名称（SSID）"
+                        placeholder = "输入 Wi-Fi 名称"
                     )
                     LiuxiaTextField(
                         value = wifiPassword,

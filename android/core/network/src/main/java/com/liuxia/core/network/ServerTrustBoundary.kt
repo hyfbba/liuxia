@@ -24,13 +24,13 @@ class LanSafeCleartextInterceptor : Interceptor {
             throw IOException("安全拦截：公网地址仅允许 HTTPS/WSS 加密连接（${url.host}）")
         }
         val resp = chain.proceed(req)
-        if (resp.isRedirect && !ServerTrustBoundary.isCleartextHostAllowed(url.host)) {
+        if (resp.isRedirect && !ServerTrustBoundary.isPrivateOrSensitiveRedirectHost(url.host)) {
             val loc = resp.header("Location")
             if (!loc.isNullOrBlank()) {
                 val target = url.resolve(loc)
-                if (target != null && ServerTrustBoundary.isCleartextHostAllowed(target.host)) {
+                if (target != null && ServerTrustBoundary.isPrivateOrSensitiveRedirectHost(target.host)) {
                     resp.close()
-                    throw IOException("安全拦截：禁止公网地址重定向到内网目标（${target.host}）")
+                    throw IOException("安全拦截：禁止公网地址重定向到内网或敏感地址（${target.host}）")
                 }
             }
         }
@@ -117,6 +117,35 @@ class ServerTrustBoundary(
                 octets[0] == 172 && octets[1] in 16..31 -> true
                 else -> false
             }
+        }
+
+        /**
+         * Defense-in-depth SSRF redirect filter: rejects loopback, RFC1918 LAN, link-local / cloud metadata
+         * (169.254.0.0/16, 100.64.0.0/10 including Aliyun 100.100.100.200), unspecified (0.0.0.0 / ::),
+         * and IPv6 link-local (fe80::) or unique-local (fc00::/fd00::) hosts.
+         */
+        fun isPrivateOrSensitiveRedirectHost(host: String): Boolean {
+            if (isCleartextHostAllowed(host)) return true
+            val h = host.trim().lowercase().removeSurrounding("[", "]")
+            if (h.isEmpty() || h == "::" || h.endsWith(".local") || h.endsWith(".internal")) return true
+            if (h.startsWith("fe80:") || h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb") ||
+                h.startsWith("fc") || h.startsWith("fd")
+            ) {
+                return true
+            }
+            val parts = h.split('.')
+            if (parts.size == 4) {
+                val octets = parts.map { it.toIntOrNull() ?: return false }
+                if (octets.any { it !in 0..255 }) return false
+                return when {
+                    octets[0] == 0 -> true
+                    octets[0] == 127 -> true
+                    octets[0] == 169 && octets[1] == 254 -> true
+                    octets[0] == 100 && octets[1] in 64..127 -> true
+                    else -> false
+                }
+            }
+            return false
         }
     }
 }

@@ -302,7 +302,12 @@ class TransferCoordinator(
         foregroundActive.set(false)
         autoReconnectJob?.cancel()
         autoReconnectJob = null
-        if (hasActiveBackgroundTransfer()) {
+        val curMode = _uiState.value.channelMode
+        if (hasActiveBackgroundTransfer() ||
+            curMode == AndroidChannelMode.CONNECTING ||
+            curMode == AndroidChannelMode.LAN_WEBRTC ||
+            curMode == AndroidChannelMode.RELAY_ZERO_DISK
+        ) {
             return false
         }
         val devId = endpointStore.getDeviceHash()
@@ -310,6 +315,8 @@ class TransferCoordinator(
             signalClient.send(RealtimePushParser.encodeClientOfflineFrame(devId))
         }
         signalingConnected.set(false)
+        // Reset reconnect throttle so returning from SAF picker / permission sheet reconnects IMMEDIATELY!
+        lastReconnectAttemptMs.set(0L)
         signalClient.disconnect()
         return true
     }
@@ -1434,10 +1441,11 @@ class TransferCoordinator(
             },
             listener = transportListener
         )
-        webRtcEngine = rtc
-        webRtcSessionId = sessionId
         runCatching {
+            // Initialize peerConnection BEFORE exposing webRtcEngine to the WS reader thread so early SDP_OFFER is never dropped!
             rtc.start(initiator, _uiState.value.strictLanOnly)
+            webRtcEngine = rtc
+            webRtcSessionId = sessionId
             if (!initiator) {
                 pendingRemoteOffer?.takeIf { it.first == sessionId }?.let { (_, offer) ->
                     pendingRemoteOffer = null
@@ -1451,6 +1459,7 @@ class TransferCoordinator(
             }
             queuedIce.forEach { rtc.onRemoteIce(it) }
         }.onFailure {
+            runCatching { rtc.close() }
             handleLanFailure()
             return
         }

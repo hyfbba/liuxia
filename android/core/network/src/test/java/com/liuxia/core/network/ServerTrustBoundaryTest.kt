@@ -71,4 +71,18 @@ class ServerTrustBoundaryTest {
         assertTrue("expected IOException security block, got $thrown", thrown is IOException)
         assertTrue(thrown?.message?.contains("HTTPS") == true)
     }
+
+    @Test
+    fun blocksLinkLocalMetadataAndUnspecifiedHostsAgainstRedirectSsrf() {
+        assertTrue(ServerTrustBoundary.isPrivateOrSensitiveRedirectHost("169.254.169.254"))
+        assertTrue(ServerTrustBoundary.isPrivateOrSensitiveRedirectHost("0.0.0.0"))
+        assertTrue(ServerTrustBoundary.isPrivateOrSensitiveRedirectHost("fe80::1"))
+        assertTrue(ServerTrustBoundary.isPrivateOrSensitiveRedirectHost("fc00::1"))
+        assertTrue(ServerTrustBoundary.isPrivateOrSensitiveRedirectHost("fd12:3456::1"))
+        assertTrue(ServerTrustBoundary.isPrivateOrSensitiveRedirectHost("100.100.100.200"))
+        assertTrue(ServerTrustBoundary.isPrivateOrSensitiveRedirectHost("127.0.0.1"))
+        assertTrue(ServerTrustBoundary.isPrivateOrSensitiveRedirectHost("192.168.1.1"))
+        assertFalse(ServerTrustBoundary.isPrivateOrSensitiveRedirectHost("bbaai.top"))
+        assertFalse(ServerTrustBoundary.isPrivateOrSensitiveRedirectHost("60.205.223.8"))
+    }
 }

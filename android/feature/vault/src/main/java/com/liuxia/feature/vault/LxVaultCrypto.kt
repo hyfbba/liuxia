@@ -248,9 +248,15 @@ object LxVaultCrypto {
 
     private fun deriveAesKey(password: String, salt: ByteArray): SecretKeySpec {
         val spec = PBEKeySpec(password.toCharArray(), salt, PBKDF2_ITERATIONS, 256)
-        val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        val keyBytes = skf.generateSecret(spec).encoded
-        return SecretKeySpec(keyBytes, "AES")
+        var keyBytes: ByteArray? = null
+        return try {
+            val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            keyBytes = skf.generateSecret(spec).encoded
+            SecretKeySpec(keyBytes, "AES")
+        } finally {
+            spec.clearPassword()
+            keyBytes?.fill(0)
+        }
     }
 
     private fun deriveChunkNonce(baseNonce: ByteArray, counter: Int): ByteArray {
