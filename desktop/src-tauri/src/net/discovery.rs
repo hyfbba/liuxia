@@ -2,7 +2,7 @@ use crate::net::nic::{enumerate_physical_lan_nics, is_private_lan_ipv4, LanNic};
 use crate::net::trust::DeviceIdentity;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +17,7 @@ pub const ACTIVE_ANNOUNCE_INTERVAL_MS: u64 = 3_000;
 pub const ACTIVE_PEER_TTL_MS: i64 = 12_000;
 pub const STANDBY_ANNOUNCE_INTERVAL_MS: u64 = 15_000;
 pub const STANDBY_PEER_TTL_MS: i64 = 45_000;
+pub const MAX_PEERS: usize = 64;
 
 const PROTOCOL_VERSION: u8 = 2;
 const DEFAULT_PLATFORM: &str = "windows";
@@ -281,8 +282,23 @@ impl PeerTable {
     }
 
     /// Inserts or refreshes a peer, returning `true` when the peer is newly
-    /// added or any user-visible metadata changed.
+    /// added or any user-visible metadata changed. Enforces `MAX_PEERS` by
+    /// pruning expired entries using the active TTL first.
     pub fn upsert(&mut self, peer: DiscoveredPeer) -> bool {
+        let now_ms = peer.last_seen_ms;
+        self.upsert_with_ttl(peer, now_ms, false)
+    }
+
+    /// Inserts or refreshes a peer with an explicit clock and cadence mode.
+    /// When the table is at `MAX_PEERS`, expired entries are pruned first; if
+    /// still full, new peers are ignored and `false` is returned while updates
+    /// to existing peers continue to succeed.
+    pub fn upsert_with_ttl(
+        &mut self,
+        peer: DiscoveredPeer,
+        now_ms: i64,
+        standby: bool,
+    ) -> bool {
         if let Some(existing) = self.peers.get_mut(&peer.device_id) {
             let changed = existing.name != peer.name
                 || existing.platform != peer.platform
@@ -301,6 +317,12 @@ impl PeerTable {
             }
             changed
         } else {
+            if self.peers.len() >= MAX_PEERS {
+                self.prune_expired(now_ms, standby);
+                if self.peers.len() >= MAX_PEERS {
+                    return false;
+                }
+            }
             self.peers.insert(peer.device_id.clone(), peer);
             true
         }
@@ -344,6 +366,9 @@ struct DiscoveryInner {
     stopped: AtomicBool,
     announce_now: AtomicBool,
     peers: Mutex<PeerTable>,
+    notify_lock: Mutex<()>,
+    cached_nics: Mutex<Vec<LanNic>>,
+    send_lock: Mutex<()>,
     on_peers_changed: PeersChangedCallback,
     socket: UdpSocket,
     mdns_daemon: Option<ServiceDaemon>,
@@ -384,6 +409,9 @@ impl DiscoveryService {
             stopped: AtomicBool::new(false),
             announce_now: AtomicBool::new(true),
             peers: Mutex::new(PeerTable::new()),
+            notify_lock: Mutex::new(()),
+            cached_nics: Mutex::new(initial_nics),
+            send_lock: Mutex::new(()),
             on_peers_changed,
             socket,
             mdns_daemon,
@@ -430,8 +458,11 @@ impl DiscoveryService {
         }
         self.inner.announce_now.store(true, Ordering::SeqCst);
 
+        let nics = enumerate_physical_lan_nics();
+        if let Ok(mut guard) = self.inner.cached_nics.lock() {
+            *guard = nics.clone();
+        }
         if let Some(daemon) = self.inner.mdns_daemon.as_ref() {
-            let nics = enumerate_physical_lan_nics();
             let new_fullname =
                 register_mdns_service(daemon, &self.inner.identity, &clean, self.inner.tcp_port, &nics);
             if let Ok(mut guard) = self.inner.mdns_fullname.lock() {
@@ -455,8 +486,8 @@ impl DiscoveryService {
 
     pub fn send_bye(&self) {
         if let Ok(packet) = encode_bye_packet(&self.inner.identity.device_id) {
-            let nics = enumerate_physical_lan_nics();
-            send_to_lan_targets(&self.inner.socket, &packet, &nics);
+            let nics = cached_nics_snapshot(&self.inner);
+            send_to_lan_targets(&self.inner, &packet, &nics);
         }
     }
 
@@ -464,7 +495,6 @@ impl DiscoveryService {
         if self.inner.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.send_bye();
 
         if let Some(daemon) = self.inner.mdns_daemon.as_ref() {
             if let Ok(mut guard) = self.inner.mdns_fullname.lock() {
@@ -480,6 +510,10 @@ impl DiscoveryService {
                 let _ = handle.join();
             }
         }
+
+        // Send BYE strictly after UDP/mDNS worker threads have stopped so no
+        // late ANNOUNCE can overtake BYE on the wire.
+        self.send_bye();
     }
 }
 
@@ -559,11 +593,20 @@ fn run_udp_loop(inner: Arc<DiscoveryInner>, mut joined_ifaces: HashSet<Ipv4Addr>
 
         if should_announce {
             let nics = enumerate_physical_lan_nics();
+            if let Ok(mut guard) = inner.cached_nics.lock() {
+                *guard = nics.clone();
+            }
             join_multicast_on_nics(&inner.socket, &nics, &mut joined_ifaces);
             if let Some(packet) = build_self_announce(&inner, &nics) {
-                send_to_lan_targets(&inner.socket, &packet, &nics);
+                if !inner.stopped.load(Ordering::SeqCst) {
+                    send_to_lan_targets(&inner, &packet, &nics);
+                }
             }
             last_announce = Some(Instant::now());
+        }
+
+        if inner.stopped.load(Ordering::SeqCst) {
+            break;
         }
 
         if let Ok((len, src)) = inner.socket.recv_from(&mut recv_buf) {
@@ -576,15 +619,13 @@ fn run_udp_loop(inner: Arc<DiscoveryInner>, mut joined_ifaces: HashSet<Ipv4Addr>
             }
         }
 
-        let pruned_snapshot = inner.peers.lock().ok().and_then(|mut table| {
-            if table.prune_expired(now_unix_ms(), standby) {
-                Some(table.list_sorted())
-            } else {
-                None
-            }
-        });
-        if let Some(snapshot) = pruned_snapshot {
-            (inner.on_peers_changed)(snapshot);
+        let pruned = inner
+            .peers
+            .lock()
+            .map(|mut table| table.prune_expired(now_unix_ms(), standby))
+            .unwrap_or(false);
+        if pruned {
+            emit_peers_snapshot(&inner);
         }
     }
 }
@@ -618,6 +659,30 @@ fn run_mdns_loop(inner: Arc<DiscoveryInner>, receiver: mdns_sd::Receiver<Service
     }
 }
 
+fn emit_peers_snapshot(inner: &DiscoveryInner) {
+    // Always acquire `notify_lock` before `peers` and release `peers` before
+    // invoking the callback so concurrent UDP/mDNS threads cannot emit stale
+    // out-of-order snapshots and callbacks calling `list_peers()` cannot deadlock.
+    let Ok(_notify_guard) = inner.notify_lock.lock() else {
+        return;
+    };
+    let snapshot = {
+        let Ok(table) = inner.peers.lock() else {
+            return;
+        };
+        table.list_sorted()
+    };
+    (inner.on_peers_changed)(snapshot);
+}
+
+fn cached_nics_snapshot(inner: &DiscoveryInner) -> Vec<LanNic> {
+    inner
+        .cached_nics
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
+}
+
 fn handle_discovery_packet(
     inner: &DiscoveryInner,
     packet: DiscoveryPacket,
@@ -625,48 +690,43 @@ fn handle_discovery_packet(
 ) {
     match packet {
         DiscoveryPacket::Announce(peer) => {
-            let (is_new, snapshot) = {
+            let standby = inner.standby.load(Ordering::SeqCst);
+            let now_ms = now_unix_ms();
+            let (is_new, changed) = {
                 let Ok(mut table) = inner.peers.lock() else {
                     return;
                 };
-                let is_new = !table.contains(&peer.device_id);
-                let changed = table.upsert(peer);
-                let snapshot = if changed {
-                    Some(table.list_sorted())
-                } else {
-                    None
-                };
-                (is_new, snapshot)
+                let was_present = table.contains(&peer.device_id);
+                let changed = table.upsert_with_ttl(peer, now_ms, standby);
+                (!was_present && changed, changed)
             };
 
-            if is_new {
+            if is_new && !inner.stopped.load(Ordering::SeqCst) {
                 if let Some(SocketAddr::V4(v4)) = reply_to {
                     if is_private_lan_ipv4(*v4.ip()) {
-                        let nics = enumerate_physical_lan_nics();
+                        let nics = cached_nics_snapshot(inner);
                         if let Some(reply_pkt) = build_self_announce(inner, &nics) {
-                            let _ = inner.socket.send_to(&reply_pkt, v4);
+                            if !inner.stopped.load(Ordering::SeqCst) {
+                                let _send_guard = inner.send_lock.lock();
+                                let _ = inner.socket.send_to(&reply_pkt, v4);
+                            }
                         }
                     }
                 }
             }
 
-            if let Some(peers) = snapshot {
-                (inner.on_peers_changed)(peers);
+            if changed {
+                emit_peers_snapshot(inner);
             }
         }
         DiscoveryPacket::Bye { device_id } => {
-            let snapshot = {
-                let Ok(mut table) = inner.peers.lock() else {
-                    return;
-                };
-                if table.remove(&device_id) {
-                    Some(table.list_sorted())
-                } else {
-                    None
-                }
-            };
-            if let Some(peers) = snapshot {
-                (inner.on_peers_changed)(peers);
+            let removed = inner
+                .peers
+                .lock()
+                .map(|mut table| table.remove(&device_id))
+                .unwrap_or(false);
+            if removed {
+                emit_peers_snapshot(inner);
             }
         }
     }
@@ -692,19 +752,37 @@ fn build_self_announce(inner: &DiscoveryInner, nics: &[LanNic]) -> Option<Vec<u8
     .ok()
 }
 
-fn send_to_lan_targets(socket: &UdpSocket, packet: &[u8], nics: &[LanNic]) {
-    let mut targets = HashSet::new();
+fn send_to_lan_targets(inner: &DiscoveryInner, packet: &[u8], nics: &[LanNic]) {
+    let mut bcast_targets = HashSet::new();
     for nic in nics {
         if nic.broadcast != nic.ip {
-            targets.insert(nic.broadcast);
+            bcast_targets.insert(nic.broadcast);
         }
     }
-    targets.insert(Ipv4Addr::BROADCAST);
-    targets.insert(DISCOVERY_MCAST_ADDR);
+    bcast_targets.insert(Ipv4Addr::BROADCAST);
 
-    for addr in targets {
+    let Ok(_send_guard) = inner.send_lock.lock() else {
+        return;
+    };
+
+    for addr in bcast_targets {
         let dest = SocketAddrV4::new(addr, DISCOVERY_UDP_PORT);
-        let _ = socket.send_to(packet, dest);
+        let _ = inner.socket.send_to(packet, dest);
+    }
+
+    let sock_ref = SockRef::from(&inner.socket);
+    let mcast_dest = SocketAddrV4::new(DISCOVERY_MCAST_ADDR, DISCOVERY_UDP_PORT);
+    let mut seen_ifaces = HashSet::new();
+    let mut sent_any_mcast = false;
+    for nic in nics {
+        if seen_ifaces.insert(nic.ip) && sock_ref.set_multicast_if_v4(&nic.ip).is_ok() {
+            let _ = inner.socket.send_to(packet, mcast_dest);
+            sent_any_mcast = true;
+        }
+    }
+    if !sent_any_mcast {
+        let _ = sock_ref.set_multicast_if_v4(&Ipv4Addr::UNSPECIFIED);
+        let _ = inner.socket.send_to(packet, mcast_dest);
     }
 }
 
@@ -1059,6 +1137,70 @@ mod tests {
         assert!(table.upsert(peer_c));
         assert!(table.prune_expired(t0 + STANDBY_PEER_TTL_MS, true));
         assert!(table.list_sorted().is_empty());
+    }
+
+    #[test]
+    fn test_peer_table_enforces_max_peers_prunes_expired_and_allows_updates() {
+        let mut table = PeerTable::new();
+        let t0 = 100_000;
+        let make_peer = |idx: usize, name: &str, last_seen_ms: i64| DiscoveredPeer {
+            device_id: format!("peer-{idx:03}"),
+            name: name.to_string(),
+            platform: "windows".to_string(),
+            tcp_port: 45881,
+            cert_fp16: "0123456789abcdef".to_string(),
+            lan_ips: vec![Ipv4Addr::new(192, 168, 31, (idx % 200 + 10) as u8)],
+            caps: vec!["tls13".to_string()],
+            last_seen_ms,
+        };
+
+        for idx in 0..MAX_PEERS {
+            let last_seen = if idx == 0 { t0 } else { t0 + 5_000 };
+            assert!(table.upsert_with_ttl(make_peer(idx, "Peer", last_seen), t0 + 5_000, false));
+        }
+        assert_eq!(table.list_sorted().len(), MAX_PEERS);
+
+        // With all 64 peers still active at t0 + 11_000, 65th spoofed peer is dropped.
+        assert!(!table.upsert_with_ttl(
+            make_peer(MAX_PEERS, "Spoofed", t0 + 11_000),
+            t0 + 11_000,
+            false
+        ));
+        assert_eq!(table.list_sorted().len(), MAX_PEERS);
+        assert!(!table.contains(&format!("peer-{MAX_PEERS:03}")));
+
+        // Updates to an existing peer still succeed when the table is full.
+        assert!(table.upsert_with_ttl(
+            make_peer(1, "RenamedPeer", t0 + 11_000),
+            t0 + 11_000,
+            false
+        ));
+        assert_eq!(
+            table
+                .list_sorted()
+                .iter()
+                .find(|p| p.device_id == "peer-001")
+                .map(|p| p.name.as_str()),
+            Some("RenamedPeer")
+        );
+
+        // In standby mode (45s TTL), peer-000 is not expired at t0 + 12_000 so 65th is still dropped.
+        assert!(!table.upsert_with_ttl(
+            make_peer(MAX_PEERS, "SpoofedStandby", t0 + ACTIVE_PEER_TTL_MS),
+            t0 + ACTIVE_PEER_TTL_MS,
+            true
+        ));
+        assert_eq!(table.list_sorted().len(), MAX_PEERS);
+
+        // In active mode (12s TTL), expired peer-000 is pruned first so the new peer fits.
+        assert!(table.upsert_with_ttl(
+            make_peer(MAX_PEERS, "FreshPeer", t0 + ACTIVE_PEER_TTL_MS),
+            t0 + ACTIVE_PEER_TTL_MS,
+            false
+        ));
+        assert_eq!(table.list_sorted().len(), MAX_PEERS);
+        assert!(!table.contains("peer-000"));
+        assert!(table.contains(&format!("peer-{MAX_PEERS:03}")));
     }
 
     #[test]

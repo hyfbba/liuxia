@@ -162,13 +162,15 @@ pub fn enumerate_physical_lan_nics() -> Vec<LanNic> {
                 // SAFETY: `ua_ptr` walks the adapter's unicast address linked list inside `buf`.
                 let ua = unsafe { &*ua_ptr };
                 if !ua.Address.lpSockaddr.is_null()
-                    && (ua.Address.iSockaddrLength as usize) >= size_of::<SOCKADDR_IN>()
+                    && usize::try_from(ua.Address.iSockaddrLength)
+                        .is_ok_and(|n| n >= size_of::<SOCKADDR_IN>())
                 {
-                    let family = unsafe { (*ua.Address.lpSockaddr).sa_family };
-                    if family == AF_INET {
-                        let sockaddr_in = unsafe {
-                            std::ptr::read_unaligned(ua.Address.lpSockaddr as *const SOCKADDR_IN)
-                        };
+                    // SAFETY: Length check above ensures at least `size_of::<SOCKADDR_IN>()` bytes
+                    // are readable, and `read_unaligned` avoids assuming `SOCKADDR_IN` alignment.
+                    let sockaddr_in = unsafe {
+                        std::ptr::read_unaligned(ua.Address.lpSockaddr.cast::<SOCKADDR_IN>())
+                    };
+                    if sockaddr_in.sin_family == AF_INET {
                         let raw_ip = unsafe { sockaddr_in.sin_addr.S_un.S_addr };
                         let ip = Ipv4Addr::from(raw_ip.to_ne_bytes());
                         let prefix_len = ua.OnLinkPrefixLength.min(32);
