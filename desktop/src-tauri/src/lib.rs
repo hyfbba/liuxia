@@ -1,5 +1,7 @@
+pub mod clipboard;
 pub mod config;
 pub mod crypto;
+pub mod diagnostics;
 pub mod net;
 pub mod protocol;
 pub mod storage;
