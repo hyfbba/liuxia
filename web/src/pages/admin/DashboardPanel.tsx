@@ -64,7 +64,11 @@ const AUDIT_SHORT: Record<string, string> = {
   'feedback.delete': '删除用户反馈工单',
   'security.blocklist.add': '新增来源地址封禁',
   'security.blocklist.remove': '解除来源地址封禁',
-  'alerts.config.update': '更新异常告警推送配置',
+  'security.blocklist.prune': '清理过期封禁规则',
+  'alerts.config.update': '更新群机器人告警配置',
+  'alerts.email.update': '更新邮箱告警与日报策略',
+  'alerts.history.delete': '删除单条邮件/告警记录',
+  'alerts.history.clear': '批量清空邮件/告警记录',
   'maintenance.retention.update': '更新日志保留策略',
   'maintenance.prune': '执行过期运维日志清理'
 };
@@ -239,48 +243,102 @@ export function DashboardPanel({
 
   const handleExportWorkbenchExcel = () => {
     const today = new Date().toISOString().slice(0, 10);
+    const code = `LX-OPS-${today.replace(/-/g, '')}`;
+    const meta = `报表编号：${code}   ｜   统计日期：${today}   ｜   制表单位：流匣运营管理平台   ｜   时间口径：北京时间（UTC+8）`;
     const sum = data?.analytics || analytics?.summary;
+    const host = data?.host;
+    const ssl = data?.sslCert;
     downloadXlsxWorkbook(`流匣工作台运营报表_${today}.xlsx`, [
       {
-        name: '今日核心指标',
-        title: `流匣工作台 · 运营数据总览（${today} · 本地浏览器生成，零服务器留存）`,
+        name: '核心运营指标',
+        title: '流匣平台核心运营指标统计表',
+        subtitle: meta,
         columns: [
-          { header: '指标名称', width: 24 },
-          { header: '当前数值', width: 16 },
-          { header: '补充说明', width: 42 }
+          { header: '指标名称', width: 24, align: 'left' },
+          { header: '当前数值', width: 16, format: 'int' },
+          { header: '运行状态', width: 12, align: 'center', semanticStatus: true },
+          { header: '统计口径与补充说明', width: 46, align: 'left' }
         ],
         rows: [
-          ['累计独立访客', sum?.totalUniqueUsers ?? 0, `近七日活跃 ${sum?.weekUniqueUsers ?? 0} 人`],
-          ['今日活跃访客', sum?.todayUniqueUsers ?? 0, `昨日 ${sum?.yesterdayUniqueUsers ?? 0} 人 · 今日操作 ${sum?.todayEvents ?? 0} 次`],
-          ['安装包累计下载', data?.totalDownloads ?? 0, `今日下载 ${sum?.todayDownloads ?? 0} 次 · 覆盖 ${sum?.provinceCount ?? 0} 个地区`],
-          ['当前在线信令设备', data?.signaling.onlinePeers ?? 0, `同网房间 ${data?.signaling.activeLanRooms ?? 0} · 已配对 ${data?.signaling.pairedSessions ?? 0}`],
-          ['待处理诊断工单', data?.diagnostics?.openCount ?? 0, `聚合问题组 ${data?.diagnostics?.uniqueGroups ?? 0}`],
-          ['用户传输文件服务端落盘', `${data?.relay.storedUserBytes ?? 0} 字节`, '服务端永久零落盘保护']
+          ['累计独立访客（人）', sum?.totalUniqueUsers ?? 0, '正常', `近七日活跃 ${sum?.weekUniqueUsers ?? 0} 人，回访率 ${sum?.returnVisitorRate ?? 0}%`],
+          ['今日活跃访客（人）', sum?.todayUniqueUsers ?? 0, '正常', `昨日 ${sum?.yesterdayUniqueUsers ?? 0} 人，今日页面互动 ${sum?.todayEvents ?? 0} 次`],
+          ['安装包累计下载（次）', data?.totalDownloads ?? 0, '正常', `今日下载 ${sum?.todayDownloads ?? 0} 次，覆盖 ${sum?.provinceCount ?? 0} 个省份及地区`],
+          ['当前在线终端（台）', data?.onlineSummary?.totalOnline ?? data?.signaling.onlinePeers ?? 0, '在线', `同网房间 ${data?.signaling.activeLanRooms ?? 0} 个，已配对会话 ${data?.signaling.pairedSessions ?? 0} 组`],
+          ['待处理诊断工单（条）', data?.diagnostics?.openCount ?? 0, (data?.diagnostics?.openCount ?? 0) > 0 ? '待处理' : '正常', `聚合问题组 ${data?.diagnostics?.uniqueGroups ?? 0} 组`],
+          ['待处理用户反馈（条）', data?.openFeedbackCount ?? 0, (data?.openFeedbackCount ?? 0) > 0 ? '待处理' : '正常', '来自官网与安卓端反馈入口'],
+          ['用户文件服务端暂存（字节）', data?.relay.storedUserBytes ?? 0, (data?.relay.storedUserBytes ?? 0) === 0 ? '合规' : '异常', '服务端零落盘架构核验指标']
+        ]
+      },
+      {
+        name: '服务器与证书状态',
+        title: '服务器主机资源与 HTTPS 证书状态表',
+        subtitle: meta,
+        columns: [
+          { header: '监控项目', width: 22, align: 'left' },
+          { header: '当前读数', width: 22, align: 'center' },
+          { header: '健康评估', width: 12, align: 'center', semanticStatus: true },
+          { header: '详细信息', width: 44, align: 'left' }
+        ],
+        rows: [
+          [
+            '主机处理器与负载',
+            host?.supported ? `${host.cpuPercent.toFixed(1)}%` : '—',
+            host?.supported && host.cpuPercent >= 85 ? '预警' : '正常',
+            host?.supported ? `${host.cpuCores} 核 (${host.os}/${host.arch})，系统负载 ${host.load1.toFixed(2)} / ${host.load5.toFixed(2)} / ${host.load15.toFixed(2)}` : '当前运行环境不支持主机指标采集'
+          ],
+          [
+            '整机内存使用率',
+            host?.supported ? `${host.memUsedPercent.toFixed(1)}%` : '—',
+            host?.supported && host.memUsedPercent >= 90 ? '异常' : host?.supported && host.memUsedPercent >= 80 ? '预警' : '正常',
+            host?.supported ? `已用 ${formatBytes(host.memUsedBytes)} / 总计 ${formatBytes(host.memTotalBytes)}，可用 ${formatBytes(host.memAvailBytes)}` : '—'
+          ],
+          [
+            '根分区磁盘使用率',
+            host?.supported ? `${host.diskUsedPercent.toFixed(1)}%` : '—',
+            host?.supported && host.diskUsedPercent >= 90 ? '异常' : host?.supported && host.diskUsedPercent >= 80 ? '预警' : '正常',
+            host?.supported ? `已用 ${formatBytes(host.diskUsedBytes)} / 总计 ${formatBytes(host.diskTotalBytes)}，剩余 ${formatBytes(host.diskAvailBytes)}` : '—'
+          ],
+          [
+            'HTTPS 安全证书',
+            ssl && ssl.daysRemaining >= 0 ? `剩余 ${ssl.daysRemaining} 天` : '未探测',
+            ssl?.status === 'critical' ? '异常' : ssl?.status === 'warn' ? '预警' : '正常',
+            ssl && ssl.daysRemaining >= 0 ? `域名 ${ssl.domain}，签发机构 ${ssl.issuer || '受信任 CA'}，到期日 ${ssl.notAfter.slice(0, 10)}` : ssl?.error || '等待探测'
+          ],
+          [
+            '服务端进程运行状态',
+            formatUptime(sys?.uptimeSec ?? 0),
+            '正常',
+            `Go 堆内存 ${formatBytes(sys?.heapAllocBytes ?? 0)}，活跃协程 ${sys?.goroutines ?? 0} 个，数据库体积 ${formatBytes(dbBytes)}`
+          ]
         ]
       },
       {
         name: '近14日趋势',
-        title: `流匣近 14 日访客与下载趋势（${today}）`,
+        title: '近 14 日访客、互动与安装包下载趋势表',
+        subtitle: meta,
+        showTotals: true,
         columns: [
-          { header: '日期', width: 16 },
-          { header: '独立访客', width: 14 },
-          { header: '总操作次数', width: 14 },
-          { header: '安装包下载', width: 14 }
+          { header: '统计日期', width: 16, align: 'center' },
+          { header: '独立访客数', width: 16, format: 'int', aggregate: 'sum' },
+          { header: '累计互动次数', width: 16, format: 'int', aggregate: 'sum' },
+          { header: '安装包下载量', width: 16, format: 'int', aggregate: 'sum' }
         ],
         rows: (analytics?.dailyTrend || []).map((p) => [p.date, p.uniqueVisitors, p.totalEvents, p.downloads])
       },
       {
-        name: '热门功能排行',
-        title: `流匣核心功能使用分布（${today}）`,
+        name: '核心功能分布',
+        title: '流匣平台核心功能使用分布统计表',
+        subtitle: meta,
+        showTotals: true,
         columns: [
-          { header: '排名', width: 10 },
-          { header: '功能与页面', width: 28 },
-          { header: '累计使用次数', width: 16 }
+          { header: '排名', width: 10, align: 'center', format: 'int' },
+          { header: '功能与页面名称', width: 32, align: 'left' },
+          { header: '累计使用次数', width: 18, format: 'int', aggregate: 'sum' }
         ],
         rows: (analytics?.actionStats || []).map((a, i) => [i + 1, a.label, a.count])
       }
     ]);
-    setSavedTip('已在浏览器本地导出排版完整的 Excel（.xlsx）运营报表，服务器不留存任何文件');
+    setSavedTip('已导出正式版运营统计报表（.xlsx，4 张工作表含主机监控与自动汇总公式）');
   };
 
   const sys = data?.system;
@@ -1146,6 +1204,120 @@ export function DashboardPanel({
                   </div>
                 </div>
               ))}
+            </div>
+          </section>
+
+          {/* Server Host Telemetry & SSL Certificate Status */}
+          <section className="admin-card">
+            <div className="admin-card-head">
+              <div>
+                <h2 className="admin-card-title">服务器主机状态与证书监控</h2>
+                <p className="admin-card-sub">
+                  {data?.host?.supported
+                    ? `${data.host.cpuCores} 核 ${data.host.os}/${data.host.arch} · 主机已运行 ${formatUptime(data.host.hostUptimeSec)}`
+                    : `服务已连续运行 ${formatUptime(sys?.uptimeSec ?? 0)}`}
+                </p>
+              </div>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => jump('security')}>
+                邮箱日报
+              </button>
+            </div>
+            <div style={{ display: 'grid', gap: 10 }}>
+              {data?.host?.supported && (
+                <>
+                  {[
+                    {
+                      label: 'CPU 利用率',
+                      pct: Math.min(100, Math.max(0, data.host.cpuPercent)),
+                      right: `${data.host.cpuPercent.toFixed(1)}% · 负载 ${data.host.load1.toFixed(2)}`
+                    },
+                    {
+                      label: '整机内存',
+                      pct: Math.min(100, Math.max(0, data.host.memUsedPercent)),
+                      right: `${formatBytes(data.host.memUsedBytes)} / ${formatBytes(data.host.memTotalBytes)} (${data.host.memUsedPercent.toFixed(1)}%)`
+                    },
+                    {
+                      label: '根分区磁盘',
+                      pct: Math.min(100, Math.max(0, data.host.diskUsedPercent)),
+                      right: `已用 ${formatBytes(data.host.diskUsedBytes)} · 剩余 ${formatBytes(data.host.diskAvailBytes)} (${data.host.diskUsedPercent.toFixed(1)}%)`
+                    }
+                  ].map((meter) => {
+                    const barColor =
+                      meter.pct >= 88
+                        ? 'var(--adm-danger-fg, #b91c1c)'
+                        : meter.pct >= 75
+                          ? '#b45309'
+                          : 'var(--adm-accent, #1c1917)';
+                    return (
+                      <div key={meter.label} style={{ display: 'grid', gap: 4 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 12 }}>
+                          <span style={{ color: 'var(--adm-ink-2)', fontWeight: 500 }}>{meter.label}</span>
+                          <span className="tabular" style={{ color: 'var(--adm-ink)', fontWeight: 600 }}>
+                            {meter.right}
+                          </span>
+                        </div>
+                        <div
+                          style={{
+                            blockSize: 6,
+                            borderRadius: 999,
+                            background: 'var(--adm-surface-soft)',
+                            border: '1px solid var(--adm-border)',
+                            overflow: 'hidden'
+                          }}
+                        >
+                          <div
+                            style={{
+                              inlineSize: `${Math.max(2, meter.pct)}%`,
+                              blockSize: '100%',
+                              borderRadius: 999,
+                              background: barColor,
+                              transition: 'inline-size 320ms ease'
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </>
+              )}
+
+              <div className="admin-spark-row">
+                <div style={{ display: 'grid', gap: 2, minInlineSize: 0 }}>
+                  <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--adm-ink)' }}>
+                    HTTPS 安全证书（{data?.sslCert?.domain || 'bbaai.top'}）
+                  </span>
+                  <span style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>
+                    {data?.sslCert && data.sslCert.daysRemaining >= 0
+                      ? `签发方 ${data.sslCert.issuer || '受信任 CA'} · 到期 ${formatLocalTime(data.sslCert.notAfter).slice(0, 10)}`
+                      : data?.sslCert?.error || '等待探测证书有效期'}
+                  </span>
+                </div>
+                <span
+                  className={`badge ${
+                    !data?.sslCert || data.sslCert.daysRemaining < 0
+                      ? ''
+                      : data.sslCert.daysRemaining <= 7
+                        ? 'badge-danger'
+                        : data.sslCert.daysRemaining <= 14
+                          ? ''
+                          : 'badge-success'
+                  }`}
+                >
+                  {data?.sslCert && data.sslCert.daysRemaining >= 0
+                    ? `剩余 ${data.sslCert.daysRemaining} 天`
+                    : '未探测'}
+                </span>
+              </div>
+
+              <div className="admin-spark-row">
+                <div style={{ display: 'grid', gap: 2 }}>
+                  <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--adm-ink)' }}>Go 服务进程与零落盘</span>
+                  <span style={{ fontSize: 11.5, color: 'var(--adm-ink-3)' }}>
+                    堆内存 {formatBytes(sys?.heapAllocBytes ?? 0)} · 协程 {sys?.goroutines ?? 0} · 运行 {formatUptime(sys?.uptimeSec ?? 0)}
+                  </span>
+                </div>
+                <span className="badge badge-success">零落盘 0 B</span>
+              </div>
             </div>
           </section>
 

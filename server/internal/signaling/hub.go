@@ -82,11 +82,12 @@ func (p *peerConn) sendPing() error {
 }
 
 type sessionRecord struct {
-	id         string
-	token      string
-	peerA      string
-	peerB      string
-	expiresAt  time.Time
+	id        string
+	token     string
+	peerA     string
+	peerB     string
+	deviceIDs []string
+	expiresAt time.Time
 }
 
 type Hub struct {
@@ -625,11 +626,24 @@ func (h *Hub) handleMessage(sender *peerConn, msg Message) {
 			return
 		}
 		delete(h.pendingPairs, key)
+		devSet := make(map[string]struct{}, 4)
+		devIDs := make([]string, 0, 4)
+		for _, raw := range []string{requester.visitorID, requester.clientID, sender.visitorID, sender.clientID} {
+			v := strings.TrimSpace(raw)
+			if v == "" {
+				continue
+			}
+			if _, seen := devSet[v]; !seen {
+				devSet[v] = struct{}{}
+				devIDs = append(devIDs, v)
+			}
+		}
 		sess := &sessionRecord{
 			id:        randomHex(12),
 			token:     randomHex(16),
 			peerA:     requester.id,
 			peerB:     sender.id,
+			deviceIDs: devIDs,
 			expiresAt: time.Now().Add(sessionTTL),
 		}
 		// Rotate sender's one-time pair code immediately so the old code cannot be replayed while keeping a fresh code visible.
@@ -765,6 +779,21 @@ func (h *Hub) ValidateSession(sessionID, token string) bool {
 	return hmac.Equal([]byte(sess.token), []byte(token))
 }
 
+func (h *Hub) SessionDeviceIDs(sessionID string) []string {
+	if h == nil || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	sess, ok := h.sessions[sessionID]
+	if !ok || time.Now().After(sess.expiresAt) {
+		return nil
+	}
+	out := make([]string, len(sess.deviceIDs))
+	copy(out, sess.deviceIDs)
+	return out
+}
+
 func (h *Hub) Stats() SignalStats {
 	h.mu.Lock()
 	h.pruneExpiredLocked(time.Now())
@@ -793,6 +822,61 @@ func (h *Hub) DisconnectPeer(peerID string) bool {
 	p.writeMu.Unlock()
 	_ = p.ws.Close()
 	return true
+}
+
+// DisconnectByMatcher immediately terminates every live signaling WebSocket whose client IP matches.
+func (h *Hub) DisconnectByMatcher(match func(ip string) bool) int {
+	if h == nil || match == nil {
+		return 0
+	}
+	h.mu.RLock()
+	var targets []*peerConn
+	for _, p := range h.peers {
+		if match(p.clientIP) {
+			targets = append(targets, p)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, p := range targets {
+		p.writeMu.Lock()
+		_ = p.ws.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(4003, "ip_blocked"),
+			time.Now().Add(500*time.Millisecond),
+		)
+		p.writeMu.Unlock()
+		_ = p.ws.Close()
+	}
+	return len(targets)
+}
+
+// DisconnectByDeviceID immediately terminates every live signaling WebSocket belonging to deviceID.
+func (h *Hub) DisconnectByDeviceID(deviceID string) int {
+	id := strings.TrimSpace(deviceID)
+	if h == nil || id == "" {
+		return 0
+	}
+	h.mu.RLock()
+	var targets []*peerConn
+	for _, p := range h.peers {
+		if p.visitorID == id || p.clientID == id {
+			targets = append(targets, p)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, p := range targets {
+		p.writeMu.Lock()
+		_ = p.ws.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(4003, "device_blocked"),
+			time.Now().Add(500*time.Millisecond),
+		)
+		p.writeMu.Unlock()
+		_ = p.ws.Close()
+	}
+	return len(targets)
 }
 
 func (h *Hub) ListLivePeers() []LivePeerSnapshot {

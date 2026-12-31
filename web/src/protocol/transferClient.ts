@@ -1,5 +1,7 @@
 import {
   DEFAULT_CHUNK_SIZE,
+  LAN_FAST_CHUNK_SIZE,
+  RELAY_FAST_CHUNK_SIZE,
   decodeChunkFrame,
   encodeChunkFrame,
   hashTransferId,
@@ -17,6 +19,7 @@ import {
   generateRelayKeyPair
 } from './relayCrypto';
 import { StreamingSha256 } from './sha256';
+import { AsyncStreamingSha256 } from './sha256Worker';
 import { getOrCreateVisitorId } from './telemetryBeacon';
 
 export type ChannelMode = 'idle' | 'connecting' | 'lan_webrtc' | 'lan_failed' | 'relay_encrypted';
@@ -109,6 +112,35 @@ export interface TransferClientCallbacks {
   onError?: (message: string) => void;
 }
 
+interface SpeedWindow {
+  samples: Array<{ t: number; b: number }>;
+}
+
+function recordSpeedSample(win: SpeedWindow, now: number, totalBytes: number, startTime: number): number {
+  win.samples.push({ t: now, b: totalBytes });
+  const cutoff = now - 1200;
+  while (win.samples.length > 2 && win.samples[0].t < cutoff) {
+    win.samples.shift();
+  }
+  const oldest = win.samples[0];
+  const dtSec = (now - oldest.t) / 1000;
+  if (dtSec >= 0.25 && totalBytes >= oldest.b) {
+    return Math.round((totalBytes - oldest.b) / dtSec);
+  }
+  return Math.round(totalBytes / Math.max(0.05, (now - startTime) / 1000));
+}
+
+async function yieldToMain(): Promise<void> {
+  const g = globalThis as unknown as { scheduler?: { yield?: () => Promise<void> } };
+  if (g.scheduler && typeof g.scheduler.yield === 'function') {
+    await g.scheduler.yield();
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    window.setTimeout(resolve, 0);
+  });
+}
+
 interface PendingReceiveState {
   transferId: string;
   transferHash: number;
@@ -117,13 +149,14 @@ interface PendingReceiveState {
   writeBuffers: Map<number, { parts: Uint8Array[]; bytes: number }>;
   blobAccumulators: Map<number, { parts: Uint8Array[]; bytes: number }>;
   finalNames: Map<number, string>;
-  hashers: Map<number, StreamingSha256 | null>;
+  hashers: Map<number, AsyncStreamingSha256 | null>;
   chunks: Map<number, Uint8Array[]>;
   pendingChunks: Map<number, Map<number, Uint8Array>>;
   nextChunkIndex: Map<number, number>;
   deferredDone: Map<number, { expectedSha: string; totalChunks: number }>;
   receivedBytes: Map<number, number>;
   startedAt: Map<number, number>;
+  speedWindows: Map<number, SpeedWindow>;
   lastUiUpdateAt: Map<number, number>;
   targetDir: FileSystemDirectoryHandle | null;
   usedNames: Set<string>;
@@ -131,16 +164,18 @@ interface PendingReceiveState {
 
 const ICE_TIMEOUT_MS = 15_000;
 // 4 parallel reliable-unordered bulk SCTP DataChannels (zero Head-of-Line blocking) with
-// 2 MB/lane & 8 MB aggregate cap safely below Chromium's 16 MB SCTP buffer limit.
+// 2.5 MB/lane & 10 MB aggregate cap safely below Chromium's 16 MB SCTP buffer limit.
 const EXTRA_DATA_LANE_COUNT = 4;
-const LANE_HIGH_WATER_BYTES = 2 * 1024 * 1024;
-const LANE_LOW_WATER_BYTES = 1024 * 1024;
-const AGGREGATE_HIGH_WATER_BYTES = 8 * 1024 * 1024;
-const AGGREGATE_LOW_WATER_BYTES = 4 * 1024 * 1024;
+const LANE_HIGH_WATER_BYTES = Math.floor(2.5 * 1024 * 1024);
+const LANE_LOW_WATER_BYTES = Math.floor(1.25 * 1024 * 1024);
+const AGGREGATE_HIGH_WATER_BYTES = 10 * 1024 * 1024;
+const AGGREGATE_LOW_WATER_BYTES = 5 * 1024 * 1024;
+const RELAY_HIGH_WATER_BYTES = 4 * 1024 * 1024;
+const RELAY_ENCRYPT_PIPELINE_BATCH = 4;
 const SEND_STALL_TIMEOUT_MS = 30_000;
-const DISK_READ_BATCH_BYTES = 4 * 1024 * 1024;
-const DISK_WRITE_BATCH_BYTES = 4 * 1024 * 1024;
-const BLOB_COMPACT_BATCH_BYTES = 4 * 1024 * 1024;
+const DISK_READ_BATCH_BYTES = 8 * 1024 * 1024;
+const DISK_WRITE_BATCH_BYTES = 8 * 1024 * 1024;
+const BLOB_COMPACT_BATCH_BYTES = 8 * 1024 * 1024;
 const HARDWARE_HASH_MAX_BYTES = 256 * 1024 * 1024;
 const PROGRESS_THROTTLE_MS = 100;
 const SIGNAL_HEARTBEAT_MS = 14_000;
@@ -477,6 +512,7 @@ export class TransferClient {
       deferredDone: new Map(),
       receivedBytes: new Map(),
       startedAt: new Map(),
+      speedWindows: new Map(),
       lastUiUpdateAt: new Map(),
       targetDir,
       usedNames: new Set()
@@ -493,6 +529,10 @@ export class TransferClient {
     const rx = this.activeReceive;
     this.activeReceive = null;
     if (!rx) return;
+    for (const hasher of rx.hashers.values()) {
+      hasher?.abort();
+    }
+    rx.hashers.clear();
     for (const [fid, writer] of rx.writers.entries()) {
       if (writer) {
         try {
@@ -1368,6 +1408,97 @@ export class TransferClient {
     }
   }
 
+  private resolveSendChunkSize(): number {
+    if (this.channelMode === 'relay_encrypted') {
+      return RELAY_FAST_CHUNK_SIZE;
+    }
+    const maxMsg = this.pc?.sctp?.maxMessageSize ?? 0;
+    if (maxMsg >= 65_536) {
+      return LAN_FAST_CHUNK_SIZE;
+    }
+    return DEFAULT_CHUNK_SIZE;
+  }
+
+  private trySendLanFast(frame: Uint8Array, usedLanes: Set<RTCDataChannel>): boolean {
+    if (this.channelMode !== 'lan_webrtc') {
+      return false;
+    }
+    const lanes = this.getOpenBulkLanes();
+    if (lanes.length === 0) {
+      return false;
+    }
+    let bestLane = lanes[0];
+    let bestBuf = bestLane.bufferedAmount;
+    let totalBuf = 0;
+    for (const l of lanes) {
+      const b = l.bufferedAmount;
+      totalBuf += b;
+      if (b < bestBuf) {
+        bestBuf = b;
+        bestLane = l;
+      }
+    }
+    if (bestBuf > LANE_HIGH_WATER_BYTES || totalBuf > AGGREGATE_HIGH_WATER_BYTES) {
+      return false;
+    }
+    if (bestLane.readyState !== 'open') {
+      return false;
+    }
+    if (frame.byteOffset === 0 && frame.byteLength === frame.buffer.byteLength) {
+      bestLane.send(frame.buffer as ArrayBuffer);
+    } else {
+      bestLane.send(toArrayBuffer(frame));
+    }
+    usedLanes.add(bestLane);
+    return true;
+  }
+
+  private async sendRelayEncryptedBatch(
+    frames: Uint8Array[],
+    isCancelled: () => boolean
+  ): Promise<void> {
+    if (!this.relayAesKey) {
+      throw new Error('端到端加密尚未完成握手，拒绝明文转发');
+    }
+    const baseCounter = this.relayEncCounter;
+    this.relayEncCounter += frames.length;
+    // Encrypt up to 4 x 128 KB chunks concurrently on WebCrypto native C++ threads
+    const encryptedList = await Promise.all(
+      frames.map((f, idx) => encryptRelayBinary(this.relayAesKey!, f, baseCounter + idx))
+    );
+    const deadline = performance.now() + SEND_STALL_TIMEOUT_MS;
+    for (const enc of encryptedList) {
+      if (isCancelled()) return;
+      while (
+        this.relayWs &&
+        this.relayWs.readyState === WebSocket.OPEN &&
+        this.relayWs.bufferedAmount > RELAY_HIGH_WATER_BYTES
+      ) {
+        if (isCancelled()) return;
+        if (performance.now() >= deadline) {
+          throw new Error('跨网转发发送超时，请检查网络连接');
+        }
+        await new Promise((r) => window.setTimeout(r, 8));
+      }
+      if (isCancelled()) return;
+      const ws = this.relayWs;
+      if (!ws || ws.readyState !== WebSocket.OPEN || this.channelMode !== 'relay_encrypted') {
+        throw new Error('跨网加密转发连接已断开');
+      }
+      this.serverRelayBytes += enc.byteLength;
+      if (enc.byteOffset === 0 && enc.byteLength === enc.buffer.byteLength) {
+        ws.send(enc.buffer as ArrayBuffer);
+      } else {
+        ws.send(toArrayBuffer(enc));
+      }
+    }
+    const now = performance.now();
+    if (now - this.lastRelayUiEmitAt >= 400 && this.channelMode === 'relay_encrypted') {
+      this.lastRelayUiEmitAt = now;
+      this.emitSessionState(true);
+    }
+  }
+
   private async sendBinaryPayload(
     frame: Uint8Array,
     usedLanes: Set<RTCDataChannel>,
@@ -1664,47 +1795,108 @@ export class TransferClient {
         break;
       }
       const startTime = performance.now();
+      const speedWin: SpeedWindow = { samples: [{ t: startTime, b: 0 }] };
       let lastUiUpdate = 0;
       const safeName = sanitizeFileName(file.name);
-      const streamHasher = new StreamingSha256();
+      const streamHasher = new AsyncStreamingSha256();
       let offset = 0;
       let chunkIndex = 0;
       const usedLanes = new Set<RTCDataChannel>();
 
       try {
-        while (offset < file.size && !entry.cancelled) {
-          const batchEnd = Math.min(offset + DISK_READ_BATCH_BYTES, file.size);
-          const batchBytes = new Uint8Array(await readBlobArrayBuffer(file.slice(offset, batchEnd)));
-          streamHasher.update(batchBytes);
+        // Double-buffered 8 MB disk read-ahead: while batch N pumps into WebRTC/Relay,
+        // batch N+1 is already reading from disk in parallel.
+        let readPos = 0;
+        const scheduleNextRead = (): Promise<ArrayBuffer> | null => {
+          if (readPos >= file.size) return null;
+          const end = Math.min(readPos + DISK_READ_BATCH_BYTES, file.size);
+          const slice = file.slice(readPos, end);
+          readPos = end;
+          return readBlobArrayBuffer(slice);
+        };
 
+        let nextBatchPromise = scheduleNextRead();
+        let framesSinceYield = 0;
+
+        while (nextBatchPromise && !entry.cancelled) {
+          const batchBuffer = await nextBatchPromise;
+          if (entry.cancelled) break;
+          // Immediately kick off next 8 MB read-ahead before transmitting current batch
+          nextBatchPromise = scheduleNextRead();
+
+          const batchBytes = new Uint8Array(batchBuffer);
+          const chunkSize = this.resolveSendChunkSize();
           let localOff = 0;
-          while (localOff < batchBytes.byteLength && !entry.cancelled) {
-            const nextLocal = Math.min(localOff + DEFAULT_CHUNK_SIZE, batchBytes.byteLength);
-            const sliceBytes = batchBytes.subarray(localOff, nextLocal);
-            const frame = encodeChunkFrame(tHash, fileId, chunkIndex++, sliceBytes);
-            await this.sendBinaryPayload(frame, usedLanes, () => entry.cancelled);
-            offset += sliceBytes.byteLength;
-            localOff = nextLocal;
 
-            const now = performance.now();
-            if (now - lastUiUpdate >= PROGRESS_THROTTLE_MS || offset >= file.size) {
-              lastUiUpdate = now;
-              const elapsedSec = Math.max(0.05, (now - startTime) / 1000);
-              this.callbacks.onProgress?.({
-                transferId,
-                fileId,
-                fileName: safeName,
-                direction: 'send',
-                transferredBytes: offset,
-                totalBytes: file.size,
-                bytesPerSec: Math.round(offset / elapsedSec),
-                status: 'active'
-              });
+          if (this.channelMode === 'relay_encrypted') {
+            while (localOff < batchBytes.byteLength && !entry.cancelled) {
+              const pipeFrames: Uint8Array[] = [];
+              let pipeBytes = 0;
+              for (let k = 0; k < RELAY_ENCRYPT_PIPELINE_BATCH && localOff < batchBytes.byteLength; k++) {
+                const nextLocal = Math.min(localOff + chunkSize, batchBytes.byteLength);
+                const sliceBytes = batchBytes.subarray(localOff, nextLocal);
+                pipeFrames.push(encodeChunkFrame(tHash, fileId, chunkIndex++, sliceBytes));
+                pipeBytes += sliceBytes.byteLength;
+                localOff = nextLocal;
+              }
+              await this.sendRelayEncryptedBatch(pipeFrames, () => entry.cancelled);
+              offset += pipeBytes;
+              const now = performance.now();
+              if (now - lastUiUpdate >= PROGRESS_THROTTLE_MS || offset >= file.size) {
+                lastUiUpdate = now;
+                this.callbacks.onProgress?.({
+                  transferId,
+                  fileId,
+                  fileName: safeName,
+                  direction: 'send',
+                  transferredBytes: offset,
+                  totalBytes: file.size,
+                  bytesPerSec: recordSpeedSample(speedWin, now, offset, startTime),
+                  status: 'active'
+                });
+              }
             }
+          } else {
+            while (localOff < batchBytes.byteLength && !entry.cancelled) {
+              const nextLocal = Math.min(localOff + chunkSize, batchBytes.byteLength);
+              const sliceBytes = batchBytes.subarray(localOff, nextLocal);
+              const frame = encodeChunkFrame(tHash, fileId, chunkIndex++, sliceBytes);
+              if (!this.trySendLanFast(frame, usedLanes)) {
+                await this.sendBinaryPayload(frame, usedLanes, () => entry.cancelled);
+                framesSinceYield = 0;
+              } else if (++framesSinceYield >= 32) {
+                framesSinceYield = 0;
+                await yieldToMain();
+              }
+              offset += sliceBytes.byteLength;
+              localOff = nextLocal;
+
+              const now = performance.now();
+              if (now - lastUiUpdate >= PROGRESS_THROTTLE_MS || offset >= file.size) {
+                lastUiUpdate = now;
+                this.callbacks.onProgress?.({
+                  transferId,
+                  fileId,
+                  fileName: safeName,
+                  direction: 'send',
+                  transferredBytes: offset,
+                  totalBytes: file.size,
+                  bytesPerSec: recordSpeedSample(speedWin, now, offset, startTime),
+                  status: 'active'
+                });
+              }
+            }
+          }
+
+          // Zero-copy transfer of the 8 MB ArrayBuffer to the background SHA-256 Web Worker
+          // right after all chunks were copied into WebRTC/WebSocket buffers (0 ms main-thread hashing!)
+          if (!entry.cancelled) {
+            streamHasher.updateTransfer(batchBuffer);
           }
         }
 
         if (entry.cancelled) {
+          streamHasher.abort();
           this.callbacks.onProgress?.({
             transferId,
             fileId,
@@ -1719,7 +1911,8 @@ export class TransferClient {
           break;
         }
 
-        // Wait for ALL used SCTP bulk lanes to drain to 0 before emitting FILE_DONE on control channel
+        // Compute SHA-256 in worker while waiting for SCTP bulk lanes to drain in parallel!
+        const shaPromise = streamHasher.finalize();
         if (usedLanes.size > 0) {
           await this.waitUntilAllLanesDrained(usedLanes, () => entry.cancelled);
           if (entry.cancelled) {
@@ -1738,7 +1931,7 @@ export class TransferClient {
           }
         }
 
-        const sha = streamHasher.hex();
+        const sha = await shaPromise;
         this.awaitingAck.set(`${transferId}_${fileId}`, {
           fileName: safeName,
           totalBytes: file.size,
@@ -1768,6 +1961,7 @@ export class TransferClient {
           this.emitSessionState(true);
         }
       } catch (err) {
+        streamHasher.abort();
         const msg = err instanceof Error ? err.message : '发送中断，请重新配对后再试';
         entry.cancelled = true;
         this.callbacks.onProgress?.({
@@ -1828,8 +2022,11 @@ export class TransferClient {
   ): Promise<void> {
     const buf = rx.writeBuffers.get(fileId);
     if (!buf || buf.bytes === 0) return;
+    const hasher = rx.hashers.get(fileId);
     if (buf.parts.length === 1) {
-      await writer.write(toArrayBuffer(buf.parts[0]));
+      const only = buf.parts[0];
+      hasher?.updateCopy(only);
+      await writer.write(toArrayBuffer(only));
     } else {
       const merged = new Uint8Array(buf.bytes);
       let off = 0;
@@ -1837,6 +2034,7 @@ export class TransferClient {
         merged.set(p, off);
         off += p.byteLength;
       }
+      hasher?.updateCopy(merged);
       await writer.write(merged.buffer);
     }
     buf.parts = [];
@@ -1844,10 +2042,12 @@ export class TransferClient {
   }
 
   private initBlobReceiveFile(rx: PendingReceiveState, fileId: number, item: FileOfferItem): void {
-    rx.startedAt.set(fileId, performance.now());
+    const start = performance.now();
+    rx.startedAt.set(fileId, start);
+    rx.speedWindows.set(fileId, { samples: [{ t: start, b: 0 }] });
     const useHwHash =
       typeof crypto !== 'undefined' && Boolean(crypto.subtle) && item.size > 0 && item.size <= HARDWARE_HASH_MAX_BYTES;
-    rx.hashers.set(fileId, useHwHash ? null : new StreamingSha256());
+    rx.hashers.set(fileId, useHwHash ? null : new AsyncStreamingSha256());
     const finalName = resolveUniqueFileName(item.name, rx.usedNames);
     rx.usedNames.add(finalName);
     rx.finalNames.set(fileId, finalName);
@@ -1868,6 +2068,7 @@ export class TransferClient {
       merged.set(p, off);
       off += p.byteLength;
     }
+    rx.hashers.get(fileId)?.updateCopy(merged);
     list.push(merged);
     acc.parts = [];
     acc.bytes = 0;
@@ -1888,18 +2089,16 @@ export class TransferClient {
     }
 
     const pending = rx.pendingChunks.get(frame.fileId)!;
-    // Zero-copy view into ev.data buffer; flushBlobAccumulator compacts into clean 4 MB blocks before Blob assembly
+    // Zero-copy view into ev.data buffer; flushBlobAccumulator compacts into clean 8 MB blocks before Blob assembly
     pending.set(frame.chunkIndex, frame.payload);
 
     let nextIdx = rx.nextChunkIndex.get(frame.fileId) || 0;
     const acc = rx.blobAccumulators.get(frame.fileId)!;
-    const hasher = rx.hashers.get(frame.fileId);
     let addedBytes = 0;
 
     while (pending.has(nextIdx)) {
       const chunk = pending.get(nextIdx)!;
       pending.delete(nextIdx);
-      hasher?.update(chunk);
       acc.parts.push(chunk);
       acc.bytes += chunk.byteLength;
       if (acc.bytes >= BLOB_COMPACT_BATCH_BYTES) {
@@ -1919,7 +2118,12 @@ export class TransferClient {
       if (now - lastUi >= PROGRESS_THROTTLE_MS || total >= item.size) {
         rx.lastUiUpdateAt.set(frame.fileId, now);
         const displayName = rx.finalNames.get(frame.fileId) || sanitizeFileName(item.name);
-        const elapsedSec = Math.max(0.05, (now - (rx.startedAt.get(frame.fileId) || now)) / 1000);
+        const start = rx.startedAt.get(frame.fileId) || now;
+        let win = rx.speedWindows.get(frame.fileId);
+        if (!win) {
+          win = { samples: [{ t: start, b: 0 }] };
+          rx.speedWindows.set(frame.fileId, win);
+        }
         this.callbacks.onProgress?.({
           transferId: rx.transferId,
           fileId: frame.fileId,
@@ -1927,7 +2131,7 @@ export class TransferClient {
           direction: 'receive',
           transferredBytes: total,
           totalBytes: item.size,
-          bytesPerSec: Math.round(total / elapsedSec),
+          bytesPerSec: recordSpeedSample(win, now, total, start),
           status: 'active'
         });
       }
@@ -1966,8 +2170,10 @@ export class TransferClient {
     if (!item) return;
 
     if (!rx.startedAt.has(frame.fileId)) {
-      rx.startedAt.set(frame.fileId, performance.now());
-      rx.hashers.set(frame.fileId, new StreamingSha256());
+      const start = performance.now();
+      rx.startedAt.set(frame.fileId, start);
+      rx.speedWindows.set(frame.fileId, { samples: [{ t: start, b: 0 }] });
+      rx.hashers.set(frame.fileId, new AsyncStreamingSha256());
       rx.pendingChunks.set(frame.fileId, new Map());
       rx.nextChunkIndex.set(frame.fileId, 0);
       try {
@@ -1999,7 +2205,6 @@ export class TransferClient {
     while (pending.has(nextIdx)) {
       const payload = pending.get(nextIdx)!;
       pending.delete(nextIdx);
-      hasher?.update(payload);
       if (writer) {
         const buf = rx.writeBuffers.get(frame.fileId)!;
         buf.parts.push(payload);
@@ -2018,6 +2223,7 @@ export class TransferClient {
           }
         }
       } else {
+        hasher?.updateCopy(payload);
         const list = rx.chunks.get(frame.fileId) || [];
         list.push(payload);
         rx.chunks.set(frame.fileId, list);
@@ -2035,7 +2241,12 @@ export class TransferClient {
       if (now - lastUi >= PROGRESS_THROTTLE_MS || next >= item.size) {
         rx.lastUiUpdateAt.set(frame.fileId, now);
         const displayName = rx.finalNames.get(frame.fileId) || sanitizeFileName(item.name);
-        const elapsedSec = Math.max(0.05, (now - (rx.startedAt.get(frame.fileId) || now)) / 1000);
+        const start = rx.startedAt.get(frame.fileId) || now;
+        let win = rx.speedWindows.get(frame.fileId);
+        if (!win) {
+          win = { samples: [{ t: start, b: 0 }] };
+          rx.speedWindows.set(frame.fileId, win);
+        }
         this.callbacks.onProgress?.({
           transferId: rx.transferId,
           fileId: frame.fileId,
@@ -2043,7 +2254,7 @@ export class TransferClient {
           direction: 'receive',
           transferredBytes: next,
           totalBytes: item.size,
-          bytesPerSec: Math.round(next / elapsedSec),
+          bytesPerSec: recordSpeedSample(win, now, next, start),
           status: 'active'
         });
       }
@@ -2085,7 +2296,9 @@ export class TransferClient {
     rx.pendingChunks.delete(fileId);
     rx.nextChunkIndex.delete(fileId);
     rx.deferredDone.delete(fileId);
+    rx.hashers.get(fileId)?.abort();
     rx.hashers.delete(fileId);
+    rx.speedWindows.delete(fileId);
     rx.items.delete(fileId);
     if (rx.items.size === 0 && this.activeReceive === rx) {
       this.activeReceive = null;
@@ -2153,9 +2366,11 @@ export class TransferClient {
 
     let blob: Blob | null = null;
     let actualSha = '';
+    let diskWriteErrMsg = '';
     if (!writer) {
       if (totalReceived === 0) {
         actualSha = new StreamingSha256().hex();
+        streamHasher?.abort();
         blob = new Blob([], { type: item.mime || 'application/octet-stream' });
       } else if (!streamHasher && typeof crypto !== 'undefined' && crypto.subtle) {
         const totalLen = parts.reduce((acc, p) => acc + p.byteLength, 0);
@@ -2169,13 +2384,20 @@ export class TransferClient {
         actualSha = await sha256Hex(merged);
         blob = new Blob([merged.buffer], { type: item.mime || 'application/octet-stream' });
       } else {
-        actualSha = streamHasher ? streamHasher.hex() : new StreamingSha256().hex();
-        // Compacted 4 MB Uint8Array blocks already have clean buffer bounds -> zero double-copy!
+        actualSha = streamHasher ? await streamHasher.finalize() : new StreamingSha256().hex();
+        // Compacted 8 MB Uint8Array blocks already have clean buffer bounds -> zero double-copy!
         blob = new Blob(parts as BlobPart[], { type: item.mime || 'application/octet-stream' });
         parts.length = 0;
       }
     } else {
-      actualSha = streamHasher ? streamHasher.hex() : new StreamingSha256().hex();
+      // Flush remaining buffered bytes FIRST so their bytes are fed to the worker hasher before finalize!
+      try {
+        await this.flushWriteBuffer(rx, fileId, writer);
+      } catch (err) {
+        diskWriteErrMsg =
+          err instanceof Error ? `写入本地文件失败：${err.message}` : '写入本地文件失败（空间不足或权限失效）';
+      }
+      actualSha = streamHasher ? await streamHasher.finalize() : new StreamingSha256().hex();
     }
 
     const sizeMatches = item.size <= 0 ? totalReceived === 0 : totalReceived === item.size;
@@ -2183,11 +2405,9 @@ export class TransferClient {
     const verified = sizeMatches && shaMatches;
 
     let savedToDirectory = false;
-    let diskWriteErrMsg = '';
     if (writer) {
-      if (verified) {
+      if (verified && !diskWriteErrMsg) {
         try {
-          await this.flushWriteBuffer(rx, fileId, writer);
           await writer.close();
           savedToDirectory = true;
         } catch (err) {
@@ -2245,6 +2465,7 @@ export class TransferClient {
     rx.deferredDone.delete(fileId);
     rx.writers.delete(fileId);
     rx.hashers.delete(fileId);
+    rx.speedWindows.delete(fileId);
     rx.items.delete(fileId);
     if (rx.items.size === 0 && this.activeReceive === rx) {
       this.activeReceive = null;

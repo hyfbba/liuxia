@@ -1,4 +1,4 @@
-const CACHE_NAME = 'liuxia-static-v3';
+const CACHE_NAME = 'liuxia-static-v5';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -21,8 +21,10 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  // Never intercept API, downloads, SSE streams, robots.txt, or admin panel
+  // Never intercept HTML navigations, API, downloads, SSE streams, robots.txt, or admin panel
+  // so IP/device blocklist HTTP 403 responses always take effect immediately with zero stale shell cache.
   if (
+    req.mode === 'navigate' ||
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/dl/') ||
     url.pathname.startsWith('/downloads/') ||
@@ -37,28 +39,13 @@ self.addEventListener('fetch', (event) => {
       caches.match(req).then((cached) => {
         if (cached) return cached;
         return fetch(req).then((res) => {
-          if (res.ok) {
+          if (res.ok && res.status === 200) {
             const clone = res.clone();
             caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});
           }
           return res;
         });
       })
-    );
-    return;
-  }
-  // Network-first for HTML shell with graceful offline fallback
-  if (req.mode === 'navigate') {
-    event.respondWith(
-      fetch(req)
-        .then((res) => {
-          if (res.ok) {
-            const clone = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put('/', clone)).catch(() => {});
-          }
-          return res;
-        })
-        .catch(() => caches.match('/').then((cached) => cached || Response.error()))
     );
   }
 });

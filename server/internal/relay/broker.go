@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -25,6 +26,10 @@ type SessionValidator interface {
 	ValidateSession(sessionID, token string) bool
 }
 
+type sessionDeviceLookup interface {
+	SessionDeviceIDs(sessionID string) []string
+}
+
 type ActiveRelaySnapshot struct {
 	SessionID      string `json:"sessionId"`
 	DurationSec    int64  `json:"durationSec"`
@@ -45,8 +50,11 @@ type RelayStats struct {
 }
 
 type activeRelayPipe struct {
-	sessionID string
-	startedAt time.Time
+	sessionID      string
+	ipA            string
+	ipB            string
+	deviceIDs      []string
+	startedAt      time.Time
 	bytes          atomic.Int64
 	stop           func()
 	stopWithReason func(string)
@@ -58,15 +66,19 @@ type wsFrame struct {
 }
 
 type waitingSlot struct {
-	conn     *websocket.Conn
-	paired   chan *websocket.Conn
-	connBRef *atomic.Pointer[websocket.Conn]
-	pipeRec  *activeRelayPipe
+	conn      *websocket.Conn
+	clientIP  string
+	deviceIDs []string
+	paired    chan *websocket.Conn
+	connBRef  *atomic.Pointer[websocket.Conn]
+	pipeRec   *activeRelayPipe
 }
 
 type Broker struct {
-	validator SessionValidator
-	upgrader  websocket.Upgrader
+	validator         SessionValidator
+	upgrader          websocket.Upgrader
+	ipExtractor       func(*http.Request) string
+	deviceIDExtractor func(*http.Request) []string
 
 	settingsMu sync.RWMutex
 	settings   store.RelaySettings
@@ -171,6 +183,153 @@ func (b *Broker) DisconnectAllWithReason(reason string) {
 	}
 }
 
+func (b *Broker) SetIPExtractor(fn func(*http.Request) string) {
+	b.mu.Lock()
+	b.ipExtractor = fn
+	b.mu.Unlock()
+}
+
+func (b *Broker) SetDeviceIDExtractor(fn func(*http.Request) []string) {
+	b.mu.Lock()
+	b.deviceIDExtractor = fn
+	b.mu.Unlock()
+}
+
+func (b *Broker) extractDeviceIDs(r *http.Request, sessionID string) []string {
+	seen := make(map[string]struct{}, 6)
+	out := make([]string, 0, 6)
+	add := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	b.mu.Lock()
+	fn := b.deviceIDExtractor
+	b.mu.Unlock()
+	if fn != nil {
+		for _, id := range fn(r) {
+			add(id)
+		}
+	}
+	if lookup, ok := b.validator.(sessionDeviceLookup); ok {
+		for _, id := range lookup.SessionDeviceIDs(sessionID) {
+			add(id)
+		}
+	}
+	return out
+}
+
+func mergeDeviceIDs(base, extra []string) []string {
+	seen := make(map[string]struct{}, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, list := range [][]string{base, extra} {
+		for _, raw := range list {
+			v := strings.TrimSpace(raw)
+			if v == "" {
+				continue
+			}
+			if _, ok := seen[v]; !ok {
+				seen[v] = struct{}{}
+				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
+func containsDeviceID(ids []string, target string) bool {
+	for _, id := range ids {
+		if id == target {
+			return true
+		}
+	}
+	return false
+}
+
+// DisconnectByDeviceID immediately severs active relay pipes and waiting slots belonging to deviceID.
+func (b *Broker) DisconnectByDeviceID(deviceID string) int {
+	id := strings.TrimSpace(deviceID)
+	if b == nil || id == "" {
+		return 0
+	}
+	b.mu.Lock()
+	var pipes []*activeRelayPipe
+	for _, p := range b.activeByID {
+		if containsDeviceID(p.deviceIDs, id) {
+			pipes = append(pipes, p)
+		}
+	}
+	var waiting []*waitingSlot
+	for sid, w := range b.waiting {
+		if containsDeviceID(w.deviceIDs, id) {
+			waiting = append(waiting, w)
+			delete(b.waiting, sid)
+		}
+	}
+	b.mu.Unlock()
+
+	for _, p := range pipes {
+		p.stopWithReason("device_blocked")
+	}
+	for _, w := range waiting {
+		_ = w.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "device_blocked"), time.Now().Add(500*time.Millisecond))
+		_ = w.conn.Close()
+	}
+	return len(pipes) + len(waiting)
+}
+
+func (b *Broker) extractIP(r *http.Request) string {
+	b.mu.Lock()
+	fn := b.ipExtractor
+	b.mu.Unlock()
+	if fn != nil {
+		if ip := strings.TrimSpace(fn(r)); ip != "" {
+			return ip
+		}
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+// DisconnectByMatcher immediately severs active relay pipes and waiting relay slots matching the IP predicate.
+func (b *Broker) DisconnectByMatcher(match func(ip string) bool) int {
+	if b == nil || match == nil {
+		return 0
+	}
+	b.mu.Lock()
+	var pipes []*activeRelayPipe
+	for _, p := range b.activeByID {
+		if match(p.ipA) || match(p.ipB) {
+			pipes = append(pipes, p)
+		}
+	}
+	var waiting []*waitingSlot
+	for id, w := range b.waiting {
+		if match(w.clientIP) {
+			waiting = append(waiting, w)
+			delete(b.waiting, id)
+		}
+	}
+	b.mu.Unlock()
+
+	for _, p := range pipes {
+		p.stopWithReason("ip_blocked")
+	}
+	for _, w := range waiting {
+		_ = w.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "ip_blocked"), time.Now().Add(500*time.Millisecond))
+		_ = w.conn.Close()
+	}
+	return len(pipes) + len(waiting)
+}
+
 func (b *Broker) Settings() store.RelaySettings {
 	return b.getSettings()
 }
@@ -214,6 +373,8 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.SetReadLimit(maxRelayFrameBytes)
+	clientIP := b.extractIP(r)
+	clientDeviceIDs := b.extractDeviceIDs(r, sessionID)
 
 	done := make(chan struct{})
 	var closeOnce sync.Once
@@ -237,6 +398,8 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 	stop := func() { stopWithReason("") }
 	pipeRec := &activeRelayPipe{
 		sessionID:      sessionID,
+		ipA:            clientIP,
+		deviceIDs:      clientDeviceIDs,
 		startedAt:      time.Now(),
 		stop:           stop,
 		stopWithReason: stopWithReason,
@@ -261,6 +424,8 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 		// Atomically transition waiting -> activeByID under the same mutex so DisconnectAll / 3rd peer cannot race.
 		delete(b.waiting, sessionID)
 		slot.connBRef.Store(conn)
+		slot.pipeRec.ipB = clientIP
+		slot.pipeRec.deviceIDs = mergeDeviceIDs(slot.pipeRec.deviceIDs, clientDeviceIDs)
 		slot.pipeRec.startedAt = time.Now()
 		b.activeByID[sessionID] = slot.pipeRec
 		b.activeSessions.Store(int64(len(b.activeByID)))
@@ -278,10 +443,12 @@ func (b *Broker) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slot = &waitingSlot{
-		conn:     conn,
-		paired:   make(chan *websocket.Conn, 1),
-		connBRef: &connBRef,
-		pipeRec:  pipeRec,
+		conn:      conn,
+		clientIP:  clientIP,
+		deviceIDs: clientDeviceIDs,
+		paired:    make(chan *websocket.Conn, 1),
+		connBRef:  &connBRef,
+		pipeRec:   pipeRec,
 	}
 	b.waiting[sessionID] = slot
 	b.mu.Unlock()

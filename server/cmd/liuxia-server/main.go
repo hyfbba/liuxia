@@ -25,6 +25,7 @@ import (
 	"github.com/liuxia/server/internal/security"
 	"github.com/liuxia/server/internal/signaling"
 	"github.com/liuxia/server/internal/store"
+	"github.com/liuxia/server/internal/sysmon"
 	"github.com/liuxia/server/internal/telemetry"
 )
 
@@ -68,6 +69,7 @@ func main() {
 	fbSvc := feedback.NewService(db)
 	blSvc := security.NewBlocklistService(db)
 	alertSvc := alerts.NewService(db)
+	sysMon := sysmon.NewMonitor(cfg.DataDir, "bbaai.top")
 
 	go func() {
 		ticker := time.NewTicker(6 * time.Hour)
@@ -96,6 +98,7 @@ func main() {
 		Feedback:      fbSvc,
 		Blocklist:     blSvc,
 		Alerts:        alertSvc,
+		SysMon:        sysMon,
 		StartedAt:     time.Now(),
 	})
 

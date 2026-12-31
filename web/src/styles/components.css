@@ -1710,35 +1710,96 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
+  .admin-shell {
+    --adm-spring: cubic-bezier(0.22, 1, 0.36, 1);
+    --adm-spring: linear(
+      0, 0.009, 0.035 2.1%, 0.141, 0.281 6.7%, 0.723 12.9%, 0.938 16.7%, 1.017,
+      1.077, 1.121, 1.149 24.3%, 1.159, 1.163, 1.161, 1.154 29.9%, 1.129 32.8%,
+      1.051 39.6%, 1.017 43.1%, 0.991, 0.977 51%, 0.974 53.8%, 0.975 57.1%,
+      0.997 69.8%, 1.003 76.9%, 1.004 83.8%, 1
+    );
+    --adm-snappy: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
   .admin-view-enter {
-    animation: admin-fade-up 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: admin-fade-up 280ms var(--adm-snappy, cubic-bezier(0.22, 1, 0.36, 1)) both;
   }
 
   .admin-stagger-1 {
-    animation: admin-fade-up 260ms 30ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: admin-fade-up 300ms 20ms var(--adm-snappy, cubic-bezier(0.22, 1, 0.36, 1)) both;
   }
 
   .admin-stagger-2 {
-    animation: admin-fade-up 260ms 70ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: admin-fade-up 320ms 60ms var(--adm-snappy, cubic-bezier(0.22, 1, 0.36, 1)) both;
   }
 
   .admin-stagger-3 {
-    animation: admin-fade-up 260ms 110ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: admin-fade-up 340ms 105ms var(--adm-snappy, cubic-bezier(0.22, 1, 0.36, 1)) both;
   }
 
   .admin-stagger-4 {
-    animation: admin-fade-up 260ms 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: admin-fade-up 360ms 150ms var(--adm-snappy, cubic-bezier(0.22, 1, 0.36, 1)) both;
   }
 
   @keyframes admin-fade-up {
     from {
       opacity: 0;
-      transform: translateY(10px);
+      transform: translateY(10px) scale(0.992);
     }
     to {
       opacity: 1;
-      transform: translateY(0);
+      transform: translateY(0) scale(1);
     }
+  }
+
+  .admin-shell .notice-banner {
+    transition: opacity 220ms var(--adm-snappy), transform 260ms var(--adm-snappy);
+  }
+
+  @starting-style {
+    .admin-shell .notice-banner {
+      opacity: 0;
+      transform: translateY(-6px) scale(0.99);
+    }
+  }
+
+  .admin-shell .btn,
+  .admin-shell .admin-segmented-btn,
+  .admin-shell .admin-icon-btn,
+  .admin-shell .admin-work-tab-wrap,
+  .admin-shell .admin-pref-tile,
+  .admin-shell .admin-feed-row,
+  .admin-shell .admin-spark-row {
+    transition:
+      transform 160ms var(--adm-snappy),
+      background-color 160ms ease,
+      border-color 160ms ease,
+      color 160ms ease,
+      box-shadow 180ms ease;
+  }
+
+  .admin-shell .btn:active:not(:disabled),
+  .admin-shell .admin-icon-btn:active,
+  .admin-shell .admin-segmented-btn:active,
+  .admin-shell .admin-shortcut-tile:active {
+    transform: scale(0.97);
+  }
+
+  .admin-shell .admin-card {
+    transition: border-color 180ms ease, box-shadow 220ms ease;
+  }
+
+  .admin-shell .data-table tbody tr {
+    transition: background-color 140ms ease;
+  }
+
+  .admin-shell .data-table tbody tr:hover {
+    background-color: var(--adm-surface-soft, #faf9f6);
+  }
+
+  .admin-shell .admin-spark-row:hover {
+    border-color: var(--adm-border-strong, #d4d1c7);
+    transform: translateX(2px);
   }
 }
 
@@ -2897,10 +2958,68 @@ th[aria-sort] .admin-sort-ind {
   border-inline-start: 1px solid var(--adm-border, #e7e5df);
 }
 
+/* Top-layer dialog & slide-over drawer transitions (overlay + allow-discrete + @starting-style) */
+.admin-drawer-dialog,
+.admin-detail-drawer,
+.admin-cmd-dialog,
+.admin-modal-dialog {
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 240ms;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  transition-behavior: allow-discrete;
+}
+
+.admin-drawer-dialog::backdrop,
+.admin-detail-drawer::backdrop,
+.admin-cmd-dialog::backdrop,
+.admin-modal-dialog::backdrop {
+  background-color: rgb(15 23 42 / 0);
+  backdrop-filter: blur(0px);
+  transition-property: background-color, backdrop-filter, display, overlay;
+  transition-duration: 220ms;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
+}
+
+.admin-drawer-dialog[open],
+.admin-detail-drawer[open],
+.admin-cmd-dialog[open],
+.admin-modal-dialog[open] {
+  opacity: 1;
+}
+
+@starting-style {
+  .admin-drawer-dialog[open],
+  .admin-detail-drawer[open],
+  .admin-cmd-dialog[open],
+  .admin-modal-dialog[open] {
+    opacity: 0;
+  }
+}
+
+.admin-drawer-dialog[open]::backdrop,
+.admin-detail-drawer[open]::backdrop,
+.admin-cmd-dialog[open]::backdrop,
+.admin-modal-dialog[open]::backdrop {
+  background-color: rgb(15 23 42 / 0.34);
+  backdrop-filter: blur(3px);
+}
+
+@starting-style {
+  .admin-drawer-dialog[open]::backdrop,
+  .admin-detail-drawer[open]::backdrop,
+  .admin-cmd-dialog[open]::backdrop,
+  .admin-modal-dialog[open]::backdrop {
+    background-color: rgb(15 23 42 / 0);
+    backdrop-filter: blur(0px);
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .admin-drawer-dialog,
   .admin-detail-drawer {
-    transform: translateX(28px);
+    transform: translateX(32px);
   }
 
   .admin-drawer-dialog[open],
@@ -2911,8 +3030,38 @@ th[aria-sort] .admin-sort-ind {
   @starting-style {
     .admin-drawer-dialog[open],
     .admin-detail-drawer[open] {
-      transform: translateX(28px);
+      transform: translateX(32px);
     }
+  }
+
+  .admin-cmd-dialog,
+  .admin-modal-dialog {
+    transform: translateY(10px) scale(0.96);
+  }
+
+  .admin-cmd-dialog[open],
+  .admin-modal-dialog[open] {
+    transform: translateY(0) scale(1);
+  }
+
+  @starting-style {
+    .admin-cmd-dialog[open],
+    .admin-modal-dialog[open] {
+      transform: translateY(10px) scale(0.96);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .admin-drawer-dialog,
+  .admin-detail-drawer,
+  .admin-cmd-dialog,
+  .admin-modal-dialog,
+  .admin-drawer-dialog::backdrop,
+  .admin-detail-drawer::backdrop,
+  .admin-cmd-dialog::backdrop,
+  .admin-modal-dialog::backdrop {
+    transition-duration: 90ms;
   }
 }
 
@@ -2960,6 +3109,29 @@ th[aria-sort] .admin-sort-ind {
   z-index: 60;
   display: grid;
   gap: 10px;
+  opacity: 1;
+  transform-origin: top right;
+  transition: opacity 180ms ease-out, transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@starting-style {
+  .admin-notif-popover {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @starting-style {
+    .admin-notif-popover {
+      transform: translateY(-8px) scale(0.96);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .admin-notif-popover {
+    transition-duration: 90ms;
+  }
 }
 
 /* Editorial Admin Login Stage (Warm Porcelain Alabaster) */

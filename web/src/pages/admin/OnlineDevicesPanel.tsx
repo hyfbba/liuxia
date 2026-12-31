@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   api,
   formatLocalTime,
@@ -47,10 +47,24 @@ export function OnlineDevicesPanel() {
   const [disconnectingPeerId, setDisconnectingPeerId] = useState<string | null>(null);
   const [commandingId, setCommandingId] = useState<string | null>(null);
   const [detailDevice, setDetailDevice] = useState<OnlineDeviceInfo | null>(null);
+  const [banModalDevice, setBanModalDevice] = useState<OnlineDeviceInfo | null>(null);
+  const [banMode, setBanMode] = useState<'device' | 'device_ip' | 'device_cidr'>('device');
+  const [banBusy, setBanBusy] = useState(false);
+  const banDialogRef = useRef<HTMLDialogElement | null>(null);
   const [trajectory, setTrajectory] = useState<RecentVisitInfo[]>([]);
   const [trajLoading, setTrajLoading] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    const dlg = banDialogRef.current;
+    if (!dlg) return;
+    if (banModalDevice) {
+      if (!dlg.open) dlg.showModal();
+    } else if (dlg.open) {
+      dlg.close();
+    }
+  }, [banModalDevice]);
 
   // Mirror shared live context immediately whenever SSE presence_sync or dashboard push arrives
   useEffect(() => {
@@ -204,16 +218,73 @@ export function OnlineDevicesPanel() {
     }
   };
 
-  const handleBlockDeviceIp = async (d: OnlineDeviceInfo) => {
-    if (!d.ip) return;
-    if (!window.confirm(`确认封禁来源地址 ${d.ip}（24 小时）吗？封禁后该地址将无法访问公开接口与互传信令。`)) return;
+  const suggestSubnetCidr = (ip: string): string | null => {
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip.trim());
+    if (!m) return null;
+    const nums = m.slice(1).map(Number);
+    if (nums.some((n) => n < 0 || n > 255)) return null;
+    return `${nums[0]}.${nums[1]}.${nums[2]}.0/24`;
+  };
+
+  const openBanModal = (d: OnlineDeviceInfo) => {
+    setError('');
+    setNotice('');
+    setBanMode(d.deviceId ? 'device' : 'device_ip');
+    setBanModalDevice(d);
+  };
+
+  const confirmBanDevice = async () => {
+    const d = banModalDevice;
+    if (!d) return;
+    setBanBusy(true);
     setError('');
     setNotice('');
     try {
-      await api.adminAddBlocklist({ ip: d.ip, reason: `在实时在线设备中封禁（${d.deviceName}）`, ttlHours: 24 });
-      setNotice(`已将 ${d.ip} 加入黑名单（24 小时），可在「安全防护与告警」随时解封`);
+      let totalKicked = 0;
+      const rulesAdded: string[] = [];
+      const devIdClean = (d.deviceId || '').trim();
+      if (devIdClean) {
+        const resDev = await api.adminAddBlocklist({
+          ip: `device:${devIdClean}`,
+          reason: `在实时在线设备中精准封禁设备（${d.deviceName}）`,
+          ttlHours: 24
+        });
+        totalKicked += resDev.kickedConnections ?? 0;
+        rulesAdded.push(resDev.ip);
+      }
+      if (banMode === 'device_ip' && d.ip) {
+        const resIp = await api.adminAddBlocklist({
+          ip: d.ip,
+          reason: `在实时在线设备中封禁地址（${d.deviceName}）`,
+          ttlHours: 24,
+          allowSelfIp: true
+        });
+        totalKicked += resIp.kickedConnections ?? 0;
+        rulesAdded.push(resIp.ip);
+      } else if (banMode === 'device_cidr' && d.ip) {
+        const cidr = suggestSubnetCidr(d.ip) || d.ip;
+        const resCidr = await api.adminAddBlocklist({
+          ip: cidr,
+          reason: `在实时在线设备中封禁浮动网段（${d.deviceName}）`,
+          ttlHours: 24,
+          allowSelfIp: true
+        });
+        totalKicked += resCidr.kickedConnections ?? 0;
+        rulesAdded.push(resCidr.ip);
+      }
+      setNotice(
+        totalKicked > 0
+          ? `已封禁 ${rulesAdded.join(' + ')}（24 小时），并立即踢断 ${totalKicked} 条在线连接`
+          : `已加入黑名单：${rulesAdded.join(' + ')}（24 小时，管理后台不受影响）`
+      );
+      setBanModalDevice(null);
+      setDetailDevice(null);
+      fetchOnline(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '封禁地址失败');
+      setError(err instanceof Error ? err.message : '封禁设备失败');
+      setBanModalDevice(null);
+    } finally {
+      setBanBusy(false);
     }
   };
 
@@ -561,9 +632,9 @@ export function OnlineDevicesPanel() {
                   <button
                     type="button"
                     className="btn btn-danger btn-sm"
-                    onClick={() => void handleBlockDeviceIp(detailDevice)}
+                    onClick={() => openBanModal(detailDevice)}
                   >
-                    封禁此地址
+                    封禁此设备 / 地址
                   </button>
                 </>
               )}
@@ -590,6 +661,8 @@ export function OnlineDevicesPanel() {
       >
         {detailDevice && (
           <>
+            {error && <div role="alert" className="notice-banner notice-banner-danger">{error}</div>}
+            {notice && <div role="status" className="notice-banner notice-banner-success">{notice}</div>}
             <div
               style={{
                 display: 'grid',
@@ -681,6 +754,117 @@ export function OnlineDevicesPanel() {
           </>
         )}
       </AdminSlideDrawer>
+
+      {/* Native <dialog> 3-mode Smart Device/IP Ban Modal */}
+      <dialog
+        ref={banDialogRef}
+        aria-labelledby="ban-modal-title"
+        onClose={() => setBanModalDevice(null)}
+        style={{
+          maxInlineSize: 480,
+          inlineSize: 'calc(100% - 32px)',
+          padding: 0,
+          borderRadius: 16,
+          border: '1px solid var(--adm-border)',
+          background: 'var(--adm-surface)',
+          color: 'var(--adm-ink)',
+          boxShadow: '0 24px 60px rgba(0,0,0,.22)',
+          overscrollBehavior: 'contain'
+        }}
+      >
+        {banModalDevice && (
+          <div style={{ padding: 22, display: 'grid', gap: 14 }}>
+            <div>
+              <h1 id="ban-modal-title" style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>
+                封禁终端 · {banModalDevice.deviceName}
+              </h1>
+              <p style={{ margin: '6px 0 0', fontSize: 13, color: 'var(--adm-ink-2)', lineHeight: 1.55 }}>
+                封禁后立即踢断其互传信令与网页实时流，并拦截官网页面、下载和接口（默认 24 小时，管理后台始终自动豁免不会被锁）。
+              </p>
+            </div>
+
+            <fieldset style={{ border: 0, margin: 0, padding: 0, display: 'grid', gap: 8 }}>
+              <legend style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--adm-ink-2)', marginBlockEnd: 6 }}>选择拦截范围</legend>
+
+              {banModalDevice.deviceId && (
+                <label className="switch-row" style={{ cursor: 'pointer', alignItems: 'flex-start', gap: 10 }}>
+                  <input
+                    type="radio"
+                    name="banMode"
+                    checked={banMode === 'device'}
+                    onChange={() => setBanMode('device')}
+                    style={{ marginBlockStart: 3 }}
+                  />
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 600 }}>仅精准封禁此设备（推荐）</div>
+                    <div style={{ fontSize: 12, color: 'var(--adm-ink-3)' }}>
+                      绑定设备标识 <code className="mono">{banModalDevice.deviceId.slice(0, 14)}</code>：即使对方切 5G 或换 IPv6 仍被 403 拦截，且不误伤同 Wi-Fi 的电脑/其他手机
+                    </div>
+                  </div>
+                </label>
+              )}
+
+              {banModalDevice.ip && (
+                <label className="switch-row" style={{ cursor: 'pointer', alignItems: 'flex-start', gap: 10 }}>
+                  <input
+                    type="radio"
+                    name="banMode"
+                    checked={banMode === 'device_ip'}
+                    onChange={() => setBanMode('device_ip')}
+                    style={{ marginBlockStart: 3 }}
+                  />
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 600 }}>同时封禁设备 + 当前单点 IP（{banModalDevice.ip}）</div>
+                    <div style={{ fontSize: 12, color: 'var(--adm-ink-3)' }}>
+                      连带拦截该出口 IP 的公开网页/下载访问（你的管理后台自动豁免不受影响）
+                    </div>
+                  </div>
+                </label>
+              )}
+
+              {banModalDevice.ip && suggestSubnetCidr(banModalDevice.ip) && (
+                <label className="switch-row" style={{ cursor: 'pointer', alignItems: 'flex-start', gap: 10 }}>
+                  <input
+                    type="radio"
+                    name="banMode"
+                    checked={banMode === 'device_cidr'}
+                    onChange={() => setBanMode('device_cidr')}
+                    style={{ marginBlockStart: 3 }}
+                  />
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 600 }}>
+                      同时封禁设备 + /24 浮动网段（{suggestSubnetCidr(banModalDevice.ip)}）
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--adm-ink-3)' }}>
+                      适合 4G/5G 蜂窝网络每次请求都更换末尾数字的异常访问者
+                    </div>
+                  </div>
+                </label>
+              )}
+            </fieldset>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                autoFocus
+                disabled={banBusy}
+                onClick={() => setBanModalDevice(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                disabled={banBusy}
+                onClick={() => void confirmBanDevice()}
+              >
+                {banBusy ? '正在下发封禁...' : '立即封禁并踢下线'}
+              </button>
+            </div>
+          </div>
+        )}
+      </dialog>
     </div>
   );
 }

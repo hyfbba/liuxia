@@ -118,6 +118,40 @@ func Open(dbPath string) (*DB, error) {
 	_, _ = sqlDB.Exec(`CREATE INDEX IF NOT EXISTS idx_usage_events_os ON usage_events(os_name);`)
 	_, _ = sqlDB.Exec(`CREATE INDEX IF NOT EXISTS idx_usage_events_ref ON usage_events(referrer_host);`)
 
+	alertEmailUpgrades := []struct {
+		col string
+		def string
+	}{
+		{"email_enabled", "INTEGER NOT NULL DEFAULT 0"},
+		{"smtp_provider", "TEXT NOT NULL DEFAULT '163'"},
+		{"smtp_host", "TEXT NOT NULL DEFAULT 'smtp.163.com'"},
+		{"smtp_port", "INTEGER NOT NULL DEFAULT 465"},
+		{"smtp_security", "TEXT NOT NULL DEFAULT 'ssl'"},
+		{"smtp_username", "TEXT NOT NULL DEFAULT ''"},
+		{"smtp_password", "TEXT NOT NULL DEFAULT ''"},
+		{"email_from", "TEXT NOT NULL DEFAULT ''"},
+		{"email_to", "TEXT NOT NULL DEFAULT ''"},
+		{"notify_admin_login", "INTEGER NOT NULL DEFAULT 1"},
+		{"notify_host_warn", "INTEGER NOT NULL DEFAULT 1"},
+		{"notify_startup", "INTEGER NOT NULL DEFAULT 0"},
+		{"daily_report_enabled", "INTEGER NOT NULL DEFAULT 1"},
+		{"daily_report_hour", "INTEGER NOT NULL DEFAULT 21"},
+		{"last_daily_report_date", "TEXT NOT NULL DEFAULT ''"},
+		{"last_email_status", "TEXT NOT NULL DEFAULT ''"},
+		{"last_email_error", "TEXT NOT NULL DEFAULT ''"},
+		{"last_email_at", "TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, u := range alertEmailUpgrades {
+		if err := ensureColumn(sqlDB, "alert_configs", u.col, u.def); err != nil {
+			_ = sqlDB.Close()
+			return nil, fmt.Errorf("upgrade alert_configs.%s: %w", u.col, err)
+		}
+	}
+	if err := ensureColumn(sqlDB, "alert_history", "channel", "TEXT NOT NULL DEFAULT 'webhook'"); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("upgrade alert_history.channel: %w", err)
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339)
 	if _, err := sqlDB.Exec(
 		`INSERT OR IGNORE INTO relay_settings (id, relay_enabled, max_concurrent_sessions, max_bytes_per_sec, global_max_bytes_per_sec, idle_timeout_sec, updated_at)

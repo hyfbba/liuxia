@@ -354,29 +354,34 @@ export function AnalyticsPanel() {
 
   const handleExportExcel = () => {
     const today = new Date().toISOString().slice(0, 10);
+    const code = `LX-VIS-${today.replace(/-/g, '')}`;
+    const scopeLabel = selectedProvince ? `筛选地域：${selectedProvince}` : '统计范围：全国及海外';
+    const meta = `报表编号：${code}   ｜   统计日期：${today}   ｜   ${scopeLabel}   ｜   制表单位：流匣运营管理平台`;
     const sum = data?.summary;
     downloadXlsxWorkbook(`流匣访客画像与地域报表_${today}.xlsx`, [
       {
         name: '实时访客画像明细',
-        title: `流匣后台 · 实时访客画像明细（${today}${selectedProvince ? ` · 筛选：${selectedProvince}` : ''} · 纯本地浏览器生成，不存服务器）`,
+        title: '流匣平台实时访客画像明细表',
+        subtitle: meta,
+        orientation: 'landscape',
         columns: [
-          { header: '记录编号', width: 11 },
-          { header: '访问时间', width: 21 },
-          { header: '来源地址', width: 17 },
-          { header: '省份', width: 14 },
-          { header: '城市', width: 12 },
-          { header: '运营商', width: 14 },
-          { header: '终端类型', width: 13 },
-          { header: '操作系统', width: 16 },
-          { header: '浏览器或客户端', width: 16 },
-          { header: '设备型号', width: 15 },
-          { header: '屏幕分辨率', width: 18 },
-          { header: '硬件概况', width: 18 },
-          { header: '网络环境', width: 16 },
-          { header: '来源渠道', width: 15 },
-          { header: '停留秒数', width: 11 },
-          { header: '行为事件', width: 16 },
-          { header: '页面与功能详情', width: 22 }
+          { header: '记录编号', width: 11, align: 'center', format: 'int' },
+          { header: '访问时间', width: 21, align: 'center' },
+          { header: '来源地址', width: 17, align: 'center' },
+          { header: '省份', width: 14, align: 'center' },
+          { header: '城市', width: 12, align: 'center' },
+          { header: '运营商', width: 14, align: 'center' },
+          { header: '终端类型', width: 12, align: 'center' },
+          { header: '操作系统', width: 16, align: 'left' },
+          { header: '浏览器或客户端', width: 16, align: 'left' },
+          { header: '设备型号', width: 15, align: 'left' },
+          { header: '屏幕分辨率', width: 16, align: 'center' },
+          { header: '硬件概况', width: 18, align: 'left' },
+          { header: '网络环境', width: 14, align: 'center' },
+          { header: '来源渠道', width: 16, align: 'left' },
+          { header: '停留秒数', width: 11, format: 'int' },
+          { header: '行为事件', width: 15, align: 'center' },
+          { header: '页面与功能详情', width: 24, align: 'left' }
         ],
         rows: filteredVisits.map((v) => [
           v.id,
@@ -400,13 +405,15 @@ export function AnalyticsPanel() {
       },
       {
         name: '各省地域分布',
-        title: `流匣全国各省份访客活跃排行（${today}）`,
+        title: '全国各省份及地区访客活跃排行表',
+        subtitle: meta,
+        showTotals: true,
         columns: [
-          { header: '排名', width: 10 },
-          { header: '省份 / 地区', width: 20 },
-          { header: '独立访客数', width: 15 },
-          { header: '累计互动次数', width: 15 },
-          { header: '占比（%）', width: 14 }
+          { header: '排名', width: 10, align: 'center', format: 'int' },
+          { header: '省份 / 地区', width: 20, align: 'left' },
+          { header: '独立访客数', width: 15, format: 'int', aggregate: 'sum' },
+          { header: '累计互动次数', width: 15, format: 'int', aggregate: 'sum' },
+          { header: '全国占比', width: 14, format: 'percent' }
         ],
         rows: (data?.provinceStats || []).map((p, i) => [
           i + 1,
@@ -418,34 +425,37 @@ export function AnalyticsPanel() {
       },
       {
         name: '近多日访问趋势',
-        title: `流匣近 ${days} 日访客、互动与下载趋势（${today}）`,
+        title: `近 ${days} 日访客、互动与安装包下载趋势表`,
+        subtitle: meta,
+        showTotals: true,
         columns: [
-          { header: '日期（北京时间）', width: 18 },
-          { header: '独立访客数', width: 15 },
-          { header: '总访问与互动', width: 15 },
-          { header: '安装包下载量', width: 15 }
+          { header: '统计日期', width: 18, align: 'center' },
+          { header: '独立访客数', width: 15, format: 'int', aggregate: 'sum' },
+          { header: '累计互动次数', width: 15, format: 'int', aggregate: 'sum' },
+          { header: '安装包下载量', width: 15, format: 'int', aggregate: 'sum' }
         ],
         rows: (data?.dailyTrend || []).map((p) => [p.date, p.uniqueVisitors, p.totalEvents, p.downloads])
       },
       {
         name: '运营指标汇总',
-        title: `流匣访客规模与转化核心摘要（${today}）`,
+        title: '流匣平台访客规模与转化核心摘要表',
+        subtitle: meta,
         columns: [
-          { header: '核心指标', width: 24 },
-          { header: '统计结果', width: 18 },
-          { header: '说明', width: 42 }
+          { header: '核心统计指标', width: 24, align: 'left' },
+          { header: '统计数值', width: 16, format: 'int' },
+          { header: '统计口径与说明', width: 44, align: 'left' }
         ],
         rows: [
-          ['累计独立访客', sum?.totalUniqueUsers ?? 0, `累计产生 ${sum?.totalEvents ?? 0} 次访问与功能互动`],
-          ['今日活跃访客', sum?.todayUniqueUsers ?? 0, `昨日 ${sum?.yesterdayUniqueUsers ?? 0} 人 · 今日互动 ${sum?.todayEvents ?? 0} 次`],
-          ['近七日活跃访客', sum?.weekUniqueUsers ?? 0, `老访客回访占比 ${sum?.returnVisitorRate ?? 0}%`],
-          ['平均页面停留（秒）', sum?.avgDwellSec ?? 0, '按真实离页心跳计算'],
-          ['工具与互传体验', sum?.toolUses ?? 0, `安装包下载 ${sum?.totalDownloads ?? 0} 次`],
-          ['覆盖省份与地区', sum?.provinceCount ?? 0, '已自动归并省市行政区与运营商']
+          ['累计独立访客（人）', sum?.totalUniqueUsers ?? 0, `累计产生 ${sum?.totalEvents ?? 0} 次访问与功能互动`],
+          ['今日活跃访客（人）', sum?.todayUniqueUsers ?? 0, `昨日 ${sum?.yesterdayUniqueUsers ?? 0} 人，今日互动 ${sum?.todayEvents ?? 0} 次`],
+          ['近七日活跃访客（人）', sum?.weekUniqueUsers ?? 0, `老访客回访占比 ${sum?.returnVisitorRate ?? 0}%`],
+          ['平均页面停留（秒）', sum?.avgDwellSec ?? 0, '按真实离页心跳口径统计'],
+          ['在线工具与互传体验（次）', sum?.toolUses ?? 0, `安装包累计下载 ${sum?.totalDownloads ?? 0} 次`],
+          ['覆盖省份与地区（个）', sum?.provinceCount ?? 0, '已自动归并省市行政区与运营商']
         ]
       }
     ]);
-    setNotice('已于本地浏览器导出 4 工作表标准 Excel 文件（.xlsx），服务器不保存任何导出数据');
+    setNotice('已导出正式版 4 工作表访客画像报表（.xlsx，含公式汇总与打印分页排版）');
   };
 
   const [c1, c2, c3, c4, c5] = theme.series;
@@ -1604,15 +1614,20 @@ export function AnalyticsPanel() {
                 className="btn btn-danger btn-sm"
                 onClick={() => {
                   const target = detailVisit.ip;
-                  if (!window.confirm(`确认封禁来源地址 ${target}（24 小时）吗？`)) return;
+                  if (!window.confirm(`确认封禁来源地址 ${target}（24 小时）吗？管理后台已自动豁免，不会锁死控制台。`)) return;
                   void api
-                    .adminAddBlocklist({ ip: target, reason: '在访客大屏手动封禁异常来源', ttlHours: 24 })
-                    .then(() => {
-                      setNotice(`已封禁来源地址 ${target}（24 小时），可在「安全防护与告警」随时管理`);
+                    .adminAddBlocklist({ ip: target, reason: '在访客大屏手动封禁异常来源', ttlHours: 24, allowSelfIp: true })
+                    .then((added) => {
+                      const kickText = added.kickedConnections && added.kickedConnections > 0
+                        ? `，并踢断 ${added.kickedConnections} 条在线连接`
+                        : '';
+                      const selfTip = added.selfIpMatched ? '（前台已拦截；管理后台自动豁免不受影响）' : '';
+                      setNotice(`已封禁来源地址 ${added.ip}（24 小时）${kickText}${selfTip}`);
                       setDetailVisit(null);
                     })
                     .catch((err) => {
                       setError(err instanceof Error ? err.message : '封禁来源地址失败');
+                      setDetailVisit(null);
                     });
                 }}
               >

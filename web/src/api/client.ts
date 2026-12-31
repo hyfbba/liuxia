@@ -223,6 +223,17 @@ export interface BlockedIpInfo {
   lastHitAt: string;
   expiresAt: string;
   createdAt: string;
+  expired?: boolean;
+  isCidr?: boolean;
+  isDevice?: boolean;
+  kickedConnections?: number;
+  selfIpMatched?: boolean;
+}
+
+export interface BlocklistCheckResult {
+  ip: string;
+  blocked: boolean;
+  matchedRule: BlockedIpInfo | null;
 }
 
 export interface AlertConfigInfo {
@@ -233,11 +244,55 @@ export interface AlertConfigInfo {
   notifyLoginFail: boolean;
   notifyFeedback: boolean;
   notifyRelay: boolean;
+  // Email SMTP + Scheduled Status Report
+  emailEnabled?: boolean;
+  smtpProvider?: '163' | 'qq' | '126' | 'aliyun' | 'gmail' | 'outlook' | 'custom' | string;
+  smtpHost?: string;
+  smtpPort?: number;
+  smtpSecurity?: 'ssl' | 'starttls' | string;
+  smtpUsername?: string;
+  smtpPassword?: string;
+  smtpPasswordSet?: boolean;
+  clearSmtpPassword?: boolean;
+  emailFrom?: string;
+  emailTo?: string;
+  notifyAdminLogin?: boolean;
+  notifyHostWarn?: boolean;
+  notifyStartup?: boolean;
+  dailyReportEnabled?: boolean;
+  dailyReportHour?: number;
+  lastDailyReportDate?: string;
+  lastEmailStatus?: '' | 'ok' | 'error' | string;
+  lastEmailError?: string;
+  lastEmailAt?: string;
   updatedAt?: string;
+}
+
+export interface EmailAlertUpdatePayload {
+  emailEnabled: boolean;
+  smtpProvider: string;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecurity: string;
+  smtpUsername: string;
+  smtpPassword?: string;
+  clearSmtpPassword?: boolean;
+  emailFrom: string;
+  emailTo: string;
+  notifyCrash?: boolean;
+  notifyLoginFail?: boolean;
+  notifyFeedback?: boolean;
+  notifyRelay?: boolean;
+  notifyAdminLogin: boolean;
+  notifyHostWarn: boolean;
+  notifyStartup: boolean;
+  dailyReportEnabled: boolean;
+  dailyReportHour: number;
 }
 
 export interface AlertHistoryInfo {
   id: number;
+  channel?: 'webhook' | 'email' | string;
   eventType: string;
   title: string;
   content: string;
@@ -357,9 +412,41 @@ export interface HealthCheckItem {
   actionTab: string;
 }
 
+export interface HostMetricsInfo {
+  os: string;
+  arch: string;
+  cpuCores: number;
+  cpuPercent: number;
+  load1: number;
+  load5: number;
+  load15: number;
+  memTotalBytes: number;
+  memUsedBytes: number;
+  memAvailBytes: number;
+  memUsedPercent: number;
+  diskTotalBytes: number;
+  diskUsedBytes: number;
+  diskAvailBytes: number;
+  diskUsedPercent: number;
+  hostUptimeSec: number;
+  supported: boolean;
+}
+
+export interface SSLCertInfo {
+  domain: string;
+  issuer: string;
+  notAfter: string;
+  daysRemaining: number;
+  status: 'ok' | 'warn' | 'critical' | 'unknown' | string;
+  error?: string;
+  checkedAt: string;
+}
+
 export interface HealthCheckupInfo {
   score: number;
   storedUserBytes: number;
+  host?: HostMetricsInfo;
+  sslCert?: SSLCertInfo;
   checks: HealthCheckItem[];
   checkedAt: string;
 }
@@ -479,6 +566,8 @@ export interface DashboardData {
   openFeedbackCount?: number;
   blockedIpCount?: number;
   runtimeHistory?: RuntimeSampleInfo[];
+  host?: HostMetricsInfo;
+  sslCert?: SSLCertInfo;
   system?: {
     uptimeSec: number;
     goroutines: number;
@@ -837,7 +926,7 @@ export const api = {
     requestJSON<{ status: string }>(`/api/v1/admin/feedback/${id}`, { method: 'DELETE' }),
 
   adminListBlocklist: () => requestJSON<{ items: BlockedIpInfo[]; activeCount: number }>('/api/v1/admin/security/blocklist'),
-  adminAddBlocklist: (body: { ip: string; reason: string; ttlHours?: number }) =>
+  adminAddBlocklist: (body: { ip: string; reason: string; ttlHours?: number; allowSelfIp?: boolean }) =>
     requestJSON<BlockedIpInfo>('/api/v1/admin/security/blocklist', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -845,6 +934,12 @@ export const api = {
     }),
   adminRemoveBlocklist: (id: number) =>
     requestJSON<{ status: string; ip: string }>(`/api/v1/admin/security/blocklist/${id}`, { method: 'DELETE' }),
+  adminPruneExpiredBlocklist: () =>
+    requestJSON<{ status: string; deleted: number; activeCount: number }>('/api/v1/admin/security/blocklist/prune-expired', {
+      method: 'POST'
+    }),
+  adminCheckBlocklistIp: (ip: string) =>
+    requestJSON<BlocklistCheckResult>(`/api/v1/admin/security/blocklist/check?ip=${encodeURIComponent(ip)}`),
 
   adminGetAlertConfig: () => requestJSON<AlertConfigInfo>('/api/v1/admin/alerts/config'),
   adminUpdateAlertConfig: (cfg: AlertConfigInfo) =>
@@ -854,8 +949,25 @@ export const api = {
       body: JSON.stringify(cfg)
     }),
   adminTestAlert: () => requestJSON<{ status: string }>('/api/v1/admin/alerts/test', { method: 'POST' }),
-  adminListAlertHistory: (limit = 40) =>
+  adminUpdateEmailAlertConfig: (payload: EmailAlertUpdatePayload) =>
+    requestJSON<AlertConfigInfo>('/api/v1/admin/alerts/email', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }),
+  adminTestEmailAlert: () => requestJSON<{ status: string }>('/api/v1/admin/alerts/email/test', { method: 'POST' }),
+  adminSendStatusReportNow: () =>
+    requestJSON<{ status: string; healthScore: number }>('/api/v1/admin/alerts/email/report-now', { method: 'POST' }),
+  adminListAlertHistory: (limit = 60) =>
     requestJSON<{ items: AlertHistoryInfo[] }>(`/api/v1/admin/alerts/history?limit=${limit}`),
+  adminDeleteAlertHistoryItem: (id: number) =>
+    requestJSON<{ status: string; id: number }>(`/api/v1/admin/alerts/history/${id}`, { method: 'DELETE' }),
+  adminDeleteAlertHistoryBatch: (body: { ids?: number[]; channel?: 'all' | 'email' | 'webhook' }) =>
+    requestJSON<{ status: string; deleted: number }>('/api/v1/admin/alerts/history/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }),
 
   adminGetRetention: () => requestJSON<RetentionSettingsInfo>('/api/v1/admin/maintenance/retention'),
   adminUpdateRetention: (cfg: RetentionSettingsInfo) =>

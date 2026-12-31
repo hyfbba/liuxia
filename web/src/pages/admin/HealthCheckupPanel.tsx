@@ -111,34 +111,40 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
 
   const handleExportFullExcel = () => {
     const today = new Date().toISOString().slice(0, 10);
+    const code = `LX-CHK-${today.replace(/-/g, '')}`;
+    const meta = `报表编号：${code}   ｜   巡检日期：${today}   ｜   综合评分：${score ?? 0} 分   ｜   制表单位：流匣运营管理平台`;
     const sum = analytics?.summary;
     downloadXlsxWorkbook(`流匣全量运营与体检报表_${today}.xlsx`, [
       {
         name: '系统体检与总览',
-        title: `流匣后台 · 系统深度体检与运营总览（${today} · 纯本地浏览器生成，不落盘服务器）`,
+        title: '流匣平台系统深度体检与健康评估报告',
+        subtitle: meta,
         columns: [
-          { header: '巡检与指标项', width: 24 },
-          { header: '当前状态 / 数值', width: 18 },
-          { header: '详细说明', width: 54 }
+          { header: '巡检与核验项目', width: 24, align: 'left' },
+          { header: '核验结果', width: 14, align: 'center', semanticStatus: true },
+          { header: '指标读数', width: 16, align: 'right' },
+          { header: '巡检详情与评估说明', width: 52, align: 'left' }
         ],
         rows: [
-          ['系统综合健康分', `${score ?? 0} 分`, `巡检时间：${formatLocalTime(checkup?.checkedAt)}`],
-          ['用户传输文件服务端落盘', `${checkup?.storedUserBytes ?? 0} 字节`, '所有直连与流式转发均不写入磁盘'],
-          ['累计独立访客', sum?.totalUniqueUsers ?? 0, `今日活跃 ${sum?.todayUniqueUsers ?? 0} 人 · 近七日 ${sum?.weekUniqueUsers ?? 0} 人`],
-          ['安装包累计下载', dashboard?.totalDownloads ?? 0, `今日下载 ${sum?.todayDownloads ?? 0} 次 · 覆盖 ${sum?.provinceCount ?? 0} 地区`],
-          ['平均页面停留（秒）', sum?.avgDwellSec ?? 0, `老访客回访占比 ${sum?.returnVisitorRate ?? 0}%`],
-          ...(checkup?.checks || []).map((c) => [c.title, STATUS_META[c.status]?.label || c.status, c.detail])
+          ['系统综合健康评分', (score ?? 0) >= 90 ? '优秀' : (score ?? 0) >= 75 ? '预警' : '异常', `${score ?? 0} / 100 分`, `巡检完成时间：${formatLocalTime(checkup?.checkedAt)}`],
+          ['用户文件零落盘合规', (checkup?.storedUserBytes ?? 0) === 0 ? '合规' : '异常', `${checkup?.storedUserBytes ?? 0} 字节`, '所有直连与流式转发均不写入服务端磁盘'],
+          ['累计独立访客规模', '正常', sum?.totalUniqueUsers ?? 0, `今日活跃 ${sum?.todayUniqueUsers ?? 0} 人，近七日活跃 ${sum?.weekUniqueUsers ?? 0} 人，回访率 ${sum?.returnVisitorRate ?? 0}%`],
+          ['安装包累计分发量', '正常', dashboard?.totalDownloads ?? 0, `今日下载 ${sum?.todayDownloads ?? 0} 次，覆盖 ${sum?.provinceCount ?? 0} 个省份及地区`],
+          ['平均页面停留时长', '正常', `${sum?.avgDwellSec ?? 0} 秒`, '按真实离页心跳口径统计'],
+          ...(checkup?.checks || []).map((c) => [c.title, STATUS_META[c.status]?.label || c.status, '自动巡检', c.detail])
         ]
       },
       {
         name: '各省活跃分布',
-        title: `流匣全国各省份活跃排行（${today}）`,
+        title: '全国各省份及地区访客活跃排行表',
+        subtitle: meta,
+        showTotals: true,
         columns: [
-          { header: '排名', width: 10 },
-          { header: '省份 / 地区', width: 20 },
-          { header: '独立访客数', width: 16 },
-          { header: '累计互动次数', width: 16 },
-          { header: '全国占比（%）', width: 16 }
+          { header: '排名', width: 10, align: 'center', format: 'int' },
+          { header: '省份 / 地区', width: 22, align: 'left' },
+          { header: '独立访客数', width: 16, format: 'int', aggregate: 'sum' },
+          { header: '累计互动次数', width: 16, format: 'int', aggregate: 'sum' },
+          { header: '全国占比', width: 14, format: 'percent' }
         ],
         rows: (analytics?.provinceStats || []).map((p, i) => [
           i + 1,
@@ -150,12 +156,14 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
       },
       {
         name: '近14日访问趋势',
-        title: `流匣近 14 日访问、互动与安装包下载趋势（${today}）`,
+        title: '近 14 日访问、互动与安装包下载趋势表',
+        subtitle: meta,
+        showTotals: true,
         columns: [
-          { header: '日期（北京时间）', width: 18 },
-          { header: '独立访客数', width: 16 },
-          { header: '总访问与操作', width: 16 },
-          { header: '安装包下载量', width: 16 }
+          { header: '统计日期', width: 18, align: 'center' },
+          { header: '独立访客数', width: 16, format: 'int', aggregate: 'sum' },
+          { header: '累计互动次数', width: 16, format: 'int', aggregate: 'sum' },
+          { header: '安装包下载量', width: 16, format: 'int', aggregate: 'sum' }
         ],
         rows: (analytics?.dailyTrend || []).map((pt) => [
           pt.date,
@@ -166,15 +174,17 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
       },
       {
         name: '版本发布台账',
-        title: `流匣已发布安卓版本台账（${today}）`,
+        title: '流匣安卓正式版发布管理台账',
+        subtitle: meta,
+        showTotals: true,
         columns: [
-          { header: '版本名称', width: 14 },
-          { header: '版本编码', width: 12 },
-          { header: '架构', width: 16 },
-          { header: '安装包体积', width: 14 },
-          { header: '灰度比例（%）', width: 15 },
-          { header: '下载次数', width: 12 },
-          { header: '发布时间', width: 22 }
+          { header: '版本名称', width: 14, align: 'center' },
+          { header: '版本编码', width: 11, align: 'center', format: 'int' },
+          { header: '目标架构', width: 16, align: 'center' },
+          { header: '安装包体积', width: 14, align: 'right' },
+          { header: '灰度比例', width: 12, format: 'percentInt' },
+          { header: '累计下载', width: 14, format: 'int', aggregate: 'sum' },
+          { header: '发布时间', width: 22, align: 'center' }
         ],
         rows: releases.map((r) => [
           r.versionName,
@@ -187,7 +197,7 @@ export function HealthCheckupPanel({ onJumpTab }: { onJumpTab: (tab: AdminTab) =
         ])
       }
     ]);
-    setNotice('已于本地浏览器直接生成 4 工作表标准 Excel 文件（.xlsx），未在服务器留存任何文件');
+    setNotice('已导出正式版 4 工作表体检与运营报表（.xlsx）');
   };
 
   return (

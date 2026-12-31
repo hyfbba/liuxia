@@ -651,4 +651,99 @@ describe('TransferClient receive safety: unique filename, serial queue, and corr
     expect(turboEvents[0]?.url).toBe('');
     expect(turboEvents[0]?.error).toBeTruthy();
   });
+
+  it('automatically scales up to 64 KB SCTP chunks when peer negotiates maxMessageSize >= 65536 and verifies SHA-256 end-to-end', async () => {
+    const sentFrames: Uint8Array[] = [];
+    const sentControls: Array<Record<string, unknown>> = [];
+    const received: ReceivedFileRecord[] = [];
+
+    const sender = new TransferClient('极速发送端', 'desktop', {});
+    const receiver = new TransferClient('极速接收端', 'desktop', {
+      onFileReceived: (rec) => received.push(rec)
+    });
+
+    const sInt = sender as unknown as {
+      channelMode: string;
+      pc: { sctp: { maxMessageSize: number } };
+      dc: Record<string, unknown>;
+      dataLanes: Array<Record<string, unknown>>;
+      sendAppControl: (obj: Record<string, unknown>) => Promise<void>;
+      enqueueIncomingControl: (msg: Record<string, unknown>) => Promise<void>;
+    };
+    const rInt = receiver as unknown as {
+      channelMode: string;
+      sendAppControl: (obj: Record<string, unknown>) => Promise<void>;
+      enqueueIncomingBinary: (raw: Uint8Array) => Promise<void>;
+      enqueueIncomingControl: (msg: Record<string, unknown>) => Promise<void>;
+    };
+
+    sInt.channelMode = 'lan_webrtc';
+    sInt.pc = { sctp: { maxMessageSize: 262144 } };
+    rInt.channelMode = 'lan_webrtc';
+    rInt.sendAppControl = async () => {};
+
+    const primary = {
+      label: 'liuxia-transfer',
+      readyState: 'open',
+      bufferedAmount: 0,
+      send: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    };
+    const bulkLanes = [1, 2, 3, 4].map((idx) => ({
+      label: `liuxia-data-${idx}`,
+      readyState: 'open',
+      bufferedAmount: 0,
+      send: (buf: ArrayBuffer) => {
+        sentFrames.push(new Uint8Array(buf.slice(0)));
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    }));
+    sInt.dc = primary;
+    sInt.dataLanes = [primary, ...bulkLanes];
+    sInt.sendAppControl = async (obj) => {
+      sentControls.push(obj);
+    };
+
+    // 200 KB file at 64 KB negotiated chunks -> 4 frames (instead of 13 frames at 16 KB!)
+    const payload = new Uint8Array(200 * 1024).map((_, i) => (i * 41 + 7) & 0xff);
+    const expectedSha = await sha256Hex(payload);
+    const tid = await sender.sendFiles([new File([payload], 'fast64k.bin')]);
+    expect(tid).toBeTruthy();
+
+    await sInt.enqueueIncomingControl({
+      type: 'FILE_ACCEPT',
+      transferId: tid!,
+      acceptedFileIds: [1]
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(sentFrames.length).toBe(4);
+    expect(sentFrames[0].byteLength).toBe(65_536);
+
+    const doneCtrl = sentControls.find((c) => c.type === 'FILE_DONE');
+    expect(doneCtrl?.sha256).toBe(expectedSha);
+
+    // Feed frames into receiver targetDir in reverse order to verify out-of-order reassembly + worker SHA-256
+    const dir = new FakeDirHandle();
+    await receiver.acceptOffer(
+      {
+        transferId: tid!,
+        senderName: '极速发送端',
+        totalSize: payload.byteLength,
+        items: [{ fileId: 1, name: 'fast64k.bin', size: payload.byteLength, mime: 'application/octet-stream' }]
+      },
+      dir as unknown as FileSystemDirectoryHandle
+    );
+    for (let i = sentFrames.length - 1; i >= 0; i--) {
+      await rInt.enqueueIncomingBinary(sentFrames[i]);
+    }
+    await rInt.enqueueIncomingControl(doneCtrl!);
+
+    expect(received).toHaveLength(1);
+    expect(received[0].verified).toBe(true);
+    expect(received[0].sha256).toBe(expectedSha);
+    expect(dir.files.get('fast64k.bin')?.byteLength).toBe(payload.byteLength);
+  });
 });

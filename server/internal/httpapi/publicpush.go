@@ -9,6 +9,14 @@ type publicSub struct {
 	deviceID string
 	ip       string
 	ch       chan SSEFrame
+	kick     chan struct{}
+	kickOnce sync.Once
+}
+
+func (s *publicSub) closeKick() {
+	s.kickOnce.Do(func() {
+		close(s.kick)
+	})
 }
 
 // PublicPushHub fans out sub-second live updates (announcements, release versions, remote notices)
@@ -30,25 +38,32 @@ func NewPublicPushHub() *PublicPushHub {
 
 // Subscribe registers a live public SSE stream without IP caps (used by internal callers/tests).
 func (h *PublicPushHub) Subscribe(deviceID string) (<-chan SSEFrame, int, func() int) {
-	ch, count, unsub, _ := h.TrySubscribeWithCap(deviceID, "", 0, 0)
+	ch, _, count, unsub, _ := h.TrySubscribeWithKick(deviceID, "", 0, 0)
 	return ch, count, unsub
 }
 
 // TrySubscribeWithCap atomically enforces per-IP and global concurrent SSE limits to prevent Slowloris/FD exhaustion.
 func (h *PublicPushHub) TrySubscribeWithCap(deviceID, ip string, maxPerIP, maxGlobal int) (<-chan SSEFrame, int, func() int, bool) {
+	ch, _, count, unsub, ok := h.TrySubscribeWithKick(deviceID, ip, maxPerIP, maxGlobal)
+	return ch, count, unsub, ok
+}
+
+// TrySubscribeWithKick also returns a kick channel closed immediately when the subscriber's IP is banned.
+func (h *PublicPushHub) TrySubscribeWithKick(deviceID, ip string, maxPerIP, maxGlobal int) (<-chan SSEFrame, <-chan struct{}, int, func() int, bool) {
 	sub := &publicSub{
 		deviceID: deviceID,
 		ip:       ip,
 		ch:       make(chan SSEFrame, 32),
+		kick:     make(chan struct{}),
 	}
 	h.mu.Lock()
 	if maxGlobal > 0 && len(h.subs) >= maxGlobal {
 		h.mu.Unlock()
-		return nil, 0, func() int { return 0 }, false
+		return nil, nil, 0, func() int { return 0 }, false
 	}
 	if maxPerIP > 0 && ip != "" && len(h.byIP[ip]) >= maxPerIP {
 		h.mu.Unlock()
-		return nil, 0, func() int { return 0 }, false
+		return nil, nil, 0, func() int { return 0 }, false
 	}
 	h.subs[sub] = struct{}{}
 	if deviceID != "" {
@@ -89,7 +104,46 @@ func (h *PublicPushHub) TrySubscribeWithCap(deviceID, ip string, maxPerIP, maxGl
 		})
 		return remaining
 	}
-	return sub.ch, count, unsub, true
+	return sub.ch, sub.kick, count, unsub, true
+}
+
+// DisconnectByMatcher immediately kicks all live public SSE streams whose client IP satisfies match.
+func (h *PublicPushHub) DisconnectByMatcher(match func(ip string) bool) int {
+	if h == nil || match == nil {
+		return 0
+	}
+	h.mu.RLock()
+	var targets []*publicSub
+	for sub := range h.subs {
+		if sub.ip != "" && match(sub.ip) {
+			targets = append(targets, sub)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, sub := range targets {
+		sub.closeKick()
+	}
+	return len(targets)
+}
+
+// DisconnectByDeviceID immediately kicks all live public SSE streams belonging to deviceID.
+func (h *PublicPushHub) DisconnectByDeviceID(deviceID string) int {
+	if h == nil || deviceID == "" {
+		return 0
+	}
+	h.mu.RLock()
+	set := h.byDevice[deviceID]
+	targets := make([]*publicSub, 0, len(set))
+	for sub := range set {
+		targets = append(targets, sub)
+	}
+	h.mu.RUnlock()
+
+	for _, sub := range targets {
+		sub.closeKick()
+	}
+	return len(targets)
 }
 
 func (h *PublicPushHub) HasActiveDevice(deviceID string) bool {

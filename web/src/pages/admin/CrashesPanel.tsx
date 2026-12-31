@@ -67,7 +67,18 @@ const AUDIT_ACTION_LABELS: Record<string, { label: string; cls: string }> = {
   'crash.batch_update': { label: '批量处置工单', cls: 'badge-success' },
   'crash.group.update': { label: '批量标记问题组', cls: 'badge-success' },
   'crash.delete': { label: '删除诊断工单', cls: 'badge-danger' },
-  'crash.prune': { label: '清理已解决日志', cls: 'badge-warning' }
+  'crash.prune': { label: '清理已解决日志', cls: 'badge-warning' },
+  'security.blocklist.add': { label: '新增来源封禁', cls: 'badge-danger' },
+  'security.blocklist.remove': { label: '解除来源封禁', cls: 'badge-success' },
+  'security.blocklist.prune': { label: '清理过期封禁', cls: 'badge-warning' },
+  'alerts.config.update': { label: '更新群推配置', cls: 'badge-accent' },
+  'alerts.email.update': { label: '更新邮箱日报配置', cls: 'badge-accent' },
+  'alerts.history.delete': { label: '删除单条发送记录', cls: 'badge-warning' },
+  'alerts.history.clear': { label: '批量清空发送记录', cls: 'badge-warning' },
+  'feedback.update': { label: '处理用户反馈', cls: 'badge-success' },
+  'feedback.delete': { label: '删除用户反馈', cls: 'badge-danger' },
+  'maintenance.retention.update': { label: '更新保留策略', cls: 'badge-accent' },
+  'maintenance.prune': { label: '清理过期日志', cls: 'badge-warning' }
 };
 
 const AUDIT_FIELD_LABELS: Record<string, string> = {
@@ -343,21 +354,25 @@ export function CrashesPanel() {
 
   const handleExportExcel = () => {
     const today = new Date().toISOString().slice(0, 10);
+    const code = `LX-LOG-${today.replace(/-/g, '')}`;
+    const meta = `报表编号：${code}   ｜   统计日期：${today}   ｜   制表单位：流匣运营管理平台   ｜   时间口径：北京时间（UTC+8）`;
     downloadXlsxWorkbook(`流匣诊断工单与审计日志_${today}.xlsx`, [
       {
         name: '客户端诊断工单',
-        title: `流匣后台 · 客户端诊断与崩溃排查工单（${today} · 本地浏览器生成，不存服务器）`,
+        title: '流匣客户端异常诊断与崩溃排查工单表',
+        subtitle: meta,
+        orientation: 'landscape',
         columns: [
-          { header: '工单号', width: 10 },
-          { header: '上报时间', width: 21 },
-          { header: '级别', width: 12 },
-          { header: '处理状态', width: 12 },
-          { header: '问题分类', width: 18 },
-          { header: '机型与系统', width: 24 },
-          { header: '应用版本', width: 12 },
-          { header: '智能根因摘要', width: 38 },
-          { header: '定位代码', width: 32 },
-          { header: '排查备注', width: 24 }
+          { header: '工单号', width: 10, align: 'center', format: 'int' },
+          { header: '上报时间', width: 21, align: 'center' },
+          { header: '严重级别', width: 12, align: 'center', semanticStatus: true },
+          { header: '处理状态', width: 12, align: 'center', semanticStatus: true },
+          { header: '问题分类', width: 18, align: 'center' },
+          { header: '终端机型与系统', width: 24, align: 'left' },
+          { header: '应用版本', width: 12, align: 'center' },
+          { header: '根因分析摘要', width: 38, align: 'left' },
+          { header: '故障定位模块', width: 30, align: 'left' },
+          { header: '排查处置备注', width: 24, align: 'left' }
         ],
         rows: crashes.map((c) => [
           c.id,
@@ -365,7 +380,7 @@ export function CrashesPanel() {
           SEVERITY_BADGE[c.severity]?.label || c.severity,
           STATUS_BADGE[c.status]?.label || c.status,
           c.category,
-          `${c.deviceBrand} ${c.deviceModel} (接口 ${c.androidSdk})`,
+          `${c.deviceBrand} ${c.deviceModel} (API ${c.androidSdk})`,
           c.appVersion,
           c.diagnosisSummary || c.errorType,
           c.rootCauseFrame || MODULE_LABELS[c.module] || c.module,
@@ -374,13 +389,14 @@ export function CrashesPanel() {
       },
       {
         name: '后台操作审计日志',
-        title: `流匣后台 · 管理员操作安全审计日志（${today}）`,
+        title: '流匣管理平台操作安全审计日志表',
+        subtitle: meta,
         columns: [
-          { header: '操作时间', width: 21 },
-          { header: '管理员账号', width: 15 },
-          { header: '操作类型', width: 18 },
-          { header: '变更对象', width: 30 },
-          { header: '操作来源地址', width: 18 }
+          { header: '操作时间', width: 21, align: 'center' },
+          { header: '操作账号', width: 15, align: 'center' },
+          { header: '操作类型', width: 20, align: 'center' },
+          { header: '变更对象', width: 32, align: 'left' },
+          { header: '操作来源地址', width: 18, align: 'center' }
         ],
         rows: logs.map((l) => [
           formatLocalTime(l.createdAt),
@@ -391,7 +407,7 @@ export function CrashesPanel() {
         ])
       }
     ]);
-    setActionTip('已在本地浏览器生成排版完整的诊断与审计 Excel 文件（.xlsx），服务器零留存');
+    setActionTip('已导出正式版诊断工单与审计日志报表（.xlsx）');
   };
 
   const handlePruneResolved = async () => {

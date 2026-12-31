@@ -390,7 +390,26 @@ func (h *OnlinePresenceHub) MarkOfflineByID(rawID string) (OnlineDevice, bool) {
 		return OnlineDevice{}, false
 	}
 	delete(h.entries, devID)
+	delete(h.commands, devID)
 	return entry.device, true
+}
+
+// RemoveByMatcher evicts all tracked online presence entries whose IP satisfies match.
+func (h *OnlinePresenceHub) RemoveByMatcher(match func(ip string) bool) []OnlineDevice {
+	if h == nil || match == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var removed []OnlineDevice
+	for id, entry := range h.entries {
+		if entry.device.IP != "" && match(entry.device.IP) {
+			removed = append(removed, entry.device)
+			delete(h.entries, id)
+			delete(h.commands, id)
+		}
+	}
+	return removed
 }
 
 // TouchDevice refreshes lastSeen for a device with an active live WS/SSE connection.

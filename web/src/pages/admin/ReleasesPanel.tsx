@@ -296,21 +296,26 @@ export function ReleasesPanel() {
 
   const handleExportReleasesExcel = () => {
     const today = new Date().toISOString().slice(0, 10);
+    const code = `LX-REL-${today.replace(/-/g, '')}`;
+    const meta = `报表编号：${code}   ｜   统计日期：${today}   ｜   制表单位：流匣运营管理平台   ｜   时间口径：北京时间（UTC+8）`;
     downloadXlsxWorkbook(`流匣版本发布台账_${today}.xlsx`, [
       {
         name: '安卓版本台账',
-        title: `流匣后台 · 安卓版本发布与灰度台账（${today} · 纯本地浏览器生成，不存服务器）`,
+        title: '流匣安卓版本发布与灰度管理台账',
+        subtitle: meta,
+        showTotals: true,
+        orientation: 'landscape',
         columns: [
-          { header: '版本名称', width: 14 },
-          { header: '版本编码', width: 12 },
-          { header: '目标架构', width: 18 },
-          { header: '发布渠道', width: 12 },
-          { header: '体积', width: 14 },
-          { header: '灰度比例（%）', width: 15 },
-          { header: '累计下载', width: 12 },
-          { header: '状态', width: 12 },
-          { header: '发布时间', width: 21 },
-          { header: '更新说明', width: 42 }
+          { header: '版本名称', width: 14, align: 'center' },
+          { header: '版本编码', width: 11, align: 'center', format: 'int' },
+          { header: '目标架构', width: 18, align: 'center' },
+          { header: '发布渠道', width: 12, align: 'center' },
+          { header: '安装包体积', width: 14, align: 'right' },
+          { header: '灰度比例', width: 12, format: 'percentInt' },
+          { header: '累计下载', width: 14, format: 'int', aggregate: 'sum' },
+          { header: '发布状态', width: 12, align: 'center', semanticStatus: true },
+          { header: '发布时间', width: 21, align: 'center' },
+          { header: '版本更新说明', width: 42, align: 'left' }
         ],
         rows: list.map((rel) => [
           rel.versionName,
@@ -326,7 +331,7 @@ export function ReleasesPanel() {
         ])
       }
     ]);
-    setNotice('已在本地浏览器生成版本发布台账 Excel 文件（.xlsx），未在服务器留存');
+    setNotice('已导出正式版版本发布管理台账（.xlsx）');
   };
 
   return (

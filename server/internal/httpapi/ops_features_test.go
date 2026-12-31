@@ -131,14 +131,39 @@ func TestOpsFeedbackBlocklistCommandsBackupAndRetention(t *testing.T) {
 		t.Fatalf("patch feedback failed: %d %s", fbPatchRec.Code, fbPatchRec.Body.String())
 	}
 
-	// 3. IP Blocklist: prevents blocking self, blocks malicious IP across public routes, increments hit count
-	selfBlock := httptest.NewRequest(http.MethodPost, "/api/v1/admin/security/blocklist", bytes.NewBufferString(`{"ip":"198.51.100.10","reason":"self test"}`))
+	// 3. IP Blocklist: rejects loopback IP, allows blocking same-Wi-Fi IP directly (since /admin is exempt), blocks malicious IP across public routes
+	loopBlock := httptest.NewRequest(http.MethodPost, "/api/v1/admin/security/blocklist", bytes.NewBufferString(`{"ip":"127.0.0.1","reason":"loopback test"}`))
+	loopBlock.RemoteAddr = "198.51.100.10:50000"
+	loopBlock.AddCookie(cookie)
+	loopBlockRec := httptest.NewRecorder()
+	h.ServeHTTP(loopBlockRec, loopBlock)
+	if loopBlockRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when trying to block loopback IP, got %d", loopBlockRec.Code)
+	}
+
+	selfBlock := httptest.NewRequest(http.MethodPost, "/api/v1/admin/security/blocklist", bytes.NewBufferString(`{"ip":"198.51.100.10","reason":"self wifi test"}`))
 	selfBlock.RemoteAddr = "198.51.100.10:50000"
 	selfBlock.AddCookie(cookie)
 	selfBlockRec := httptest.NewRecorder()
 	h.ServeHTTP(selfBlockRec, selfBlock)
-	if selfBlockRec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 when trying to block own admin IP, got %d", selfBlockRec.Code)
+	if selfBlockRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 when blocking same-Wi-Fi IP (admin routes exempt), got %d %s", selfBlockRec.Code, selfBlockRec.Body.String())
+	}
+	var selfCreated struct {
+		ID            int64 `json:"id"`
+		SelfIPMatched bool  `json:"selfIpMatched"`
+	}
+	_ = json.Unmarshal(selfBlockRec.Body.Bytes(), &selfCreated)
+	if !selfCreated.SelfIPMatched {
+		t.Fatalf("expected selfIpMatched=true, got %s", selfBlockRec.Body.String())
+	}
+	delSelf := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/security/blocklist/"+itoa(int(selfCreated.ID)), nil)
+	delSelf.RemoteAddr = "198.51.100.10:50000"
+	delSelf.AddCookie(cookie)
+	delSelfRec := httptest.NewRecorder()
+	h.ServeHTTP(delSelfRec, delSelf)
+	if delSelfRec.Code != http.StatusOK {
+		t.Fatalf("expected admin delete to stay 200 while own IP blocked, got %d", delSelfRec.Code)
 	}
 
 	addBlock := httptest.NewRequest(http.MethodPost, "/api/v1/admin/security/blocklist", bytes.NewBufferString(`{"ip":"203.0.113.99","reason":"异常爬虫扫描","ttlHours":24}`))

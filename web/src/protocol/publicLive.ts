@@ -51,6 +51,7 @@ export interface PublicLiveCallbacks {
   onAnnouncements: (announcements: AnnouncementInfo[]) => void;
   onRelease: (release: ReleaseInfo | null) => void;
   onRemoteCommand: (cmd: DeviceCommandInfo) => void;
+  onBlocked?: () => void;
 }
 
 /**
@@ -74,12 +75,27 @@ export function openPublicLiveStream(cb: PublicLiveCallbacks): () => void {
   if (ctx.networkType) params.set('networkType', ctx.networkType);
 
   let disposed = false;
+  let blockedByServer = false;
   let es: EventSource | null = null;
   let reconnectTimer: number | null = null;
   let backoffMs = 1500;
 
+  const stopForBlock = () => {
+    blockedByServer = true;
+    disposed = true;
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (es) {
+      es.close();
+      es = null;
+    }
+    cb.onBlocked?.();
+  };
+
   const connect = () => {
-    if (disposed) return;
+    if (disposed || blockedByServer) return;
     const url = `/api/v1/public/stream?${params.toString()}`;
     const source = new EventSource(url);
     es = source;
@@ -87,6 +103,16 @@ export function openPublicLiveStream(cb: PublicLiveCallbacks): () => void {
     source.onopen = () => {
       backoffMs = 1500;
     };
+
+    source.addEventListener('blocked', () => {
+      stopForBlock();
+      // Navigate fresh to render the authoritative server HTTP 403 restriction page
+      try {
+        window.location.reload();
+      } catch {
+        // ignore in non-browser tests
+      }
+    });
 
     source.addEventListener('init', (ev) => {
       if (disposed) return;
@@ -137,7 +163,7 @@ export function openPublicLiveStream(cb: PublicLiveCallbacks): () => void {
     });
 
     source.onerror = () => {
-      if (disposed) return;
+      if (disposed || blockedByServer) return;
       source.close();
       if (es === source) es = null;
       if (reconnectTimer === null) {
@@ -145,7 +171,24 @@ export function openPublicLiveStream(cb: PublicLiveCallbacks): () => void {
         backoffMs = Math.min(backoffMs * 2, 15000);
         reconnectTimer = window.setTimeout(() => {
           reconnectTimer = null;
-          connect();
+          if (disposed || blockedByServer) return;
+          // Probe once to avoid infinite EventSource retry storms when this IP is 403-blocked
+          fetch('/api/v1/client/announcements?platform=web', { cache: 'no-store' })
+            .then((res) => {
+              if (res.status === 403) {
+                stopForBlock();
+                try {
+                  window.location.reload();
+                } catch {
+                  // ignore in non-browser tests
+                }
+                return;
+              }
+              connect();
+            })
+            .catch(() => {
+              connect();
+            });
         }, wait);
       }
     };

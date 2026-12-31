@@ -1,7 +1,12 @@
 export const CHUNK_HEADER_BYTES = 12;
-// Exact 16384-byte (16 KB) SCTP frame (16372 payload + 12 header): RFC 8831 universal sweet spot
-// that avoids 55-packet UDP fragmentation stalls and dcsctp EOR penalties over Wi-Fi.
+// Universal 16 KB SCTP fallback frame (16372 payload + 12 header) for peers with small maxMessageSize.
 export const DEFAULT_CHUNK_SIZE = 16 * 1024 - CHUNK_HEADER_BYTES;
+// High-throughput 64 KB SCTP frame (65524 payload + 12 header) used automatically when negotiated
+// pc.sctp.maxMessageSize >= 65536 (4x fewer JS/IPC crossings and GC allocations on LAN WebRTC).
+export const LAN_FAST_CHUNK_SIZE = 64 * 1024 - CHUNK_HEADER_BYTES;
+// High-throughput 128 KB WebSocket encrypted relay frame (well under Go broker's 512 KB cap;
+// cuts AES-GCM WebCrypto IPC round-trips by 8x).
+export const RELAY_FAST_CHUNK_SIZE = 128 * 1024 - CHUNK_HEADER_BYTES;
 
 export interface ChunkFrame {
   transferHash: number;
